@@ -27,6 +27,11 @@ the same commit synced twice writes nothing. A changed spec records a version
 (`created_by = git:<repo>@<rev>`), the workflow becomes git-managed (edits via the API
 answer `409`), and with `prune: true` on the repo a deleted file retires its workflow.
 
+A spec that imports a template library (`use: [etl-library]`) is validated with
+the library merged in, as dagron-api merges it on save: the library is taken
+from the same sync first, so a library and the pipelines that use it can land in
+one commit, and otherwise from the workflows already saved.
+
 ## Configuration
 
 | Variable | Default | What it does |
@@ -65,8 +70,8 @@ image ships `openssh-client` for the SSH transport.
 | Tag | Notes |
 |---|---|
 | `latest` | newest release |
-| `0.11.2` | pinned version (= current `latest`) |
-| `0.11` | floating minor — newest `0.11.x` |
+| `0.12.0` | pinned version (= current `latest`) |
+| `0.12` | floating minor — newest `0.12.x` |
 
 ## Quick start
 

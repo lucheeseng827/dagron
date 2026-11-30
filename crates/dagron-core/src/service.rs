@@ -27,13 +27,29 @@
 //! with what the service said. One with no `ready` is ready once it has
 //! started.
 //!
+//! **Timed as a health check.** `ready_interval_secs` is how long the
+//! executor waits before each run of `ready`, the first among them, as
+//! Docker waits a health check's interval; `ready_probe_timeout_secs`, how
+//! long one run may take. A GitHub workflow's `--health-*` options are
+//! these. The wait before the first matters: a database image that starts
+//! a server of its own to set itself up, stops it, and starts its real one
+//! answers a check made at once, and refuses the task's first connection
+//! (`postgres`' entrypoint does, over its socket).
+//!
 //! **What a service is held to** is what its task is: the task's isolation
 //! (its uid and its network among it), and the limits of a run that is not
 //! trusted. A service's image and arguments are its author's, as the task's
 //! are.
 //!
-//! What is not here: a secret in a service's environment. A service's
-//! variables are plain values.
+//! **A secret in a service's environment** is written as a task's is
+//! (`value_from: { secret: NAME }`), read from the same stores at dispatch
+//! (the run's environment's, then the engine's own, or a remote runner's
+//! store where its secrets stay home), and held as the task's are: on
+//! Kubernetes the task's Secret holds it and the service's container reads
+//! it by reference, so it is never in the pod's spec; in the task's log and
+//! its result it is masked. A secret that cannot be read fails the attempt
+//! before anything starts, as the task's own would. dagron-ci's pipelines
+//! and the importers still give a service plain values alone.
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
@@ -55,6 +71,11 @@ pub const MAX_READY_TIMEOUT_SECS: u64 = 600;
 /// container's.
 pub const MAX_NAME_LEN: usize = 40;
 
+/// The longest name a service's secret variable may have: its key in the
+/// task's Secret on Kubernetes, `svc.<service>.<VAR>`, is 253 characters at
+/// most.
+pub const MAX_SECRET_VAR_LEN: usize = 253 - "svc..".len() - MAX_NAME_LEN;
+
 /// One of a task's `services:`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -68,8 +89,8 @@ pub struct ServiceSpec {
     /// command (Docker's `CMD`, a pod's `args`). Unset: the image's own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
-    /// Its variables, as a task's are written. Plain values: a `value_from`
-    /// is refused.
+    /// Its variables, as a task's are written: a value, or a secret
+    /// (`value_from`) resolved at dispatch as the task's are.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env: Vec<EnvVar>,
     /// The command that says it is ready. Unset: ready once started.
@@ -79,6 +100,16 @@ pub struct ServiceSpec {
     /// ([`DEFAULT_READY_TIMEOUT_SECS`] when unset).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready_timeout_secs: Option<u64>,
+    /// How long to wait before each run of `ready`, the first among them,
+    /// in seconds: a health check's interval (Docker's `--health-interval`).
+    /// Unset: `ready` is run at once, and again as soon as the executor
+    /// may.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_interval_secs: Option<u64>,
+    /// How long one run of `ready` may take, in seconds (Docker's
+    /// `--health-timeout`). Unset: the executor's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_probe_timeout_secs: Option<u64>,
     /// What its container asks of a node and is held to, as a task's
     /// `resources` are written. Kubernetes only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -234,6 +265,8 @@ impl ServiceSpec {
                 .collect(),
             ready: self.ready.as_ref().map(|r| r.filled(&fill)),
             ready_timeout_secs: self.ready_timeout_secs,
+            ready_interval_secs: self.ready_interval_secs,
+            ready_probe_timeout_secs: self.ready_probe_timeout_secs,
             resources: self.resources.clone(),
             daemon: self.daemon,
         }
@@ -254,11 +287,15 @@ impl ServiceSpec {
             if !is_variable(&var.name) {
                 bail!("{at}: env: {:?} is not a variable's name", var.name);
             }
-            if var.value_from.is_some() {
+            // On Kubernetes a secret is kept in the task's Secret under
+            // `svc.<service>.<VAR>`, and a Secret's key is 253 characters
+            // at most.
+            if var.value_from.is_some() && var.name.len() > MAX_SECRET_VAR_LEN {
                 bail!(
-                    "{at}: env: {} has a `value_from`. A service's variables are plain values: \
-                     no secret is given to a service",
-                    var.name
+                    "{at}: env: {} is a secret, and its name is {} characters: one of a \
+                     service's is {MAX_SECRET_VAR_LEN} at most",
+                    var.name,
+                    var.name.len()
                 );
             }
             if !seen.insert(var.name.as_str()) {
@@ -276,15 +313,31 @@ impl ServiceSpec {
             {
                 bail!("{at}: ready: names no program")
             }
-            Some(_) => {}
-            None if self.ready_timeout_secs.is_some() => bail!(
-                "{at}: ready_timeout_secs is how long `ready` has to succeed, and it has no `ready`"
-            ),
-            None => {}
+            _ => {}
         }
-        if let Some(secs) = self.ready_timeout_secs {
+        for (key, value, what) in [
+            (
+                "ready_timeout_secs",
+                self.ready_timeout_secs,
+                "how long `ready` has to succeed",
+            ),
+            (
+                "ready_interval_secs",
+                self.ready_interval_secs,
+                "how long to wait before each run of `ready`",
+            ),
+            (
+                "ready_probe_timeout_secs",
+                self.ready_probe_timeout_secs,
+                "how long one run of `ready` may take",
+            ),
+        ] {
+            let Some(secs) = value else { continue };
+            if self.ready.is_none() {
+                bail!("{at}: {key} is {what}, and it has no `ready`");
+            }
             if !(1..=MAX_READY_TIMEOUT_SECS).contains(&secs) {
-                bail!("{at}: ready_timeout_secs is {secs}: from 1 to {MAX_READY_TIMEOUT_SECS}");
+                bail!("{at}: {key} is {secs}: from 1 to {MAX_READY_TIMEOUT_SECS}");
             }
         }
         Ok(())
@@ -336,12 +389,18 @@ mod tests {
             "- name: pg\n  image: postgres:16-alpine\n  args: [postgres, -c, fsync=off]\n  \
              env:\n    - { name: POSTGRES_PASSWORD, value: pw }\n  \
              ready: pg_isready -h localhost -U postgres\n  ready_timeout_secs: 90\n  \
+             ready_interval_secs: 5\n  ready_probe_timeout_secs: 3\n  \
              resources: { requests: { cpu: 100m }, limits: { memory: 256Mi } }\n\
              - name: cache\n  image: redis:7\n  ready: [redis-cli, ping]\n\
              - name: plain\n  image: busybox:1.36.1\n",
         );
         validate(&read).expect("valid");
         let pg = &read[0];
+        assert_eq!(
+            (pg.ready_interval_secs, pg.ready_probe_timeout_secs),
+            (Some(5), Some(3))
+        );
+        assert_eq!(read[1].ready_interval_secs, None);
         assert_eq!(
             (pg.name.as_str(), pg.image.as_str()),
             ("pg", "postgres:16-alpine")
@@ -375,6 +434,8 @@ mod tests {
         assert_eq!(back[0].ready, read[0].ready);
         assert_eq!(back[1].ready, read[1].ready);
         assert!(!stored.contains("ready_timeout_secs\":null") && !stored.contains("\"args\":[]"));
+        assert!(!stored.contains("ready_interval_secs\":null"));
+        assert_eq!(back[0].ready_interval_secs, Some(5));
     }
 
     #[test]
@@ -409,6 +470,22 @@ mod tests {
                 "from 1 to 600",
             ),
             (
+                "- { name: pg, image: x, ready_interval_secs: 5 }",
+                "ready_interval_secs is how long to wait before each run of `ready`, and it has no `ready`",
+            ),
+            (
+                "- { name: pg, image: x, ready_probe_timeout_secs: 5 }",
+                "it has no `ready`",
+            ),
+            (
+                "- { name: pg, image: x, ready: \"true\", ready_interval_secs: 0 }",
+                "ready_interval_secs is 0: from 1 to 600",
+            ),
+            (
+                "- { name: pg, image: x, ready: \"true\", ready_probe_timeout_secs: 601 }",
+                "ready_probe_timeout_secs is 601: from 1 to 600",
+            ),
+            (
                 "- { name: pg, image: x, env: [{ name: 1X, value: y }] }",
                 "not a variable's name",
             ),
@@ -417,17 +494,27 @@ mod tests {
                 "set twice",
             ),
             (
-                "- { name: pg, image: x, env: [{ name: X, value_from: { secret: S } }] }",
-                "no secret is given to a service",
-            ),
-            (
                 "- { name: pg, image: x }\n- { name: pg, image: y }",
                 "two are named 'pg'",
             ),
+
         ] {
             let err = validate(&services(yaml)).expect_err(yaml).to_string();
             assert!(err.contains(why), "{yaml}: {err}");
         }
+        // A secret's key in the task's Secret is 253 characters at most.
+        let long = |n: usize| {
+            format!(
+                "- {{ name: pg, image: x, env: [{{ name: {}, value_from: {{ secret: S }} }}] }}",
+                "X".repeat(n)
+            )
+        };
+        assert_eq!(MAX_SECRET_VAR_LEN, 208);
+        validate(&services(&long(MAX_SECRET_VAR_LEN))).unwrap();
+        let err = validate(&services(&long(MAX_SECRET_VAR_LEN + 1)))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("208 at most"), "{err}");
         let many: String = (0..=MAX_SERVICES)
             .map(|i| format!("- {{ name: s{i}, image: x }}\n"))
             .collect();

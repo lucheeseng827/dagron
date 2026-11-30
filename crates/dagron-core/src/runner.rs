@@ -29,6 +29,11 @@ pub const CREDENTIAL_PREFIX: &str = "dgr_";
 /// What a runner join token begins with.
 pub const JOIN_TOKEN_PREFIX: &str = "dgrj_";
 
+/// A runner may serve an agent's conversations only if an admin gave it the
+/// label `agent-<name>`, as its task classes are given: a worker that takes a
+/// conversation reads what is said to it.
+pub const AGENT_LABEL_PREFIX: &str = "agent-";
+
 /// The setting a session's lease is read from, on dagron-api and the engine.
 pub const ENV_SESSION_LEASE: &str = "DAGRON_SESSION_LEASE_SECS";
 
@@ -160,6 +165,12 @@ pub struct OpenSession {
     pub os: Option<String>,
     #[serde(default)]
     pub arch: Option<String>,
+    /// The agents whose conversations this process takes, each one the
+    /// runner holds the label `agent-<name>` for ([`AGENT_LABEL_PREFIX`]).
+    /// Empty, as an older runner sends it: it is given no conversations,
+    /// since it could not tell one from nothing and would drop it.
+    #[serde(default)]
+    pub agents: Vec<String>,
 }
 
 /// What opening a session returns.
@@ -174,6 +185,10 @@ pub struct Session {
     /// How often to heartbeat.
     pub heartbeat_secs: i64,
     pub lease_expires_at: String,
+    /// The agents whose conversations the session is given. Empty from a
+    /// dagron-api that gives none, whatever was asked.
+    #[serde(default)]
+    pub agents: Vec<String>,
 }
 
 /// `POST /runner/v1/sessions/{id}/claim`: the tasks given to the session.
@@ -184,6 +199,11 @@ pub struct Claimed {
     /// running, and close the session.
     #[serde(default)]
     pub drain: bool,
+    /// Conversations given to the session, to a session that serves agents
+    /// only: each one's unfinished events and the journal of their turns, and
+    /// its fence (its `version`), which every word about it carries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub activations: Vec<crate::conversation::Activation>,
 }
 
 /// One task, as a runner runs it. Everything a runner's executor is given,
@@ -287,6 +307,17 @@ pub struct Heartbeat {
     /// Every task the runner is running for this session.
     #[serde(default)]
     pub running: Vec<Held>,
+    /// Every conversation the session holds: each one's lease is renewed with
+    /// the session's. One left out is not, and is taken over once it lapses.
+    #[serde(default)]
+    pub activations: Vec<HeldActivation>,
+}
+
+/// A conversation a session holds, and the fence it holds it under.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct HeldActivation {
+    pub conversation_id: String,
+    pub fence: i64,
 }
 
 /// What a heartbeat returns.
@@ -300,6 +331,110 @@ pub struct HeartbeatAck {
     pub cancel: Vec<String>,
     #[serde(default)]
     pub drain: bool,
+    /// Of the conversations the heartbeat named, those that are not the
+    /// session's any more (another claim took a lapsed lease over): stop
+    /// working on them, as every word about them is refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lost_activations: Vec<String>,
+}
+
+/// `POST /runner/v1/conversations/{id}/journal`: a step the holder ran, under
+/// its fence. The first word of a step's key wins.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct StepReport {
+    pub fence: i64,
+    pub step: crate::conversation::NewStep,
+}
+
+/// What recording a step did: `written` now, or `existing` (it was recorded
+/// already, and `entry` is the result to use, as a replay would).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct StepRecorded {
+    pub recorded: String,
+    pub seq: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<crate::conversation::JournalEntry>,
+}
+
+/// `POST /runner/v1/conversations/{id}/complete`: how far the activation got,
+/// and the claim let go.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ActivationEnd {
+    pub fence: i64,
+    pub completion: crate::conversation::Completion,
+}
+
+/// `POST /runner/v1/conversations/{id}/release`: the claim let go, nothing
+/// consumed.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ActivationRelease {
+    pub fence: i64,
+}
+
+/// `POST /runner/v1/conversations/{id}/runs`: the holder's handler starts a
+/// run for one of its steps (`ctx.workflow`, `ctx.task`), under its fence.
+/// Exactly one of `workflow` (a stored workflow's name) and `yaml` (a spec of
+/// its own). One run is made per step key: a second ask answers with the
+/// first.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ConversationRun {
+    pub fence: i64,
+    pub step_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub parameters: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yaml: Option<String>,
+}
+
+/// `POST /runner/v1/conversations/{id}/tokens/reserve`: the holder's step
+/// asks `tokens` of its conversation's budget before it spends them
+/// (`ctx.step(..., tokens=)`), once per step key.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TokensReserve {
+    pub fence: i64,
+    pub step_key: String,
+    pub tokens: u64,
+}
+
+/// The answer to a [`TokensReserve`]. `metered: false` from a build that
+/// meters no tokens: the step goes on. A refusal is an answer, with its
+/// reason, for the handler and the model it feeds to read.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct TokensReserved {
+    pub metered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<TokensRefused>,
+}
+
+/// A conversation's budget with no room for what a step asked.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct TokensRefused {
+    pub budget: u64,
+    pub spent: u64,
+    pub reserved: u64,
+    pub asked: u64,
+    pub reason: String,
+}
+
+/// `POST /runner/v1/conversations/{id}/tokens/settle`: what the step spent
+/// (all it reserved, where `spent` is absent), its reservation given back as
+/// that, once.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TokensSettle {
+    pub fence: i64,
+    pub step_key: String,
+    #[serde(default)]
+    pub spent: Option<u64>,
+}
+
+/// The answer to a [`ConversationRun`]: the step's run, and whether it was
+/// made now (`false`: the step had started it before).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ConversationRunStarted {
+    pub run_id: String,
+    pub created: bool,
 }
 
 /// `POST /runner/v1/tasks/{id}/logs/{seq}`: what a task wrote since the last
@@ -382,6 +517,21 @@ pub struct Report {
     /// it, which is what a result is.
     #[serde(default)]
     pub output: String,
+    /// Whether a failure may be tried again at all. `false` for a timeout or
+    /// a failure whose process the runner could not see go
+    /// (dagron-executor's `EndUnconfirmed`): its next attempt could run
+    /// beside it, so the engine does not retry it. A runner that predates
+    /// the field says nothing, which reads `true`, the behaviour before it;
+    /// a dagron-api or an engine that predates it passes it over, and the
+    /// task is retried as before. Protocol 0 either way:
+    /// an added field an older end may ignore is no new version.
+    #[serde(default = "retryable_unless_said")]
+    pub retryable: bool,
+}
+
+/// What [`Report::retryable`] is where a runner does not say it.
+fn retryable_unless_said() -> bool {
+    true
 }
 
 /// `GET /runner/v1/queue`: the work there is for some labels, for whatever
@@ -542,6 +692,58 @@ mod tests {
         let back: Job = serde_json::from_str(&serde_json::to_string(&job).unwrap()).unwrap();
         assert_eq!(back.fence, 4);
         assert!(back.services.is_empty() && !back.docker_daemon);
+    }
+
+    /// A result's `retryable` crosses the wire both ways: a runner's word is
+    /// kept, a runner that predates it is read as `true` (a retry as ever),
+    /// and a dagron-api that predates it reads the new word, field and all.
+    #[test]
+    fn a_report_s_retryable_reads_true_where_it_is_not_said() {
+        let held = Report {
+            session_id: "s1".into(),
+            fence: 3,
+            outcome: Outcome::TimedOut,
+            exit_code: None,
+            output: "timed out".into(),
+            retryable: false,
+        };
+        let json = serde_json::to_value(&held).unwrap();
+        assert_eq!(json["retryable"], false);
+        let back: Report = serde_json::from_value(json.clone()).unwrap();
+        assert!(!back.retryable);
+        assert_eq!((back.fence, back.outcome), (3, Outcome::TimedOut));
+
+        // An older runner's word, which has no such field.
+        let old: Report = serde_json::from_value(serde_json::json!({
+            "session_id": "s1", "fence": 3, "outcome": "timed_out", "output": "timed out",
+        }))
+        .unwrap();
+        assert!(
+            old.retryable,
+            "a runner that does not say is retried as before"
+        );
+
+        // The report as a dagron-api of before reads it: unknown fields are
+        // passed over, not refused.
+        #[derive(Deserialize)]
+        struct ReportBefore {
+            session_id: String,
+            fence: i64,
+            outcome: Outcome,
+            #[serde(default)]
+            exit_code: Option<i32>,
+            #[serde(default)]
+            output: String,
+        }
+        let before: ReportBefore = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            (before.session_id.as_str(), before.fence, before.outcome),
+            ("s1", 3, Outcome::TimedOut)
+        );
+        assert_eq!(
+            (before.exit_code, before.output.as_str()),
+            (None, "timed out")
+        );
     }
 
     #[test]

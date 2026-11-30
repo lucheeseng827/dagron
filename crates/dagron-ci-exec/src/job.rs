@@ -119,7 +119,9 @@ fn together(results: &[&'static str]) -> &'static str {
 /// id. Where a job was several tasks their outputs are one map, a later
 /// instance's value over an earlier one's.
 pub fn needs_context(needs: &[Need]) -> Value {
-    let mut jobs: Vec<(String, Vec<&'static str>, Vec<(String, Value)>)> = Vec::new();
+    // Each job: its id, the results it came to, and its outputs.
+    type Needed = (String, Vec<&'static str>, Vec<(String, Value)>);
+    let mut jobs: Vec<Needed> = Vec::new();
     for need in needs {
         let (result, outputs) = came_to(need);
         let at = match jobs.iter().position(|(job, ..)| job == &need.job) {

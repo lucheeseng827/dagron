@@ -1,0 +1,33 @@
+# Releases a state lock that nobody holds any more: the one a deploy leaves
+# when its job is killed mid-apply (a node lost, an out-of-memory kill). The
+# failed job's check names the lock's ID and who held it. Asked for, never
+# automatic: forcing open a lock that someone does hold lets two applies
+# write one state. An approver confirms the holder is gone, and the record
+# keeps who released which lock.
+#
+#   dagron-ci run --remote … --input stack=network --input lock_id=<ID>
+#   or POST /ci/v1/runs { pipeline: terraform-unlock, inputs: { … } }
+name: terraform-unlock
+on:
+  dispatch:
+    inputs:
+      stack: { required: true, description: "The stack whose state is locked: network, app" }
+      lock_id: { required: true, description: "The lock's ID, from the failed job's summary" }
+environment: production
+tasks:
+  - name: review
+    type: approval
+    approval_message: >-
+      Release a Terraform state lock (the stack and the lock's ID are this
+      run's parameters). Approve only once its holder is gone: no apply of
+      that stack is running anywhere.
+    approvers: ["group:platform"]
+    approval_timeout_secs: 3600
+    approval_on_timeout: reject
+
+  - name: unlock
+    depends_on: [review]
+    docker_image: registry.example.com/platform/tofu-runner:1
+    steps:
+      - env: { STACK: "{{ stack }}", LOCK_ID: "{{ lock_id }}" }
+        run: infra/ci/unlock.sh "$STACK" "$LOCK_ID"

@@ -1,7 +1,7 @@
 # dagron Python SDK — coverage & roadmap
 
 > Status of this document: **living plan.** It tracks what the SDK covers today
-> (`0.9.0`) and the planned path beyond it. Update the coverage matrix in the same
+> (`0.12.0`) and the planned path beyond it. Update the coverage matrix in the same
 > PR as any endpoint change so the SDK never silently drifts from `dagron-api`.
 
 ## Goal
@@ -16,7 +16,7 @@ and the dagron control plane.
 
 The SDK's version tracks **the `dagron-api` version it covers**, not its own
 feature history — the convention set when the SDKs were versioned to the `0.3.0`
-API. `0.9.x` means "speaks to the 0.9 gateway". Within that, changes follow SemVer
+API. `0.12.x` means "speaks to the 0.12 gateway". Within that, changes follow SemVer
 against the SDK's own public surface.
 
 ## Design principles
@@ -81,6 +81,9 @@ Legend: ✅ shipped · 🔜 planned (milestone) · ➖ intentionally out of scop
 | `GET  /api/runs/{id}/tasks/{tid}/logs` | `Client.get_task_logs` ✅ |
 | `GET  /api/runs/{id}/stream` (SSE) | `Client.stream_run` ✅ |
 | `GET  /api/events/stream` (SSE) | `Client.stream_events` ✅ |
+| `GET  /api/runs/{id}/logs/stream` (SSE) | `Client.follow_run_logs` ✅ |
+| `GET  /api/runs/{id}/tasks/{tid}/logs/stream` (SSE) | `Client.follow_task_logs` ✅ |
+| `GET  /api/runs/{id}/tasks/{tid}/attempts` | `Client.get_task_attempts` ✅ |
 | `POST /api/runs/{id}/cancel` | `Client.cancel_run` ✅ |
 | `POST /api/runs/{id}/rerun` | `Client.rerun_run` ✅ |
 | `POST /api/runs/{id}/resubmit` | `Client.resubmit_run` ✅ |
@@ -125,6 +128,24 @@ Legend: ✅ shipped · 🔜 planned (milestone) · ➖ intentionally out of scop
 | `GET    /api/backfills/{id}` | `Client.get_backfill` ✅ |
 | `POST   /api/backfills/{id}/cancel` | `Client.cancel_backfill` ✅ |
 
+### Conversations (agents)
+| Endpoint | SDK |
+|---|---|
+| `POST   /api/conversations` | `Client.create_conversation` ✅ |
+| `GET    /api/conversations/{id}` | `Client.get_conversation` ✅ |
+| `POST   /api/conversations/{id}/events` | `Client.send_event` ✅ |
+| `GET    /api/conversations/{id}/events` | `Client.conversation_events` ✅ |
+| `GET    /api/conversations/{id}/journal` | `Client.conversation_journal` ✅ |
+| `POST   /api/conversations/{id}/close` | `Client.close_conversation` ✅ |
+| `/runner/v1` sessions, claim, heartbeat and `conversations/{id}/journal\|complete\|release`, for a session that serves agents | `Worker` / `dagron.worker(agent).run()`, `run_activation`, `register_runner`; the handler's `ctx.step`, `ctx.sleep`, `ctx.wait_for_event`, `ctx.state` ✅ |
+| `POST /runner/v1/conversations/{id}/runs` | the handler's `ctx.workflow`, `ctx.task` ✅ |
+| `complete`'s `answers`, for a message a workflow's `type: agent` task waits on | the handler's return value for that turn ✅ |
+| `POST /runner/v1/conversations/{id}/tokens/reserve\|settle` (enterprise meter) | `ctx.step(name, fn, tokens=N)`, `ctx.report_tokens`, `BudgetExhausted` ✅ |
+| — (in the worker: the provider's own API) | `ctx.llm`, `AnthropicModel`, `OpenAIModel`, `Reply` ✅ |
+| `PUT    /api/agents/{name}` | `Client.register_agent` (`description`, `isolation`, `budget_tokens`, `max_open_conversations`) ✅ |
+| `GET    /api/agents`, `/api/agents/{name}` | `Client.list_agents`, `Client.get_agent` ✅ |
+| `DELETE /api/agents/{name}` | `Client.unregister_agent` ✅ |
+
 ### Environments & instance settings
 | Endpoint | SDK |
 |---|---|
@@ -147,6 +168,13 @@ Legend: ✅ shipped · 🔜 planned (milestone) · ➖ intentionally out of scop
 | `GET /api/runs/{id}/artifacts/{task}/{name}` | `Client.get_artifact` ✅ |
 | `GET /api/runs/{id}/artifacts/{task}/{name}/exists` | `Client.artifact_exists` ✅ |
 | `POST /api/artifacts/sync` | `Client.sync_artifacts` ✅ |
+| `GET /api/runs/{id}/artifacts` | `Client.list_run_artifacts` ✅ |
+
+### Steps
+| Endpoint | SDK |
+|---|---|
+| `GET  /api/steps` | `Client.list_steps` ✅ |
+| `POST /api/steps/check` | `Client.check_step` ✅ |
 
 ### Dead letters, GitOps & observability
 | Endpoint | SDK |
@@ -171,6 +199,8 @@ Legend: ✅ shipped · 🔜 planned (milestone) · ➖ intentionally out of scop
 | Endpoint | Why |
 |---|---|
 | `GET /api/audit`, `GET /api/fleet`, `GET/POST /api/link*`, `POST /api/artifacts/rotate` | ➖ Build-gated: absent, or answering a signpost, in this build. The SDK wraps what this gateway actually serves. |
+| `GET /api/runners*`, `POST /api/runners/{id}/drain`, `POST /api/runners/{id}/revoke` | ➖ Remote runners' operator surface, for 0.13. |
+| `GET /api/runs/specs`, `/sources`, `/refs`; `/api/ci/*`, `/api/outbox/ci/*` | ➖ The console's and dagron-ci's own reads, not a client's. |
 
 ## Spec coverage (`Dag` builder)
 
@@ -180,11 +210,12 @@ drift that made the console silently drop `with_items`, `wait`, `cache`, `pool`,
 
 | Level | Fields |
 |---|---|
-| Spec | `name`, `parameters`, `tags`, `environment`, `runner_class`, `task_defaults`, `run_timeout_secs`, `max_active_runs`, `result_from`, `budget`, `deadline`, `notify`, `on_datasets`, `datasets_mode`, `templates`, `tasks` |
-| Task kind | leaf (`command`), call (`template` + `arguments`), chain (`workflow_ref`), `type: approval` / `workflow` / `wait` |
-| Task | `docker_image`, `depends_on`, `input`, `env` (incl. `value_from`), `resources`, `service_account`, `when`, `trigger_rule`, `hook`, `allow_failure`, `with_items`, `with_param`, `instance_key`, `max_attempts`, `retry_delay_secs`, `retry_max_delay_secs`, `retry_on_timeout`, `retry_budgets`, `timeout_secs`, `runner_class`, `pool`, `priority`, `cache`, `repeat`, `produces`, `gang`, `isolation`, `approval_timeout_secs`, `approval_on_timeout`, `workflow`, `wait` |
+| Spec | `name`, `parameters`, `tags`, `environment`, `runner_class`, `task_defaults`, `run_timeout_secs`, `max_active_runs`, `concurrency_key`, `when_full`, `result_from`, `budget`, `deadline`, `notify`, `on_datasets`, `datasets_mode`, `templates`, `tasks` |
+| Task kind | leaf (`command`), step (`step` + `with`), call (`template` + `arguments`), chain (`workflow_ref`), `type: approval` / `workflow` / `wait` |
+| Task | `docker_image`, `depends_on`, `input`, `env` (incl. `value_from`), `resources`, `service_account`, `when`, `trigger_rule`, `hook`, `allow_failure`, `with_items`, `with_param`, `instance_key`, `max_attempts`, `retry_delay_secs`, `retry_max_delay_secs`, `retry_on_timeout`, `retry_budgets`, `timeout_secs`, `runner_class`, `pool`, `priority`, `cache`, `repeat`, `produces`, `gang`, `isolation`, `approval_timeout_secs`, `approval_on_timeout`, `approval_message`, `approval_show`, `approvers`, `not_triggerer`, `workflow`, `wait`, `step`, `with`, `with_output_of`, `services` (incl. secrets), `env_from`, `workspace`, `image_pull_policy`, `docker_daemon`, `privileged`, `environment` |
+| Not emitted yet | `defer` (remote jobs), `identity`, `artifact_api`, `forge_token`, and the enterprise or engine-internal `tokens`, `agent`, `binds`: a spec that needs one is written as YAML |
 
-Shorthands: `Dag.template()`, `.approval()`, `.sensor()`, `.trigger()`.
+Shorthands: `Dag.template()`, `.step()`, `.approval()`, `.sensor()`, `.trigger()`.
 
 ## Milestones
 
@@ -260,7 +291,7 @@ reference, and a conformance test that runs the SDK against a live `dagron-api`
 3. **One client for both backends, or two?** Current lean: two (`Client`,
    `EngineClient`) since auth and the submit body differ; revisit if the surfaces
    converge.
-4. **Keeping the TypeScript SDK in step.** `@dagron/sdk` 0.9.0 mirrors this
+4. **Keeping the TypeScript SDK in step.** `@dagron/sdk` 0.12.0 mirrors this
    surface method for method (camelCased), so the matrix above is the coverage
    matrix for both. They have always been released together; the open question is
    whether to keep hand-mirroring or generate one from the other once the gateway

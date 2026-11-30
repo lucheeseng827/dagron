@@ -307,8 +307,10 @@ impl ExecutorKind {
     }
 
     /// The spelling used in refusal messages — matches the `EXECUTOR` value an
-    /// operator would have set, so the error names something they can act on.
-    fn label(self) -> &'static str {
+    /// operator would have set, so the error names something they can act on —
+    /// and in a run's attestation, which names the executor that ran it, not
+    /// the alias or the unknown value it was picked by.
+    pub fn label(self) -> &'static str {
         match self {
             Self::Local => "local",
             Self::Docker => "docker",
@@ -1433,11 +1435,11 @@ mod tests {
             allowlists: names.iter().map(|n| n.to_string()).collect(),
         };
         let k8s = ExecutorKind::Kubernetes;
-        assert!(asks.enforceable_by(&on(k8s, true, &["forge", "registry"])).is_empty());
-        assert_eq!(asks.enforceable_by(&on(k8s, true, &["forge"])), ["network"]);
-        assert_eq!(asks.enforceable_by(&on(k8s, true, &[])), ["network"]);
+        assert!(asks.enforceable_by(on(k8s, true, &["forge", "registry"])).is_empty());
+        assert_eq!(asks.enforceable_by(on(k8s, true, &["forge"])), ["network"]);
+        assert_eq!(asks.enforceable_by(on(k8s, true, &[])), ["network"]);
         assert_eq!(
-            asks.enforceable_by(&on(k8s, false, &["registry"])),
+            asks.enforceable_by(on(k8s, false, &["registry"])),
             ["network"],
             "a name with no word that anything enforces it"
         );
@@ -1445,11 +1447,11 @@ mod tests {
         // they have named it, and with no word of a CNI: a daemon keeps a
         // container to its network itself.
         let docker = ExecutorKind::Docker;
-        assert!(asks.enforceable_by(&on(docker, false, &["registry"])).is_empty());
-        assert_eq!(asks.enforceable_by(&on(docker, false, &["forge"])), ["network"]);
+        assert!(asks.enforceable_by(on(docker, false, &["registry"])).is_empty());
+        assert_eq!(asks.enforceable_by(on(docker, false, &["forge"])), ["network"]);
         assert_eq!(asks.enforceable_by(docker), ["network"]);
         assert_eq!(
-            asks.enforceable_by(&on(ExecutorKind::Local, true, &["registry"])),
+            asks.enforceable_by(on(ExecutorKind::Local, true, &["registry"])),
             ["network"]
         );
         let msg = asks.require_enforceable_by(k8s).unwrap_err().to_string();
@@ -1459,7 +1461,7 @@ mod tests {
             network: Some(Network::None),
             ..Default::default()
         };
-        assert!(none.enforceable_by(&on(k8s, true, &[])).is_empty());
+        assert!(none.enforceable_by(on(k8s, true, &[])).is_empty());
     }
 
     #[test]

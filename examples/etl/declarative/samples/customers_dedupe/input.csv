@@ -1,0 +1,43 @@
+Customer ID,Full Name,E-mail,Phone,Country,addr_line1,addr_city,addr_postcode,created_at,tmp_import_batch
+1001,Hana Nguyen,hana.nguyen@example.com,+44 7769 874809,N/A,167 High St,Kuala Lumpur,11966,2026-09-03,b1
+1002,Omar Patel,omar.patel@example.com,+44 7136 299447,US,154 High St,Berlin,52767,2023-10-27,b2
+1003,José Lim,jose.lim@example.com,+44 7631 344995,us ,128 High St,Singapore,21139,2023-11-09,b4
+1004,Omar Müller,omar.muller@example.com,+44 7664 981029,UK,182 Main Rd,Austin,40102,2024-05-01,b1
+1005,Nia Garcia,nia.garcia@example.com,+44 7676 903511,UK,103 High St,Austin,60661,2020-01-28,b1
+1006,Hana Wong,hana.wong@example.com,+44 7318 319904,GB,121 Main Rd,Singapore,62091,2023-02-19,b2
+1007,Omar Wong,omar.wong@example.com,+44 7897 807693,us ,87 High St,Austin,53592,2020-07-25,b1
+1008,Ivan Nguyen,ivan.nguyen@example.com,+44 7237 358356,UK,3 High St,Berlin,73808,2021-11-18,b2
+1009,Kai Abbott,kai.abbott@example.com,+44 7558 633584,US,188 High St,Berlin,94373,2023-02-13,b4
+1010,Dana Evans,dana.evans@example.com,+44 7317 100493,us ,152 Main Rd,London,37618,2021-07-28,b1
+1011,Dana Cruz,dana.cruz@example.com,+44 7143 253468,US,114 Main Rd,London,89997,2022-05-13,b1
+1012,Nia Nguyen,nia.nguyen@example.com,+44 7176 194494,US,150 Jalan Ampang,Leeds,12032,2024-06-12,b4
+1013,Ivan Patel,ivan.patel@example.com,+44 7230 715798,SG,148 High St,Berlin,33963,2025-03-10,b2
+1014,Ivan Baker,ivan.baker@example.com,+44 7937 740097,US,186 High St,Leeds,92441,2024-04-22,b4
+1015,Kai Patel,kai.patel@example.com,+44 7594 732851,UK,108 High St,London,24293,2020-09-09,b2
+1016,Kai Khan,kai.khan@example.com,+44 7857 838805,MY,66 Main Rd,Kuala Lumpur,74356,2022-09-06,b1
+1017,Nia Lim,nia.lim@example.com,+44 7229 339490,SG,144 Jalan Ampang,Kuala Lumpur,90517,2020-05-07,b2
+1018,Omar Garcia,omar.garcia@example.com,+44 7866 117379,UK,69 Main Rd,Berlin,42645,2020-01-06,b3
+1019,Ben Müller,ben.muller@example.com,+44 7477 656797,N/A,34 High St,Austin,28141,2023-06-22,b2
+1020,Hana Müller,hana.muller@example.com,+44 7704 136784,GB,122 Main Rd,Singapore,50868,2020-01-20,b1
+1021,Farah Cruz,farah.cruz@example.com,+44 7593 170538,us ,82 High St,London,19864,2023-09-12,b1
+1022,Chen Ito,chen.ito@example.com,+44 7854 872957,gb,88 Main Rd,London,99803,2023-02-28,b4
+1023,Ben Lim,ben.lim@example.com,+44 7909 131740,SG,147 High St,Kuala Lumpur,96804,2023-07-19,b1
+1024,José Cruz,jose.cruz@example.com,+44 7723 175758,UK,24 Jalan Ampang,London,43712,2023-12-11,b4
+1025,Lena Silva,lena.silva@example.com,+44 7852 827875,N/A,118 Main Rd,Berlin,80942,2020-09-25,b1
+1026,Kai Silva,kai.silva@example.com,+44 7417 730493,UK,124 High St,Leeds,24796,2023-10-22,b4
+1027,Ana Nguyen,ana.nguyen@example.com,+44 7361 111856,DE,78 High St,Singapore,90184,2021-09-06,b3
+1028,Kai Cruz,kai.cruz@example.com,+44 7775 563399,SG,62 Main Rd,Berlin,97280,2022-04-21,b4
+1029,Gus Patel,gus.patel@example.com,+44 7923 945140,US,55 Main Rd,Leeds,86429,2022-04-05,b2
+1030,Omar Lim,omar.lim@example.com,+44 7608 467782,GB,183 High St,Austin,32168,2020-08-16,b3
+1130,Omar Lim,Omar.Lim@Example.Com,+44 7608 467782,GB,183 High St,Austin,32168,2026-11-06,b3
+1107,Omar Wong,Omar.Wong@Example.Com,+44 7897 807693,us ,87 High St,Austin,53592,2026-11-08,b1
+1127,Ana Nguyen,  ana.nguyen@example.com,+44 7361 111856,DE,78 High St,Singapore,90184,2026-11-02,b3
+1114,Ivan Baker,IVAN.BAKER@EXAMPLE.COM,+44 7937 740097,US,186 High St,Leeds,92441,2026-11-05,b4
+1113,Ivan Patel,Ivan.Patel@Example.Com,+44 7230 715798,SG,148 High St,Berlin,33963,2026-11-01,b2
+1121,Farah Cruz,Farah.Cruz@Example.Com,+44 7593 170538,us ,82 High St,London,19864,2026-11-05,b1
+1117,Nia Lim,Nia.Lim@Example.Com,+44 7229 339490,SG,144 Jalan Ampang,Kuala Lumpur,90517,2026-11-06,b2
+1116,Kai Khan,  kai.khan@example.com,+44 7857 838805,MY,66 Main Rd,Kuala Lumpur,74356,2026-11-01,b1
+,No Id,no.id@example.com,,GB,1 High St,London,11111,2025-01-01,b1
+1200,Bad Mail,bad.mail.example.com,,GB,2 High St,Leeds,22222,2025-01-02,b1
+1201,Bad Date,bad.date@example.com,,DE,3 Main Rd,Berlin,33333,2025-02-30,b2
+1202,"Comma, Name",comma.name@example.com,,SG,4 Jalan Ampang,Singapore,04444,,b3

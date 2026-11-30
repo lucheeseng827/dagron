@@ -45,7 +45,7 @@ orgId: ""
 # `kubernetes` cargo features. The module Dockerfile defaults to a sqlite-only
 # build — see terraform/README.md §"Building the images".
 engine:
-  image: mancube/dagron-engine:0.10.0
+  image: mancube/dagron-engine:0.12.0
   imagePullPolicy: IfNotPresent
   replicas: 1
   port: 8080
@@ -56,7 +56,7 @@ engine:
   # `:latest`) so imagePullPolicy: IfNotPresent can actually cache it and an
   # air-gapped mirror has a stable tag to hold. Override per task via
   # `docker_image:`, or relocate via global.imageRegistry.
-  taskImage: alpine:3.21
+  taskImage: alpine:3.24
   workerCount: 4
   # Admission cap for POST /runs: the engine sheds load with 429 + Retry-After
   # once this many runs are active (pending/running), the API-path backpressure
@@ -287,6 +287,12 @@ externalDatabaseSecret:
   # and then never wakes on new work, which reads as "the scheduler is slow".
   # Empty = single-DSN mode, and `key` must then be a direct endpoint.
   listenKey: ""
+  # Optional key holding a read replica's connection string, passed to the
+  # engine and dagron-api as DATABASE_REPLICA_URL. History is read from it (the
+  # finished-run gauges, the trend, the archive, old pages of runs) while it is
+  # within DAGRON_REPLICA_HORIZON_SECS (300) of the primary; every other read
+  # stays on `key`. Empty = every read from `key`.
+  replicaKey: ""
   # Optional key holding the hosting platform's usage-database credential, passed
   # to the engine as CONTROL_DATABASE_URL (see workspaceId above). Empty = none.
   controlKey: ""
@@ -306,7 +312,7 @@ gitops:
   enabled: false
   # First published in 0.5.0. Release packaging rewrites this tag to the release
   # version (docker.yml), so the pin here only matters to a repo checkout.
-  image: mancube/dagron-gitops:0.10.0
+  image: mancube/dagron-gitops:0.12.0
   imagePullPolicy: IfNotPresent
   # Seconds between auto-sync reconciles per repo. A manual Sync is immediate.
   pollSecs: 60
@@ -338,7 +344,7 @@ gitops:
 
 dagronApi:
   enabled: true
-  image: mancube/dagron-api:0.10.0
+  image: mancube/dagron-api:0.12.0
   imagePullPolicy: IfNotPresent
   replicas: 1
   port: 8080
@@ -457,9 +463,8 @@ ci:
   placement: engine
   # First published with 0.11.0. Release packaging rewrites
   # this tag to the release version (docker.yml), so the pin here only matters
-  # to a repo checkout, where no image of this tag was ever pushed: build one
-  # (crates/dagron-ci/Dockerfile) or name a published tag.
-  image: mancube/dagron-ci:0.10.0
+  # to a repo checkout.
+  image: mancube/dagron-ci:0.12.0
   imagePullPolicy: IfNotPresent
   # For a Deployment of its own (placement: deployment); in the engine's pod
   # it has engine.replicas. Replicas share the queue: each event is leased by

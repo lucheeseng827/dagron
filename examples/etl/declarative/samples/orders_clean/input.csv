@@ -1,0 +1,67 @@
+id,Email,full_name,amount,country,signup_date,status,notes
+10,Ben.Cruz97@corp.example 	,Ben Cruz,400.61,MY,2016-04-03,  active,"line one
+line two"
+  0000015,  Eli.Jones554@example.com,Eli Jones,490.30,MY,2025-04-12,churned,"refund, then re-order"
+30,Hana.Fischer250@example.com 	,Hana Fischer,3774.39,us,2024-02-04,  active,n/a
+57,KAI.LIM594@SHOP.TEST,Kai Lim,290.78,MY,2026-05-21,churned,"said ""call back later"""
+8,Gus.Jones254@shop.test,Gus Jones,2305.03,br,2019-03-27,trial,
+  15,ANA.PATEL187@CORP.EXAMPLE,Ana Patel,1620.44,jp,2026-09-20,churned,"line one
+line two"
+7,MO.BAKER214@SHOP.TEST,"Baker, Mo",N/A,de,2016-06-20,deleted,
+30,  José.Cruz768@corp.example,José Cruz,2657.07,MY,2021-00-10,churned,"called twice, no answer"
+11,Hana.Silva515@corp.example,Hana Silva,  3925.79,us,2018-07-24,active,vip
+  23,Lena.Lim105@mail.test,Lena Lim,4670.20,Sg,2015-08-21,churned,
+41,Mo.ONeil970@example.com 	,"Mo ""DJ"" O'Neil","  8,925.83",sg,2024-08-22,active,
+56,Gus.Abbott300@mail.test,Gus Abbott,4323.58,FR 	,2026-06-15,deleted 	,n/a
+  29,Zoë.Abbott154@Mail.Test,"Abbott, Zoë",  3527.38,US,2023-08-26,trial,
+40,Zoë.Rossi284@shop.test,Zoë Rossi,1248.42,MY,2019-09-07,  active,"called twice, no answer"
+50,Lena.Evans141@Shop.Test,Lena Evans,3451.36,sg,2017-12-14,trial,"refund, then re-order"
+2,Quinn.Wong984@Example.Com,Quinn Wong,390.72,GB,2015-03-09,deleted,n/a
+45,Ivan.Baker188@shop.test 	,Ivan Baker,  N/A,FR,2019-02-20,active,
+  46,Dana.Fischer186@mail.test,Dana Fischer,  1029.35,sg,2023-11-06,deleted,n/a
+29,Nia.Patel911@shop.test,Nia Patel,  1153.58,MY,2026-12-21,active,
+43,QUINN.JONES710@CORP.EXAMPLE,Quinn Jones,N/A,US,2020-09-11,active,vip
+0000050,Ivan.Cruz601@example.com,Ivan Cruz,392.93,fr 	,2023-03-22,deleted,
+54,Quinn.Nguyen832@mail.test,Quinn Nguyen,  4211.96,us 	,2025-10-26,churned,
+29,Ana.Silva502@Corp.Example,Ana Silva,2755.98,Sg,2023-02-24,active,"refund, then re-order"
+25,  JOSÉ.BAKER659@MAIL.TEST,José Baker,1546.02,fr,2017-01-16,active,"refund, then re-order"
+50 	,RUI.GARCIA88@SHOP.TEST,Rui Garcia,2306.41,Us,2021-04-07,active,"called twice, no answer"
+  46,Pia.Patel163@example.com,Pia Patel,3762.53,US,2020-07-11,active,
+19,Chen.Müller891@example.com,Chen Müller,203.06,gb,2015-11-10,active,"line one
+line two"
+52,Mo.Silva737@Example.Com,Mo Silva,3328.98,sg,2022-01-18,trial,vip
+  36,Dana.Fischer77@mail.test,Dana Fischer,  2324.95,gb,2022-07-05,active,vip
+48,Mo.Nguyen216@Shop.Test,Mo Nguyen,1838.19,DE,2023-09-21,deleted,"called twice, no answer"
+56,Eli.Baker783@shop.test 	,Eli Baker,4827.12,US,2023-08-15,active,"refund, then re-order"
+0000050,Eli.Hassan39@corp.example,Eli Hassan,2243.39,  us,2016-02-03,trial,"refund, then re-order"
+21,HANA.PATEL561@MAIL.TEST,Hana Patel,967.72,us,2025-11-14,active,"said ""call back later"""
+0000013,José.Rossi508@mail.test,José Rossi,1110.99,us,2019-02-20,active 	,"line one
+line two"
+2,Eli.Nguyen62@mail.test,Eli Nguyen,  3791.58,MY,2016-03-11,churned,"said ""call back later"""
+0000007,Ivan.Cruz979@example.com,Ivan Cruz,3980.37,de,2021-02-02,active,"line one
+line two"
+41,Ben.Müller65@Example.Com,Ben Müller,  1377.71,Sg,2024-01-09,churned,
+15,Omar.Müller936@shop.test,"Müller, Omar",-4.36,de,2026-05-27,active,n/a
+49 	,NIA.CRUZ494@CORP.EXAMPLE 	,"Cruz, Nia",3224.71,br,2016-07-16,trial,
+19,SITI.ITO756@CORP.EXAMPLE,Siti Ito,4585.58,MY,2018-06-03,  active,
+53,OMAR.LIM301@MAIL.TEST,Omar Lim,4826.78 	,my,2023-03-15,deleted,
+0000010,  Ivan.Baker668@mail.test,Ivan Baker,1899.35 	,DE,2019-02-07,trial 	,n/a
+11,Ivan.Nguyen684@corp.example,"Nguyen, Ivan",4583.10,gb,2021-01-28,deleted,
+53,Siti.Lim167@Mail.Test,Siti Lim,416.77,US,2020-12-17,active,vip
+54,Pia.Khan949@Shop.Test,Pia Khan,3307.14,DE,2018-10-13,active 	,"said ""call back later"""
+16,Gus.Baker863@example.com,Gus Baker,2339.35,FR,2025-05-21,  trial,"refund, then re-order"
+29,OMAR.FISCHER410@EXAMPLE.COM,Omar Fischer,  2594.20,Sg,2015-01-21,churned,
+5,Dana.Garcia907@Shop.Test,Dana Garcia,3730.53,fr 	,2016-06-20,active,"refund, then re-order"
+17,Hana.Khan204@mail.test,Hana Khan,1668.74,FR,2017-05-04,active,
+35,Mo.Lim378@mail.test,Mo Lim,876.71,MY,2015-05-27,active,
+19,NIA.NGUYEN918@EXAMPLE.COM 	,Nia Nguyen,"1,680.45",jp,2023-06-18,trial 	,vip
+  29,Eli.Ito271@Example.Com,Eli Ito,2982.86,gb 	,2023-12-16,active,
+abc71,Gus.Evans531@shop.test,"Gus ""Ace"" Evans",3231.85,sg,2026-08-23,trial 	,
+0000042,Kai.Ito273@shop.test,Kai Ito,1499.88,Us,2018-02-17,,"line one
+line two"
+16,Rui.Patel544@example.com 	,Rui Patel,  2940.22,US,2018-07-20,trial 	,
+0000002 	,  Ben.Cruz68@Corp.Example,Ben Cruz,4562.23,Sg,2026-07-04,  active,"called twice, no answer"
+9,GUS.JONES434@CORP.EXAMPLE,Gus Jones,  1879.50,FR,2024-09-16,trial,
+14,CHEN.TAN175@SHOP.TEST,Chen Tan,-27.14,FR,2016-08-23,active,"called twice, no answer"
+  45,Farah.Dlamini786@example.com,Farah Dlamini,  498.18,gb,2020-02-13,churned,n/a
+25,Hana.ONeil609@example.com,Hana O'Neil,4370.30,de,2023-12-11,trial,vip

@@ -38,6 +38,8 @@ WORKDIR /app
 # box where the workspace resolves it (the trap that broke the api image).
 COPY crates/dagron-logging/ ./crates/dagron-logging/
 COPY crates/dagron-core/ ./crates/dagron-core/
+COPY crates/dagron-recipe/ ./crates/dagron-recipe/
+COPY crates/dagron-extract/ ./crates/dagron-extract/
 COPY crates/dagron-crypto/ ./crates/dagron-crypto/
 COPY crates/dagron-gitops/Cargo.toml ./crates/dagron-gitops/Cargo.toml
 WORKDIR /app/crates/dagron-gitops
@@ -53,7 +55,7 @@ RUN touch src/main.rs && cargo build --release --bin dagron-gitops
 # ── Runtime: alpine + git (no shell needed by us, but git wants one) ──────────
 # Not distroless, deliberately: this process execs `git`. Keeping that blast
 # radius in an optional, non-internet-facing container is the whole design.
-FROM alpine:3.21
+FROM alpine:3.24
 # `openssh-client` is what makes an ssh:// or git@host: repository clonable at
 # all: git does not speak the SSH transport itself, it execs `ssh`, and without
 # it every SSH repo fails with "ssh: not found" no matter how good the key is.

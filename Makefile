@@ -90,7 +90,8 @@ MQTT_WORLD   := -p dagron-source --features mqtt,sqlite
         build test clippy fmt fmt-check ci mcp mcp-readonly import-argo import-github \
         import-gitlab import-jenkins \
         pi-smoke pi-smoke-fresh pi-load backup restore helm-template \
-        helm-install examples clean
+        helm-install examples clean \
+        etl-image etl-up etl-up-s3 etl-load etl-run etl-schedule etl-test etl-quickstart
 
 ##@ Quickstart — the full stack (engine · API · console · Postgres)
 
@@ -290,6 +291,50 @@ import-jenkins: ## Convert a Jenkins Declarative Pipeline to a dagron-ci pipelin
 
 examples: ## List the runnable example DAGs
 	@find examples -name '*.yaml' | sort
+
+##@ Declarative ETL — the laptop reference setup (examples/etl/declarative)
+
+ETL_DIR        ?= examples/etl/declarative
+# Built from this checkout until the image is published; afterwards
+# `STEP_CSV_IMAGE=mancube/dagron-step-csv:0.12` and skip `etl-image`.
+STEP_CSV_IMAGE ?= dagron-step-csv:local
+DOCKER_SOCK    ?= /var/run/docker.sock
+# Behind a proxy that re-signs TLS, the build's cargo needs to reach it, e.g.
+# DOCKER_BUILD_FLAGS="--network host --build-arg HTTPS_PROXY=$$HTTPS_PROXY".
+DOCKER_BUILD_FLAGS ?=
+
+etl-image: ## Build the dagron-step-csv image from this checkout (STEP_CSV_IMAGE=…)
+	docker build $(DOCKER_BUILD_FLAGS) -t $(STEP_CSV_IMAGE) -f crates/dagron-step-csv/Dockerfile .
+
+# out/ is made world-writable so the step image's non-root user can write the
+# outputs into the host directory: a laptop setting, like the stack itself.
+etl-up: ## Start the stack on the Docker executor, the ETL examples mounted at /data
+	mkdir -p $(ETL_DIR)/out && chmod 0777 $(ETL_DIR)/out
+	ETL_DATA=$(CURDIR)/$(ETL_DIR) DOCKER_SOCK=$(DOCKER_SOCK) \
+	  $(COMPOSE) -f $(QUICKSTART) -f compose.etl.yaml up -d
+
+etl-up-s3: ## etl-up with a MinIO beside it, the samples in s3://etl/samples/
+	mkdir -p $(ETL_DIR)/out && chmod 0777 $(ETL_DIR)/out
+	ETL_DATA=$(CURDIR)/$(ETL_DIR) DOCKER_SOCK=$(DOCKER_SOCK) \
+	  $(COMPOSE) -f $(QUICKSTART) -f compose.etl.yaml --profile s3 up -d
+
+etl-load: ## Save etl-library and the example pipelines (LIBRARY=libraries/s3-compatible.yaml …)
+	API=$(API) EMAIL=$(EMAIL) PASSWORD=$(PASSWORD) STEP_CSV_IMAGE=$(STEP_CSV_IMAGE) \
+	  LIBRARY=$(or $(LIBRARY),etl-library.yaml) $(ETL_DIR)/etl.sh load
+
+etl-run: ## Run one saved example pipeline and wait (PIPELINE=orders-clean PARAMS="input=… output=…")
+	API=$(API) EMAIL=$(EMAIL) PASSWORD=$(PASSWORD) $(ETL_DIR)/etl.sh run $(or $(PIPELINE),orders-clean) $(PARAMS)
+
+etl-schedule: ## Schedule a saved pipeline (PIPELINE=events-filter CRON="0 30 2 * * *": sec min hour …)
+	API=$(API) EMAIL=$(EMAIL) PASSWORD=$(PASSWORD) $(ETL_DIR)/etl.sh schedule $(or $(PIPELINE),events-filter) "$(or $(CRON),0 30 2 * * *)"
+
+etl-test: ## Hold every example recipe to its expected output (no stack needed)
+	docker run --rm -v $(CURDIR)/$(ETL_DIR):/w -w /w $(STEP_CSV_IMAGE) dagron-step-csv test
+
+etl-quickstart: etl-image etl-up etl-load ## Build the step, start the stack, save the examples
+	@echo
+	@echo "console   $(API)   ($(EMAIL) / $(PASSWORD))"
+	@echo "run one   make etl-run PIPELINE=orders-clean    (output: $(ETL_DIR)/out/)"
 
 ##@ Raspberry Pi / edge rig — these run ON the board (docs/RASPBERRY_PI.md)
 

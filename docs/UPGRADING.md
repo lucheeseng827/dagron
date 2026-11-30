@@ -5,6 +5,7 @@ before you do. The general procedure is short; the per-release sections are the
 part to read every time.
 
 - [The procedure](#the-procedure) — back up, one engine first, then the rest
+- [Upgrading to 0.12.0](#upgrading-to-0120) — from 0.11.2
 - [Upgrading to 0.11.2](#upgrading-to-0112) — from 0.11.1
 - [Upgrading to 0.11.1](#upgrading-to-0111) — from 0.11.0
 - [Upgrading to 0.11.0](#upgrading-to-0110) — from 0.10.0
@@ -83,10 +84,106 @@ helm upgrade dagron oci://registry-1.docker.io/mancube/dagron --version 0.10.0  
 The chart's default is one engine; if you run one, step 1's `engine.replicas` is
 already right. Drop the `gitops.image` lines if the worker is not enabled.
 
+#### Image tags, and Helm before 3.14
+
+`--reset-then-reuse-values` (Helm 3.14 and later) takes the new chart's
+defaults, the image tags among them, and keeps the values you set. **An image
+tag you set yourself is one of those**: if you once set `engine.image`,
+`dagronApi.image`, `gitops.image` or `ci.image`, or an image in
+`engine.extraEnv` (such as `DAGRON_CI_EXEC_IMAGE`), the upgrade keeps your old
+tag for it. Check with `helm get values dagron`, and `--set` each one you set
+to the new release's tag on the upgrade.
+
+Before Helm 3.14 there is no `--reset-then-reuse-values`, and `--reuse-values`
+keeps the old chart's defaults, its image tags included. Set every image to the
+new release's tag instead, the same `--set` lines as step 3 above, for each
+component you run:
+
+```sh
+V=<the new release>
+helm upgrade dagron oci://registry-1.docker.io/mancube/dagron --version "$V" --reuse-values \
+  --set engine.image=mancube/dagron-engine:"$V" \
+  --set dagronApi.image=mancube/dagron-api:"$V" \
+  --set gitops.image=mancube/dagron-gitops:"$V" \
+  --set ci.image=mancube/dagron-ci:"$V"
+```
+
+A setting the new chart added is absent from the values `--reuse-values`
+reuses, so it takes the template's own fallback: read the release's section for
+any you need.
+
 ### Binaries
 
 Stop the engine, replace the binary, start it. Same order as above when you run
 more than one.
+
+## Upgrading to 0.12.0
+
+From 0.11.2 (from 0.11.0 or 0.11.1, read 0.11.1's and 0.11.2's sections too).
+The full list of changes is the [changelog](../CHANGELOG.md); this is what an
+upgrade has to act on.
+
+**Migrations: 14 on Postgres (`108` to `121`), 11 on SQLite (`082` to
+`092`), and dagron-ci's schema is unchanged.** Every one adds: tables, columns
+with defaults, and indexes. Nothing is rewritten or dropped. On Postgres three
+of them build an index `CONCURRENTLY` (`108`, `114` and `121`, two of them on
+`workflow_runs`): writes go on while they build, and the first engine's start
+waits for them, longer on a large `workflow_runs`. Take the backup first, as
+always. A rollback is restoring it. A 0.11.2 engine does start against the
+migrated database (it passes over migrations it does not know), and the
+columns it does not know have defaults, but no release has been tested that
+way: while you roll, keep the 0.11.2 engines' time beside 0.12.0's short.
+
+**Upgrade the engines first, then dagron-api, then dagron-ci**, as [the
+procedure](#the-procedure) has it. An engine of 0.12.0 also stops the work it
+runs when it is told to stop (below), so let running work drain, or know that
+it is stopped and dispatched again.
+
+```sh
+DAGRON_VERSION=0.12.0 docker compose -f compose.quickstart.yaml pull
+DAGRON_VERSION=0.12.0 docker compose -f compose.quickstart.yaml up -d
+# or, with dagron-ci: the same two lines against compose.ci.yaml
+# or, with Helm 3.14 or later, staged as "Helm" above shows:
+helm upgrade dagron oci://registry-1.docker.io/mancube/dagron --version 0.12.0 --reset-then-reuse-values
+```
+
+An image tag you once set yourself is kept by that upgrade, and Helm before
+3.14 has no `--reset-then-reuse-values`: for either, see
+[image tags, and Helm before 3.14](#image-tags-and-helm-before-314). The
+chart in a checkout now names 0.12.0's images; it had named 0.10.0's until
+0.11.2, so a chart installed from source with no tags set pulls different
+images after this.
+
+New in 0.12.0 and off until you use it, so nothing to do unless you adopt it:
+the declarative-ETL steps (`step: csv-clean`, `sql-export`, `http-extract`,
+`file-fetch` and `connector`, with `DAGRON_STEP_CSV_IMAGE`,
+`DAGRON_STEP_SQL_IMAGE`, `DAGRON_STEP_HTTP_IMAGE` and
+`DAGRON_STEP_FETCH_IMAGE`); a secret in a service's environment
+(`value_from: { secret: … }` under a service's `env`); agents and conversations
+(`type: agent`); a run's attestations (`DAGRON_ATTEST_SIGNING_KEY`,
+`DAGRON_ATTEST_PUBKEYS`); a budget for the Kubernetes executor's API calls
+(`DAGRON_KUBE_QPS`, `DAGRON_KUBE_BURST`); a cap on each team's runs in flight
+(`MAX_INFLIGHT_RUNS_PER_TEAM`); history from a read replica
+(`DATABASE_REPLICA_URL`, `DAGRON_REPLICA_HORIZON_SECS`); a bound on how far
+back a run list reads (`DAGRON_RUN_LIST_MAX_DAYS`); the in-flight caps in
+dagron-api (`MAX_INFLIGHT_RUNS`, `MAX_INFLIGHT_TASKS`, read by dagron-api too
+now, and off there unless set); a pipeline run from the console (the chart sets
+`DAGRON_CI_URL` when `ci.enabled`); and `dagron-step-tf`, which draws a
+Terraform or OpenTofu plan at its approval gate.
+
+### Before you start
+
+| If you… | What changed | Do this first |
+|---|---|---|
+| read a long task output from a run's detail (`tasks[].output` of `GET /api/runs/{id}`, the engine's `GET /runs/{id}`, an SDK's `get_run`, `dagron_get_run`) | It is the **end** of the output: its last 16384 characters, after its trailing whitespace, with `output_chars` (the whole length) and `output_truncated`. A run's own result (`result_from`, `…/wait`'s `result`) is whole as before | Read the whole from `GET /api/runs/{id}/tasks/{tid}/output`, a window at a time (the SDKs' `get_task_output`, or `read_task_output` for all of it in one string; `getTaskOutput`/`readTaskOutput` in TypeScript; `dagron_get_task_output` over MCP) |
+| use `dagron-step-sql` with `password=` in `SQL_DSN`'s query | Refused, as a password in the DSN's userinfo was: nothing masks a DSN, so it was printed in the clear | Take it out of `SQL_DSN` and give it as `SQL_PASSWORD`, from a dagron secret (`value_from: { secret: … }`) |
+| run a step image (`dagron-step-spark`, `-tf`, `-sql`, `-mcp`) with a `command:` that starts with the verb (`["submit", …]`, `["graph"]`) | The images set no entrypoint now, and their binary is their `CMD`, so a task's `command` is its whole argv on every executor. A verb alone worked on the Docker executor only | Name the binary first: `command: ["dagron-step-spark", "submit", …]`, which is what ran on Kubernetes already. Likewise `docker run mancube/dagron-step-tf dagron-step-tf graph` |
+| read a step's progress lines in its task's output (a log alert, a `when:` on a `scalar`) | `dagron-step-sql`, `-spark` and `-mcp` log to stderr, and only warnings and errors unless `LOG_LEVEL` or `RUST_LOG` asks for more, so a `scalar`'s value is its output alone. The Docker and Kubernetes executors still keep stderr in a task's output | Set `LOG_LEVEL=info` on the task where you read those lines; on the local executor they are in its log, not its output. Where a `when:` reads a `scalar` on Docker or Kubernetes, `LOG_LEVEL=error` keeps a warning out of it |
+| use `step: connector` | It asks the connector's `check` before `discover`, and a `FAILED` check fails the run with the connector's own reason. A line the connector prints on stdout that is no message is counted, not logged | A connector whose `check` needs more than its `read` (a scope, an endpoint) fails now: give it what `check` needs. To see the stray lines while debugging, `log_stray: true` in `with:` |
+| run the Terraform examples (`plan_review_apply.yaml`, `iac-library`'s `tf_stage`, the destroy, lifecycle and promotion flows) | No plan text in the log or the artifacts; the saved plan stays beside the stack and only its digest is an artifact, which `apply` checks; the gate shows the plan as a graph | Put `dagron-step-tf` on the worker's PATH (or run its image); `drift_check` and `pr_check` need `jq`. A library or workflow saved from the old files keeps working as before until it is saved again |
+| stop or roll engines while work runs | On SIGTERM or SIGINT an engine claims nothing more, stops every execution it has out as a cancel does, and exits once they are stopped; a second signal exits at once. The tasks' rows are left for another engine, which dispatches them again. A cancel, a stop or a timeout also reads `stopping` until the work is seen gone (at most the task's grace and 15 s past it, `STOP_CONFIRM_SECS`) | Drain before you roll, as the procedure says, or accept that running tasks are stopped and run again: tasks must be safe to run twice, as they always had to be |
+| implement dagron-core's `Meter` trait (an embedder) | `on_task_completed` takes a `TaskEnd { key, task_id, success }`, `key` naming one end however often it is told | Take the new argument; count an end once by its `key` |
+| submit at the in-flight caps | A submit at `MAX_INFLIGHT_RUNS`, or with no room under `MAX_INFLIGHT_TASKS`, is a `429` before its spec is read, where a body that did not parse used to be a `400` first; the ingest actor dead-letters a run with more tasks than `MAX_INFLIGHT_TASKS` | Treat a `429` as "come back later" and retry it with a backoff (the engine's says `Retry-After`; dagron-api's does not); redrive such a dead letter once the cap allows it |
 
 ## Upgrading to 0.11.2
 
@@ -99,10 +196,16 @@ back is pulling the 0.11.1 images again. The procedure is the usual one:
 DAGRON_VERSION=0.11.2 docker compose -f compose.quickstart.yaml pull
 DAGRON_VERSION=0.11.2 docker compose -f compose.quickstart.yaml up -d
 # or, with dagron-ci: the same two lines against compose.ci.yaml
-helm upgrade dagron oci://registry-1.docker.io/mancube/dagron --version 0.11.2 --reuse-values
+# or, with Helm 3.14 or later (--reuse-values would keep the old chart's
+# image tags, as it keeps all of the old chart's defaults):
+helm upgrade dagron oci://registry-1.docker.io/mancube/dagron --version 0.11.2 --reset-then-reuse-values
 ```
 
-0.11.2 fixes two submission bugs and nothing else, so there is nothing to do
+An image tag you once set yourself is kept by that upgrade, and Helm before
+3.14 has no `--reset-then-reuse-values`: for either, see
+[image tags, and Helm before 3.14](#image-tags-and-helm-before-314).
+
+0.11.2 fixes two submission bugs and nothing else that ships, so there is nothing to do
 but upgrade: a workflow that listed the same dependency twice
 (`depends_on: [b, b]`) passed validation and then never ran — run creation
 died on the dependency table's uniqueness — and a workflow saved with a UTF-8
@@ -120,8 +223,14 @@ back is pulling the 0.11.0 images again. The procedure is the usual one:
 DAGRON_VERSION=0.11.1 docker compose -f compose.quickstart.yaml pull
 DAGRON_VERSION=0.11.1 docker compose -f compose.quickstart.yaml up -d
 # or, with dagron-ci: the same two lines against compose.ci.yaml
-helm upgrade dagron oci://registry-1.docker.io/mancube/dagron --version 0.11.1 --reuse-values
+# or, with Helm 3.14 or later (--reuse-values would keep the old chart's
+# image tags, as it keeps all of the old chart's defaults):
+helm upgrade dagron oci://registry-1.docker.io/mancube/dagron --version 0.11.1 --reset-then-reuse-values
 ```
+
+An image tag you once set yourself is kept by that upgrade, and Helm before
+3.14 has no `--reset-then-reuse-values`: for either, see
+[image tags, and Helm before 3.14](#image-tags-and-helm-before-314).
 
 New in 0.11.1 and off until you use it, so nothing to do unless you adopt it:
 `dagron-step-sql` on Snowflake, BigQuery and Databricks (`SQL_ENGINE=snowflake`,

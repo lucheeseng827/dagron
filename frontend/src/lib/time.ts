@@ -46,6 +46,29 @@ export function absTime(iso: string | null | undefined): string {
   return `${local} (local) · ${d.toISOString().replace(".000Z", "Z")} UTC`;
 }
 
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/// Compact local wall-clock time for a list cell: "30 Oct 23:19:54", with the
+/// year only when it is not `now`'s ("30 Oct 2025 23:19:54"). Falls back to the
+/// raw string when unparseable.
+export function clockTime(iso: string, now: Date = new Date()): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const year = d.getFullYear() === now.getFullYear() ? "" : ` ${d.getFullYear()}`;
+  return `${d.getDate()} ${MONTHS[d.getMonth()]}${year} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+/// A list's time cell, relative ("2h ago") or absolute (`clockTime`) as the
+/// viewer chose, with the other form in its tooltip either way, ahead of the
+/// full `absTime`.
+export function timeCell(iso: string, absolute: boolean, now: Date = new Date()): { text: string; title: string } {
+  const full = absTime(iso);
+  return absolute
+    ? { text: clockTime(iso, now), title: `${timeAgo(iso)} · ${full}` }
+    : { text: timeAgo(iso), title: full };
+}
+
 /// Seconds → compact human duration ("45s", "3m 20s", "2h 5m"). Rounds the
 /// total first so boundary values (119.5) normalize to "2m", never "1m 60s".
 export function durationSecs(secs: number | null | undefined): string {

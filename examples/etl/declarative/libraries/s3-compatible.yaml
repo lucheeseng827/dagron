@@ -1,0 +1,53 @@
+# etl-library for an S3-compatible store reached by an endpoint and a key pair:
+# MinIO, Cloudflare R2, Ceph RGW. Save it under its name in place of
+# ../etl-library.yaml; the pipelines do not change, only their `input` and
+# `output` parameters (s3://bucket/key).
+#
+#   make etl-up-s3                                   # the laptop stack with a MinIO beside it
+#   make etl-load LIBRARY=libraries/s3-compatible.yaml
+#   make etl-run PIPELINE=orders-clean \
+#     PARAMS="input=s3://etl/samples/orders_clean/input.csv output=s3://etl/out/orders_clean.csv"
+#
+# The endpoint is this installation's, so it is the library's to pin
+# (`s3_endpoint`). The keys are dagron secrets, S3_ACCESS_KEY_ID and
+# S3_SECRET_ACCESS_KEY, never in a spec: an environment's secrets
+# (PUT /api/environments/{id}/secrets/{name}), or the engine's own
+# DAGRON_SECRET_<NAME>, which is how compose.etl.yaml gives the laptop's MinIO
+# keys to the engine.
+name: etl-library
+tags: [library]
+
+templates:
+  - name: csv-clean
+    parameters:
+      input: ""
+      output: ""
+      recipe: ""
+      # where the dropped rows go, with the step and the reason; "" for none
+      rejects: ""
+      image: mancube/dagron-step-csv:0.12
+      s3_endpoint: http://minio:9000
+      s3_region: us-east-1
+      # "true" for a plain-http endpoint (a laptop, a closed network)
+      s3_allow_http: "true"
+    tasks:
+      - name: step
+        docker_image: "{{ image }}"
+        image_pull_policy: if_not_present
+        command: ["dagron-step-csv"]
+        timeout_secs: 3600
+        resources:
+          requests: { cpu: 250m, memory: 128Mi }
+          limits:   { memory: 512Mi }
+        env:
+          - { name: CSV_INPUT,  value: "{{ input }}" }
+          - { name: CSV_OUTPUT, value: "{{ output }}" }
+          - { name: CSV_RECIPE, value: "{{ recipe }}" }
+          - { name: CSV_REJECTS, value: "{{ rejects }}" }
+          - { name: AWS_ENDPOINT_URL, value: "{{ s3_endpoint }}" }
+          - { name: AWS_REGION,       value: "{{ s3_region }}" }
+          - { name: AWS_ALLOW_HTTP,   value: "{{ s3_allow_http }}" }
+          - { name: AWS_ACCESS_KEY_ID,     value_from: { secret: S3_ACCESS_KEY_ID } }
+          - { name: AWS_SECRET_ACCESS_KEY, value_from: { secret: S3_SECRET_ACCESS_KEY } }
+
+tasks: []

@@ -16,10 +16,10 @@
 | Tag | Notes |
 |---|---|
 | `latest` | newest release |
-| `0.11.2` | pinned version (= current `latest`) |
-| `0.11` | floating minor — newest `0.11.x` |
+| `0.12.0` | pinned version (= current `latest`) |
+| `0.12` | floating minor — newest `0.12.x` |
 
-Pin in production: `mancube/dagron-api:0.11.2`.
+Pin in production: `mancube/dagron-api:0.12.0`.
 
 ## Run
 
@@ -29,7 +29,7 @@ docker run -p 8080:8080 \
   -e DAGRON_JWT_SECRET=replace-with-a-32+char-signing-key \
   -e DAGRON_ADMIN_EMAIL=admin@local \
   -e DAGRON_ADMIN_PASSWORD=replace-with-a-strong-password \
-  mancube/dagron-api:0.11.2
+  mancube/dagron-api:0.12.0
 ```
 
 ## Configuration (env)

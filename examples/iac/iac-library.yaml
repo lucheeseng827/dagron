@@ -30,11 +30,15 @@
 #     nothing, and is skipped when the plan failed, the review was rejected or the
 #     apply failed. Give a later stage's `depends_on` the earlier call and it starts
 #     only after `done`, so a stage that did not finish never promotes;
-#   - the approver reads `plan_<env>/plan.txt`, `binds` pins the approval to the
-#     exact bytes shown, and `apply` re-checks them before touching anything.
+#   - the approver reads `plan_<env>/tfgraph.json` (Pulumi: `plan_<env>/plan.txt`, each
+#     step's op and URN), `binds` pins the approval to what was shown and to the plan's
+#     digest, and `apply` checks them before touching anything;
+#   - no value reaches a log or an artifact: the saved plan stays beside the stack, the
+#     plan's text goes to /dev/null, and apply's outputs are kept out of the log.
 # Every task runs where the stack's directory is checked out and shares one
 # filesystem (a single worker, or a shared volume). `tf_stage` also needs `jq` on the
-# worker's PATH: its destroy guard reads the plan's JSON.
+# worker's PATH: its destroy guard reads the plan's JSON; and `dagron-step-tf`, which
+# turns that JSON into the graph the Approvals page draws.
 #
 # Pulumi caveat: Terraform applies the very plan file that was reviewed. Pulumi's
 # saved plans are still experimental, so `pulumi_stage` binds the reviewed preview
@@ -100,16 +104,22 @@ templates:
             exec 2>&1
             set -e
             A="${DAGRON_ARTIFACTS:-/tmp/dagron-${DAGRON_RUN_ID:-demo}}/plan_{{ env }}"; mkdir -p "$A"
+            # The saved plan holds every value in the clear, so it stays beside the stack
+            # (mode 700, pruned after a day), never under $A, where anyone signed in can
+            # read it. Only its digest is an artifact, and the review pins that.
+            D="$(cd '{{ tf_dir }}' && pwd -P)/.terraform/dagron-plans"; P="$D/${DAGRON_RUN_ID:-demo}/plan_{{ env }}"
+            mkdir -p "$P"; chmod 700 "$D"
+            find "$D" -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf {} +
             rm -f "$A/changed"
             {{ tool }} -chdir='{{ tf_dir }}' workspace select -or-create '{{ env }}'
             set +e
-            {{ tool }} -chdir='{{ tf_dir }}' plan -input=false -no-color -lock-timeout=5m -detailed-exitcode -var environment='{{ env }}' -out="$A/tfplan"
+            # Its text is every value in the clear too: not into the log.
+            {{ tool }} -chdir='{{ tf_dir }}' plan -input=false -no-color -lock-timeout=5m -detailed-exitcode -var environment='{{ env }}' -out="$P/tfplan" > /dev/null
             rc=$?
             set -e
             case "$rc" in
-              0) ;;
+              0) rm -rf "$P"; rmdir "${P%/*}" 2>/dev/null || true; echo "no changes" ;;
               2)
-                {{ tool }} -chdir='{{ tf_dir }}' show -no-color "$A/tfplan" > "$A/plan.txt"
                 # Resource deletions only. `actions` also appears under `output_changes` and
                 # `resource_drift`, so counting every `"actions"` refuses a deploy that merely drops
                 # an output, or re-creates something deleted outside Terraform. A replace is
@@ -119,9 +129,16 @@ templates:
                 # an `&&` list, where set -e does not stop the step. Held in a variable, not a file:
                 # the JSON carries sensitive values in clear and everything under $A is an artifact.
                 # `jq -e` also fails on empty input, so a missing jq or a non-JSON plan stops here too.
-                plan_json=$({{ tool }} -chdir='{{ tf_dir }}' show -json "$A/tfplan")
+                plan_json=$({{ tool }} -chdir='{{ tf_dir }}' show -json "$P/tfplan")
                 n=$(printf '%s' "$plan_json" | jq -e '[.resource_changes[]? | select(any(.change.actions[]; . == "delete"))] | length')
                 echo "resources this plan deletes or replaces: $n"
+                # The graph the Approvals page draws, each resource's change in it with
+                # what is sensitive masked, so it can sit under $A where the JSON cannot.
+                # The configuration's graph (addresses only, no values) lets the plan graph
+                # see through `locals`; if it cannot be made, the step reads the plan alone.
+                {{ tool }} -chdir='{{ tf_dir }}' graph > "$P/graph.dot" 2>/dev/null || : > "$P/graph.dot"
+                printf '%s' "$plan_json" | dagron-step-tf graph --dot "$P/graph.dot" > "$A/tfgraph.json"
+                sha256sum "$P/tfplan" > "$A/tfplan.sha256"
                 if [ "$n" -gt 0 ] && [ "{{ allow_destroy }}" != "true" ]; then
                   echo "refusing: pass allow_destroy=true to permit deletions"; exit 3
                 fi
@@ -140,8 +157,8 @@ templates:
         depends_on: [changed]
         when: "{{ gated }} == true and {{ tasks.changed.output }} == changes"
         approval_message: "{{ message }}"
-        approval_show: ["plan_{{ env }}/plan.txt"]
-        binds: ["plan_{{ env }}/tfplan", "plan_{{ env }}/plan.txt"]
+        approval_show: ["plan_{{ env }}/tfgraph.json"]
+        binds: ["plan_{{ env }}/tfplan.sha256", "plan_{{ env }}/tfgraph.json"]
         # approvers: ["group:release"]
         # not_triggerer: true
         approval_timeout_secs: 14400
@@ -160,8 +177,18 @@ templates:
             if [ "{{ gated }}" = "true" ]; then
               (cd "$R" && sha256sum -c "{{ env }}.review/approved.sha256")
             fi
+            # Gated or not, the plan applied is the one planned: checked by its digest.
+            P="$(cd '{{ tf_dir }}' && pwd -P)/.terraform/dagron-plans/${DAGRON_RUN_ID:-demo}/plan_{{ env }}"
+            sha256sum -c "$R/plan_{{ env }}/tfplan.sha256"
             {{ tool }} -chdir='{{ tf_dir }}' workspace select '{{ env }}'
-            {{ tool }} -chdir='{{ tf_dir }}' apply -input=false -no-color -lock-timeout=5m "$R/plan_{{ env }}/tfplan"
+            # `Outputs:` prints what a plan may not mark sensitive: cut from the log as
+            # it streams (awk, flushed per line), the apply's own status kept.
+            set +e
+            { {{ tool }} -chdir='{{ tf_dir }}' apply -input=false -no-color -lock-timeout=5m "$P/tfplan"; echo $? > "$P/rc"; } | awk '/^Outputs:/ { cut = 1 } !cut { print; fflush() }'
+            set -e
+            rc=$(cat "$P/rc")
+            rm -rf "$P"; rmdir "${P%/*}" 2>/dev/null || true
+            exit "$rc"
         timeout_secs: 3600
 
       # The stage's exit, so the next call starts after it. It runs when the plan was
@@ -197,11 +224,14 @@ templates:
             set -e
             A="${DAGRON_ARTIFACTS:-/tmp/dagron-${DAGRON_RUN_ID:-demo}}/plan_{{ env }}"; mkdir -p "$A"
             rm -f "$A/changed"
-            pulumi preview --cwd '{{ pulumi_dir }}' --stack '{{ env }}' --non-interactive --color never --json > "$A/preview.json"
-            jq -S -c '.changeSummary // {}' "$A/preview.json" > "$A/summary.json"
-            jq -r '.steps[] | select(.op != "same") | "\(.op)\t\(.urn)"' "$A/preview.json" > "$A/plan.txt"
+            # The preview's JSON carries the resources' inputs: a private temporary,
+            # never under $A. What is kept is the counts and each step's op and URN.
+            T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+            pulumi preview --cwd '{{ pulumi_dir }}' --stack '{{ env }}' --non-interactive --color never --json > "$T/preview.json"
+            jq -S -c '.changeSummary // {}' "$T/preview.json" > "$A/summary.json"
+            jq -r '.steps[] | select(.op != "same") | "\(.op)\t\(.urn)"' "$T/preview.json" > "$A/plan.txt"
             cat "$A/plan.txt"
-            n=$(jq '[.steps[] | select(.op == "delete" or .op == "replace" or .op == "delete-replaced")] | length' "$A/preview.json")
+            n=$(jq '[.steps[] | select(.op == "delete" or .op == "replace" or .op == "delete-replaced")] | length' "$T/preview.json")
             echo "resources this preview deletes or replaces: $n"
             if [ "$n" -gt 0 ] && [ "{{ allow_destroy }}" != "true" ]; then
               echo "refusing: pass allow_destroy=true to permit deletions"; exit 3
@@ -242,15 +272,17 @@ templates:
             fi
             # Pulumi cannot apply a reviewed plan file, so check the stack still
             # previews to what the approver read before applying anything.
-            pulumi preview --cwd '{{ pulumi_dir }}' --stack '{{ env }}' --non-interactive --color never --json > "$A/preview.now.json"
-            jq -S -c '.changeSummary // {}' "$A/preview.now.json" > "$A/summary.now.json"
+            T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+            pulumi preview --cwd '{{ pulumi_dir }}' --stack '{{ env }}' --non-interactive --color never --json > "$T/preview.now.json"
+            jq -S -c '.changeSummary // {}' "$T/preview.now.json" > "$A/summary.now.json"
             if ! cmp -s "$A/summary.json" "$A/summary.now.json"; then
               echo "refusing: the stack no longer previews to what was reviewed"
               echo "reviewed: $(cat "$A/summary.json")"
               echo "now:      $(cat "$A/summary.now.json")"
               exit 4
             fi
-            pulumi up --cwd '{{ pulumi_dir }}' --stack '{{ env }}' --non-interactive --color never --skip-preview --yes
+            # Stack outputs may hold what is not marked secret: not into the log.
+            pulumi up --cwd '{{ pulumi_dir }}' --stack '{{ env }}' --non-interactive --color never --skip-preview --yes --suppress-outputs
         timeout_secs: 3600
 
       # The stage's exit, so the next call starts after it. It runs when the plan was

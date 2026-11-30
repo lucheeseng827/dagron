@@ -15,7 +15,7 @@ You usually do **not** deploy this image. You copy the binary into whatever imag
 
 ```dockerfile
 FROM your-task-image:1.2.3
-COPY --from=mancube/dagron-step-spark:0.11 \
+COPY --from=mancube/dagron-step-spark:0.12 \
      /usr/local/bin/dagron-step-spark /usr/local/bin/dagron-step-spark
 ```
 
@@ -54,6 +54,7 @@ Entirely by environment, like every other dagron step.
 | `SPARK_CONF_*` | extra `sparkConf` / `--conf` — `SPARK_CONF_SPARK_EXECUTOR_INSTANCES=4` → `spark.executor.instances=4` |
 | `SPARK_MASTER`, `SPARK_SUBMIT_BIN` | for `spark-submit` |
 | `SPARK_REST_URL`, `SPARK_REST_BODY`(`_FILE`), `SPARK_REST_HANDLE_PATH`, `SPARK_REST_HEADER_*` | for `rest` |
+| `LOG_LEVEL` / `RUST_LOG` | how much the step logs, to stderr (default `warn`: stdout is the task's output, and the Docker and Kubernetes executors keep stderr in it too) |
 
 ## Use it in a DAG
 
@@ -86,7 +87,7 @@ tasks:
 | Tag | Notes |
 |---|---|
 | `latest` | newest release |
-| `0.11` | floating minor — newest `0.11.x` |
+| `0.12` | floating minor — newest `0.12.x` |
 
 Pin in production — pick the newest published tag rather than copying a version from this page, which ages.
 

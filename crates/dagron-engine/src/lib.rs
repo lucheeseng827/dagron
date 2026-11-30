@@ -7,6 +7,8 @@
 //! run-lifecycle hooks).
 
 pub mod hooks;
+// A run's attestation, one part of its end.
+mod attest;
 pub use hooks::Seams;
 // What release this is, and the answer to `--version`: for the binaries built
 // on this crate, which call it before [`run`].
@@ -746,13 +748,35 @@ async fn poll_defer_http(
 /// arm of this bool: a cancelled task did not succeed, and calling it a failure
 /// would inflate the failure rate and spend the very quota the seam exists to
 /// protect. Counting cancellations needs its own signal, not a coerced one.
-async fn task_finished(metrics: &Metrics, seams: &Seams, success: bool) {
-    if success {
+async fn task_finished(metrics: &Metrics, seams: &Seams, task_id: &str, success: bool) {
+    task_finished_as(metrics, seams, &hooks::TaskEnd::once(task_id, success)).await;
+}
+
+/// [`task_finished`] for an end with a key of its own: a queued end, told
+/// again after a crash with the same key ([`hooks::TaskEnd::queued`]).
+async fn task_finished_as(metrics: &Metrics, seams: &Seams, end: &hooks::TaskEnd) {
+    if end.success {
         metrics.inc_succeeded();
     } else {
         metrics.inc_failed();
     }
-    seams.meter.on_task_completed(success).await;
+    seams.meter.on_task_completed(end).await;
+}
+
+/// Count up to a batch of the tasks that ended outside an engine's own
+/// completion: claimed for `taker` ([`db::claim_finishes`]), each told as
+/// [`task_finished`] tells the tasks an engine marks itself, under its queue
+/// row's key ([`hooks::TaskEnd::queued`]), then dropped. An engine killed
+/// before the drop leaves its claim to lapse, and the ends are told again with
+/// the same keys. Returns how many it counted.
+async fn count_finishes(pool: &db::Pool, metrics: &Metrics, seams: &Seams, taker: &str) -> Result<usize> {
+    let claimed = db::claim_finishes(pool, taker, db::SWEEP_BATCH).await?;
+    for finish in &claimed {
+        task_finished_as(metrics, seams, &hooks::TaskEnd::queued(finish.id, &finish.task_id, finish.succeeded))
+            .await;
+    }
+    db::drop_finishes(pool, &claimed.iter().map(|f| f.id).collect::<Vec<_>>()).await?;
+    Ok(claimed.len())
 }
 
 /// The datasets a finished run read and wrote, for its OpenLineage event.
@@ -789,11 +813,190 @@ async fn run_lineage_datasets(pool: &db::Pool, run_id: &str) -> dagron_lineage::
     dagron_lineage::RunDatasets { inputs, outputs }
 }
 
-/// How long a task that was asked to stop, and whose work was not seen gone,
-/// is left before it is looked for again ([`db::release_stopping_task`]). A
-/// teardown takes up to twenty seconds of its own, so a workload that will
-/// not go is asked about twice a minute or so.
-const STOP_RETRY_SECS: i64 = 10;
+/// What a task whose stop was not confirmed says, in its output, its log and
+/// its run's output ([`db::settle_unconfirmed_stop`]): that, and its
+/// worker's reason.
+fn unconfirmed_stop_note(reason: Option<&str>) -> String {
+    match reason.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(reason) => format!("stop not confirmed: {reason}"),
+        None => "stop not confirmed".to_string(),
+    }
+}
+
+#[cfg(all(test, feature = "ops", feature = "sqlite"))]
+mod unconfirmed_stop_tests {
+    use super::*;
+
+    /// A stop its worker could not confirm in time ends the task and its run
+    /// `cancelled`, on SQLite as on Postgres, and both say so.
+    #[tokio::test]
+    async fn a_stop_not_confirmed_ends_the_run_cancelled_and_says_so() {
+        let path = std::env::temp_dir().join(format!("m54-unconfirmed-{}.db", uuid::Uuid::new_v4()));
+        let pool = db::init_pool(path.to_str().unwrap()).await.unwrap();
+        let yaml = "name: held\ntasks:\n- name: a\n  command: [\"true\"]\n";
+        let dag = dag::DagGraph::from_yaml(yaml).unwrap();
+        let run = db::create_run(&pool, &dag, yaml).await.unwrap();
+        // The engine's claim of the task, as the one statement it is.
+        let (task, fence): (String, i64) = sqlx::query_as(
+            "UPDATE task_runs SET status = 'running', claimed_by = 'w', version = version + 1
+             WHERE run_id = ? RETURNING id, version",
+        )
+        .bind(&run)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let note = unconfirmed_stop_note(Some("its stop was not confirmed within 35 s"));
+        assert_eq!(note, "stop not confirmed: its stop was not confirmed within 35 s");
+        assert_eq!(unconfirmed_stop_note(Some("  ")), "stop not confirmed");
+
+        assert!(
+            !db::settle_unconfirmed_stop(&pool, &task, "w", fence, &note).await.unwrap(),
+            "a task not asked to stop is not settled"
+        );
+        assert_eq!(db::cancel_run(&pool, &run).await.unwrap().unwrap().stopping, 1);
+        assert!(!db::settle_unconfirmed_stop(&pool, &task, "w", fence + 1, &note).await.unwrap());
+        assert!(db::settle_unconfirmed_stop(&pool, &task, "w", fence, &note).await.unwrap());
+
+        let (status, output): (String, Option<String>) =
+            sqlx::query_as("SELECT status, output FROM task_runs WHERE id = ?")
+                .bind(&task)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!((status.as_str(), output.as_deref()), ("cancelled", Some(note.as_str())));
+        let (status, output): (String, Option<String>) =
+            sqlx::query_as("SELECT status, output FROM workflow_runs WHERE id = ?")
+                .bind(&run)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!((status.as_str(), output.as_deref()), ("cancelled", Some(note.as_str())));
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A cancel is asked, and the work then succeeds by itself before the
+    /// stop reaches it: the task ends `cancelled`, its output kept with a
+    /// note that it completed before the stop took effect, the note in its
+    /// log and as its run's output; its dependent stays called off, and
+    /// nothing of it is ready to run again.
+    #[tokio::test]
+    async fn work_that_succeeds_after_a_cancel_is_cancelled_with_its_output_kept() {
+        let path = std::env::temp_dir().join(format!("m54-done-first-{}.db", uuid::Uuid::new_v4()));
+        let pool = db::init_pool(path.to_str().unwrap()).await.unwrap();
+        let yaml = "name: deploy\ntasks:\n- name: a\n  command: [\"true\"]\n- name: b\n  command: [\"true\"]\n  depends_on: [a]\n";
+        let dag = dag::DagGraph::from_yaml(yaml).unwrap();
+        let run = db::create_run(&pool, &dag, yaml).await.unwrap();
+        let (task, fence): (String, i64) = sqlx::query_as(
+            "UPDATE task_runs SET status = 'running', claimed_by = 'w', version = version + 1
+             WHERE run_id = ? AND name = 'a' RETURNING id, version",
+        )
+        .bind(&run)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(db::cancel_run(&pool, &run).await.unwrap().unwrap().stopping, 1);
+
+        // The worker's result: the task's own success.
+        assert!(
+            !db::mark_task_succeeded(&pool, &task, "w", fence, Some("deployed v42".into()))
+                .await
+                .unwrap(),
+            "not marked succeeded"
+        );
+        let (status, output, log): (String, Option<String>, Option<String>) =
+            sqlx::query_as("SELECT status, output, log FROM task_runs WHERE id = ?")
+                .bind(&task)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "cancelled");
+        assert_eq!(
+            output.as_deref(),
+            Some(format!("deployed v42\n{}", db::COMPLETED_BEFORE_STOP).as_str()),
+            "its output kept, and the note after it"
+        );
+        assert!(log.unwrap_or_default().contains(db::COMPLETED_BEFORE_STOP), "a line of its log");
+        let (status, output): (String, Option<String>) =
+            sqlx::query_as("SELECT status, output FROM workflow_runs WHERE id = ?")
+                .bind(&run)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!((status.as_str(), output.as_deref()), ("cancelled", Some(db::COMPLETED_BEFORE_STOP)));
+        let others: Vec<(String, String)> =
+            sqlx::query_as("SELECT name, status FROM task_runs WHERE run_id = ? ORDER BY name")
+                .bind(&run)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            others,
+            [("a".to_string(), "cancelled".to_string()), ("b".to_string(), "cancelled".to_string())],
+            "its dependent stays called off, and nothing is to run again"
+        );
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// The longest an engine that was asked to stop waits for its workers to say
+/// the work they run is stopped. Each worker bounds its own wait by the
+/// task's grace and less than a minute past it, so this is reached only by a
+/// task whose grace is near the longest one may name, or a worker that never
+/// answers.
+const SHUTDOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(
+    executor::MAX_STOP_GRACE_SECS + executor::STOP_CONFIRM_SECS + 30,
+);
+
+/// The signals that ask the engine to stop: SIGTERM and SIGINT, each heard
+/// from the moment this is made, however long the loop is busy between
+/// waits.
+struct Shutdown {
+    #[cfg(unix)]
+    signals: Option<(tokio::signal::unix::Signal, tokio::signal::unix::Signal)>,
+}
+
+impl Shutdown {
+    fn listen() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            let signals = match (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) {
+                (Ok(term), Ok(int)) => Some((term, int)),
+                (Err(e), _) | (_, Err(e)) => {
+                    warn!(error = %e, "could not listen for SIGTERM and SIGINT: a signal ends the engine where it stands");
+                    None
+                }
+            };
+            Self { signals }
+        }
+        #[cfg(not(unix))]
+        Self {}
+    }
+
+    /// The next signal. Never, where none could be listened for.
+    async fn next(&mut self) {
+        #[cfg(unix)]
+        {
+            match &mut self.signals {
+                Some((term, int)) => {
+                    tokio::select! {
+                        _ = term.recv() => {}
+                        _ = int.recv() => {}
+                    }
+                }
+                None => std::future::pending().await,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if tokio::signal::ctrl_c().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+}
 
 /// Feed the run-duration metrics for a run this engine just finalized.
 ///
@@ -1368,6 +1571,51 @@ async fn forge_status(
         .map_err(|e| format!("forge commit status post failed: {e:#}"))
 }
 
+/// The isolation floors of the agents whose conversations started the runs
+/// one tick dispatches: each run's asked once, and none at all asked where no
+/// agent has a floor.
+#[derive(Default)]
+struct AgentFloors {
+    any: Option<bool>,
+    of_run: std::collections::HashMap<String, Option<dagron_core::agent::StoredFloor>>,
+}
+
+impl AgentFloors {
+    async fn of(
+        &mut self,
+        pool: &db::Pool,
+        run_id: &str,
+    ) -> anyhow::Result<Option<dagron_core::agent::StoredFloor>> {
+        if self.any.is_none() {
+            self.any = Some(db::any_agent_floor(pool).await?);
+        }
+        if self.any == Some(false) {
+            return Ok(None);
+        }
+        if let Some(floor) = self.of_run.get(run_id) {
+            return Ok(floor.clone());
+        }
+        let floor = db::agent_floor_of_run(pool, run_id).await?;
+        self.of_run.insert(run_id.to_string(), floor.clone());
+        Ok(floor)
+    }
+}
+
+/// Why this engine cannot send a `type: agent` task's message, where it
+/// cannot: a conversation is served by a worker over the runner protocol,
+/// which dagron-api serves on Postgres alone, so on SQLite nothing would ever
+/// answer and the task would wait forever.
+fn agent_refusal() -> Option<&'static str> {
+    if cfg!(feature = "sqlite") {
+        Some(
+            "type: agent needs the Postgres build: a conversation is served by a worker over \
+             the runner protocol, which a SQLite installation does not have",
+        )
+    } else {
+        None
+    }
+}
+
 /// Resolve a spec's `notify.git` block into the target to post to. `None` when
 /// there is no block (the common case) or when the SHA did not resolve.
 ///
@@ -1436,6 +1684,15 @@ pub async fn run(seams: Seams) -> Result<()> {
                  or archive-azure); the published images have all three"
             );
         }
+    }
+
+    // `dagron attest keygen | pubkey | verify <file|-> | diff <a> <b>` — the
+    // run attestation's tools (`attest::run_cli`). Offline, and like `backup`
+    // before logging starts: what `keygen` and `pubkey` print is what a script
+    // reads, and a log line goes to stdout too.
+    if std::env::args().nth(1).as_deref() == Some("attest") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        return attest::run_cli(&args);
     }
 
     // Tunable, structured logging for the workflow controller (and the worker
@@ -1834,6 +2091,12 @@ pub async fn run(seams: Seams) -> Result<()> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
+    // A cap on each team's runs in flight (SCALE_ROADMAP 1.5), off unless set.
+    // A malformed entry stops the start, as POOLS does, rather than leave a
+    // team uncapped that the operator meant to cap.
+    let team_caps = Arc::new(dagron_core::inflight::TeamCaps::from_lookup(|key| {
+        std::env::var(key).ok()
+    })?);
     // How long GET /metrics may serve the datastore gauges from a cache
     // (SCALE_ROADMAP 0.3): what has not finished for METRICS_CACHE_SECS, the
     // history for METRICS_HISTORY_CACHE_SECS. Whole seconds; 0
@@ -1850,7 +2113,9 @@ pub async fn run(seams: Seams) -> Result<()> {
         .unwrap_or(3)
         .max(1);
 
-    info!(%worker_id, %dag_path, db = %redact_conn(&db_target), executor_kind = ?executor_kind, worker_count, %source_kind, max_inflight_runs, max_inflight_tasks, runner_classes = ?runner_classes, pools = ?pool_caps, "scheduler starting");
+    info!(%worker_id, %dag_path, db = %redact_conn(&db_target), executor_kind = ?executor_kind, worker_count, %source_kind, max_inflight_runs, max_inflight_tasks, team_caps = ?team_caps, runner_classes = ?runner_classes, pools = ?pool_caps, "scheduler starting");
+    // It expands workflows when it makes runs, as dagron-api does.
+    dagron_core::steps::log_default_images();
 
     // rustls 0.23 needs a process-level CryptoProvider before the kube client
     // opens TLS to the apiserver (KubeExecutor); install it once at startup.
@@ -1968,6 +2233,7 @@ pub async fn run(seams: Seams) -> Result<()> {
                 Arc::new(
                     kube_executor::KubeExecutor::connect(image, namespace)
                         .await?
+                        .with_metrics(Arc::clone(&metrics))
                         .with_privileged(privileged_allowed)
                         .await?,
                 )
@@ -1991,6 +2257,16 @@ pub async fn run(seams: Seams) -> Result<()> {
 
 
     let pool = db::init_pool(&db_target).await?;
+    // History read from a read replica where `DATABASE_REPLICA_URL` names
+    // one (SCALE_ROADMAP 1.2): what the API serves of it, never what the
+    // scheduler reads, so a build without the API opens none. Its lag is
+    // sampled from now on.
+    #[cfg(feature = "ops")]
+    let reads = {
+        let reads = dagron_core::replica::from_env(pool.clone())?;
+        reads.spawn_lag_check();
+        reads
+    };
     // The datastore's INVALID indexes: looked for now, so that the first
     // scrape has them, and again every few minutes, so that one rebuilt by
     // hand leaves the gauge without a restart.
@@ -2119,7 +2395,7 @@ pub async fn run(seams: Seams) -> Result<()> {
     // workflow source drains (future cron/schedule fires, live API). One-shot
     // file runs with no ops time-source still exit cleanly. Always-declared so the
     // drain check below compiles regardless of the `ops` feature.
-    #[allow(unused_mut)]
+    #[allow(unused_mut, unused_assignments)]
     let mut stay_resident = false;
 
     // ── v5/v6 ops: management API + leadership-gated cron and retention GC ──
@@ -2164,9 +2440,11 @@ pub async fn run(seams: Seams) -> Result<()> {
         // between them.
         let served = api::served(
             pool.clone(),
+            reads.clone(),
             Arc::clone(&metrics),
             max_inflight_runs,
             max_inflight_tasks,
+            Arc::clone(&team_caps),
             admission_gate.clone(),
             gauges,
         );
@@ -2264,8 +2542,8 @@ pub async fn run(seams: Seams) -> Result<()> {
                 // exports are purged. A misconfigured sink is a startup error:
                 // never fall back to purging unarchived history.
                 let archive = gc::ArchiveSink::from_env()?;
-                let (p, l) = (pool.clone(), Arc::clone(&is_leader));
-                tokio::spawn(async move { gc::run(p, retention, interval, l, archive).await });
+                let (p, l, m) = (pool.clone(), Arc::clone(&is_leader), Arc::clone(&metrics));
+                tokio::spawn(async move { gc::run(p, retention, interval, l, archive, m).await });
             }
 
             // Stale-ready (unclaimable-class) alert — on by default in any
@@ -2333,6 +2611,7 @@ pub async fn run(seams: Seams) -> Result<()> {
             source: wf_source,
             max_inflight_runs,
             max_inflight_tasks,
+            team_caps: Arc::clone(&team_caps),
             exhausted: Arc::clone(&exhausted),
             metrics: Arc::clone(&metrics),
             source_name: source_kind.clone(),
@@ -2534,7 +2813,21 @@ pub async fn run(seams: Seams) -> Result<()> {
     // parts are registered before any run can end here, so that every end
     // written from now on is owed to each; `run_ended` is how Step 5 says a
     // run has ended, for its end to be done at once.
-    let end_parts = run_end::parts(Arc::clone(&seams.run_sink), lineage, forge.clone());
+    // Each run's end attested, where the engine is given a signing key: what
+    // it executed, signed and chained (`attest`). A key that cannot be read
+    // stops the start: attestation asked for and not done is a lie by
+    // omission.
+    // The executor the tasks run on, as classified above: an alias (`kube`)
+    // or an unknown value (which runs `local`) is not what a record names.
+    let attester = attest::Attester::from_env(executor_kind.label())?.map(Arc::new);
+    if let Some(attester) = &attester {
+        info!(
+            key_id = attester.key_id(),
+            "each run's end is attested ({})",
+            dagron_crypto::attest::SIGNING_KEY_ENV
+        );
+    }
+    let end_parts = run_end::parts(Arc::clone(&seams.run_sink), lineage, forge.clone(), attester);
     run_end::register(&pool, &end_parts).await?;
     let run_ended = Arc::new(tokio::sync::Notify::new());
     run_end::spawn(pool.clone(), end_parts.clone(), Arc::clone(&run_ended));
@@ -2832,6 +3125,17 @@ pub async fn run(seams: Seams) -> Result<()> {
         info!(path = %p.display(), "pressure gate armed — task claims pause while this file exists");
     }
 
+    // Asked to stop (SIGTERM, or SIGINT): nothing more is claimed, the work
+    // this engine runs is stopped as a cancel stops it (told, given its
+    // grace, killed, reaped or seen removed), and the engine exits once its
+    // workers have said so, or at `SHUTDOWN_WAIT` at most. A local task's
+    // process leads a process group of its own, so it no longer hears the
+    // terminal's Ctrl-C itself: the engine is what stops it. The rows are
+    // left as they are: another engine takes the tasks up once their leases
+    // lapse, as after any engine that went. A second signal exits at once.
+    let mut shutdown = Shutdown::listen();
+    let mut shutting_down: Option<tokio::time::Instant> = None;
+
     loop {
         // Tick timer — the recover→advance→dispatch→collect→reap span. A tick
         // pegging the CPU (a load-test finding) shows up as this histogram's
@@ -2844,7 +3148,9 @@ pub async fn run(seams: Seams) -> Result<()> {
         // nothing now. A terminal mark decremented dependents, so
         // re-enter the tick immediately instead of sleeping — on SQLite there
         // is no NOTIFY to wake us, and on Postgres this skips a listener round
-        // trip for work we already know exists.
+        // trip for work we already know exists. Also set for other work this
+        // tick made ready: a sub-workflow trigger resolved or re-armed as its
+        // child ended (Step 5a), and a child run it started.
         let mut newly_terminal = false;
 
         // ── Maintenance sweeps (docs/LOW_LATENCY.md A-4) ────────────────────
@@ -3132,11 +3438,24 @@ pub async fn run(seams: Seams) -> Result<()> {
                     }
                     tracing::info!(%task_id, approved, "approval gate timed out — auto-resolved");
                     // Both arms are terminal: `resolve_approval` writes `succeeded`
-                    // on approve and `failed` on reject. An approved gate is not
-                    // handed on to a worker, so this is its only completion.
-                    task_finished(&metrics, &seams, approved).await;
+                    // on approve and `failed` on reject, and queues the end to be
+                    // counted, as it does for a person's decision: the `finishes`
+                    // sweep counts it, once.
                 }
                 metrics.sweep_ran(Sweep::Approvals, pass.elapsed(), rows);
+            }
+
+            // Count the tasks that ended outside an engine's own completion
+            // (`db::queue_finish`): an approval resolved, an agent's answer, a
+            // job dagron-api refused a remote runner. Each is taken once,
+            // whichever engine takes it, so every scheduler may sweep.
+            if sweeps_due.runs(Sweep::Finishes) {
+                let pass = std::time::Instant::now();
+                let rows = count_finishes(&pool, &metrics, &seams, &worker_id).await?;
+                if rows as i64 >= db::SWEEP_BATCH {
+                    full_batch(&pool, &mut sweep_clock, &sweeps_due, Sweep::Finishes).await?;
+                }
+                metrics.sweep_ran(Sweep::Finishes, pass.elapsed(), rows);
             }
 
             // Resolve any `type: workflow` trigger whose child run has finished (#23):
@@ -3155,7 +3474,7 @@ pub async fn run(seams: Seams) -> Result<()> {
                     // A `repeat:` iteration that re-arms is not in this vec (the
                     // sweep `continue`s past it), so a conversation is metered once
                     // when it ends, not once per turn.
-                    task_finished(&metrics, &seams, succeeded).await;
+                    task_finished(&metrics, &seams, &task_id, succeeded).await;
                 }
                 if resolved.full {
                     full_batch(&pool, &mut sweep_clock, &sweeps_due, Sweep::Subworkflows).await?;
@@ -3191,11 +3510,11 @@ pub async fn run(seams: Seams) -> Result<()> {
                             instances,
                         } => {
                             tracing::info!(%task_id, succeeded, instances, "runtime fan-out joined");
-                            task_finished(&metrics, &seams, succeeded).await;
+                            task_finished(&metrics, &seams, &task_id, succeeded).await;
                         }
                         dagron_core::models::FanoutOutcome::Failed { reason } => {
                             tracing::warn!(%task_id, %reason, "runtime fan-out could not be resolved");
-                            task_finished(&metrics, &seams, false).await;
+                            task_finished(&metrics, &seams, &task_id, false).await;
                         }
                     }
                 }
@@ -3217,7 +3536,7 @@ pub async fn run(seams: Seams) -> Result<()> {
                         metrics.observe_sweep_lateness(Sweep::Waits, late);
                     }
                     tracing::info!(%task_id, "wait sensor elapsed — resolved");
-                    task_finished(&metrics, &seams, true).await;
+                    task_finished(&metrics, &seams, &task_id, true).await;
                 }
                 if resolved.full {
                     full_batch(&pool, &mut sweep_clock, &sweeps_due, Sweep::Waits).await?;
@@ -3290,7 +3609,7 @@ pub async fn run(seams: Seams) -> Result<()> {
                     if ready {
                         if db::resolve_url_wait(&pool, &task_id).await? {
                             tracing::info!(%task_id, %url, "http wait sensor endpoint ready (2xx) — resolved");
-                            task_finished(&metrics, &seams, true).await;
+                            task_finished(&metrics, &seams, &task_id, true).await;
                         }
                     } else {
                         let next_poll = (chrono::Utc::now()
@@ -3387,7 +3706,7 @@ pub async fn run(seams: Seams) -> Result<()> {
                                  registered poller, or defer.http.cancel), else it may still be \
                                  running"
                             );
-                            task_finished(&metrics, &seams, false).await;
+                            task_finished(&metrics, &seams, &park.id, false).await;
                             newly_terminal = true;
                         }
                         continue;
@@ -3504,7 +3823,7 @@ pub async fn run(seams: Seams) -> Result<()> {
                                     task_id = %park.id, handle = %park.external_handle,
                                     "deferred job succeeded — resolved"
                                 );
-                                task_finished(&metrics, &seams, true).await;
+                                task_finished(&metrics, &seams, &park.id, true).await;
                                 newly_terminal = true;
 
                                 // The third path that can succeed a producer
@@ -3549,7 +3868,7 @@ pub async fn run(seams: Seams) -> Result<()> {
                                     task_id = %park.id, handle = %park.external_handle,
                                     "deferred job failed — resolved"
                                 );
-                                task_finished(&metrics, &seams, false).await;
+                                task_finished(&metrics, &seams, &park.id, false).await;
                                 newly_terminal = true;
                             }
                         }
@@ -3727,7 +4046,7 @@ pub async fn run(seams: Seams) -> Result<()> {
                 let rows = resolved.done.len();
                 for (task_id, uri) in resolved.done {
                     tracing::info!(%task_id, dataset = %uri, "dataset sensor saw a new update — resolved");
-                    task_finished(&metrics, &seams, true).await;
+                    task_finished(&metrics, &seams, &task_id, true).await;
                 }
                 if resolved.full {
                     full_batch(&pool, &mut sweep_clock, &sweeps_due, Sweep::DatasetWaits).await?;
@@ -3917,7 +4236,11 @@ pub async fn run(seams: Seams) -> Result<()> {
         // file is removed — which is the point of a maintenance hold.
         let claims_paused = pressure_gate.poll();
         metrics.set_claims_paused(claims_paused);
-        let mut capacity = if claims_paused { 0 } else { workers.size().saturating_sub(in_flight) };
+        let mut capacity = if claims_paused || shutting_down.is_some() {
+            0
+        } else {
+            workers.size().saturating_sub(in_flight)
+        };
 
         // ── Step 3 (teardowns): stopping tasks nobody is watching ───────────
         // A task that was asked to stop, and whose lease has lapsed: the
@@ -4034,6 +4357,11 @@ pub async fn run(seams: Seams) -> Result<()> {
             // and the size of each that is not trusted.
             let mut run_classes = std::collections::HashMap::new();
             let mut run_sizes = std::collections::HashMap::new();
+            // The isolation floor of the agent whose conversation started each
+            // run dispatched this tick (`dagron_core::agent`), asked once a run;
+            // and whether any agent has one, asked once a tick, so that an
+            // installation with none pays one read.
+            let mut agent_floors = AgentFloors::default();
             for task in claimed {
                 // What the run this task is of is held to: its class is its
                 // record's, written with the run.
@@ -4045,6 +4373,9 @@ pub async fn run(seams: Seams) -> Result<()> {
                 if executor.prefetches() && !dagron_core::confine::confined(&class) {
                     prefetch_run(&executor, &pool, &task.run_id);
                 }
+                // Why this task is refused where its agent's floor, as
+                // stored, cannot be read: at the enforceability check below.
+                let mut agent_floor_unread: Option<String> = None;
                 let (mut ctx, max_attempts, retry_delay_secs, retry_max_delay_secs, retry_on_timeout, cache, sub_workflow, wait, gang_member, produces, carried_spec) = match &task.input {
                     Some(json) => match serde_json::from_str::<dag::TaskSpec>(json) {
                         Ok(mut spec) => {
@@ -4110,7 +4441,7 @@ pub async fn run(seams: Seams) -> Result<()> {
                                     )
                                     .await?
                                     {
-                                        task_finished(&metrics, &seams, false).await;
+                                        task_finished(&metrics, &seams, &task.id, false).await;
                                     }
                                     continue;
                                 }
@@ -4252,15 +4583,33 @@ pub async fn run(seams: Seams) -> Result<()> {
                             // the floor for such runs as well, over the first.
                             let class_floor =
                                 confinement.and(confining.as_ref()).map(|held| &held.floor);
-                            let isolation = match (&spec.isolation, &isolation_floor, class_floor) {
-                                (None, None, None) => None,
-                                (declared, floor, class_floor) => {
+                            // An agent's conversation started the run: its floor
+                            // raises the task as well, after the operator's.
+                            let agent_floor = match agent_floors.of(&pool, &task.run_id).await? {
+                                Some(Ok(floor)) => Some(floor),
+                                Some(Err(why)) => {
+                                    agent_floor_unread = Some(why);
+                                    None
+                                }
+                                None => None,
+                            };
+                            let isolation = match (&spec.isolation, &isolation_floor, class_floor, &agent_floor) {
+                                (None, None, None, None) => None,
+                                (declared, floor, class_floor, agent_floor) => {
                                     let declared = declared.clone().unwrap_or_default();
                                     let (effective, mut tightened) = match floor {
                                         Some(f) => declared.apply_floor(f),
                                         None => (declared, Vec::new()),
                                     };
                                     let effective = match class_floor {
+                                        Some(f) => {
+                                            let (effective, more) = effective.apply_floor(f);
+                                            tightened.extend(more);
+                                            effective
+                                        }
+                                        None => effective,
+                                    };
+                                    let effective = match agent_floor {
                                         Some(f) => {
                                             let (effective, more) = effective.apply_floor(f);
                                             tightened.extend(more);
@@ -4350,7 +4699,7 @@ pub async fn run(seams: Seams) -> Result<()> {
                             )
                             .await?
                             {
-                                task_finished(&metrics, &seams, false).await;
+                                task_finished(&metrics, &seams, &task.id, false).await;
                             }
                             continue;
                         }
@@ -4385,6 +4734,21 @@ pub async fn run(seams: Seams) -> Result<()> {
                     installation: installation.clone(),
                 });
 
+                // A floor its agent was given that cannot be read is refused
+                // as one that cannot be delivered: never run without it.
+                if let Some(why) = agent_floor_unread.take() {
+                    tracing::error!(
+                        task = %task.name, task_id = %task.id, error = %why,
+                        "the agent's isolation floor cannot be read — marking task failed"
+                    );
+                    if db::mark_task_failed(&pool, &task.id, &worker_id, task.version.saturating_add(1), Some(why))
+                        .await?
+                    {
+                        task_finished(&metrics, &seams, &task.id, false).await;
+                    }
+                    continue;
+                }
+
                 // Refuse a trust envelope this executor cannot deliver — as a
                 // terminal failure of THIS task, never of the loop. Same
                 // reasoning as the unparseable-spec arm above, with a sharper
@@ -4407,7 +4771,7 @@ pub async fn run(seams: Seams) -> Result<()> {
                         )
                         .await?
                         {
-                            task_finished(&metrics, &seams, false).await;
+                            task_finished(&metrics, &seams, &task.id, false).await;
                         }
                         continue;
                     }
@@ -4434,7 +4798,7 @@ pub async fn run(seams: Seams) -> Result<()> {
                         )
                         .await?
                         {
-                            task_finished(&metrics, &seams, false).await;
+                            task_finished(&metrics, &seams, &task.id, false).await;
                         }
                         continue;
                     }
@@ -4462,7 +4826,7 @@ pub async fn run(seams: Seams) -> Result<()> {
                         )
                         .await?
                         {
-                            task_finished(&metrics, &seams, false).await;
+                            task_finished(&metrics, &seams, &task.id, false).await;
                         }
                         continue;
                     }
@@ -4487,7 +4851,7 @@ pub async fn run(seams: Seams) -> Result<()> {
                         )
                         .await?
                         {
-                            task_finished(&metrics, &seams, false).await;
+                            task_finished(&metrics, &seams, &task.id, false).await;
                         }
                         continue;
                     }
@@ -4538,7 +4902,7 @@ pub async fn run(seams: Seams) -> Result<()> {
                             if db::mark_task_failed(&pool, &task.id, &worker_id, fence, Some(msg))
                                 .await?
                             {
-                                task_finished(&metrics, &seams, false).await;
+                                task_finished(&metrics, &seams, &task.id, false).await;
                             }
                             continue;
                         }
@@ -4547,7 +4911,7 @@ pub async fn run(seams: Seams) -> Result<()> {
                         // Already past: the sensor succeeds here and never parks,
                         // so this is the one place it can be counted.
                         if db::mark_task_succeeded(&pool, &task.id, &worker_id, fence, Some("wait elapsed".into())).await? {
-                            task_finished(&metrics, &seams, true).await;
+                            task_finished(&metrics, &seams, &task.id, true).await;
                         }
                     } else {
                         db::park_wait(&pool, &task.id, fence, &wake_dt.to_rfc3339()).await?;
@@ -4589,7 +4953,7 @@ pub async fn run(seams: Seams) -> Result<()> {
                         )
                         .await?
                         {
-                            task_finished(&metrics, &seams, false).await;
+                            task_finished(&metrics, &seams, &task.id, false).await;
                         }
                         continue;
                     }
@@ -4598,7 +4962,7 @@ pub async fn run(seams: Seams) -> Result<()> {
                         None => {
                             tracing::error!(task = %task.name, workflow = %child_name, "type: workflow names an unknown workflow — failing task");
                             if db::mark_task_failed(&pool, &task.id, &worker_id, fence, Some(format!("unknown workflow '{child_name}'"))).await? {
-                                task_finished(&metrics, &seams, false).await;
+                                task_finished(&metrics, &seams, &task.id, false).await;
                             }
                         }
                         // Built *with* the trigger's arguments as parameters, the
@@ -4614,13 +4978,35 @@ pub async fn run(seams: Seams) -> Result<()> {
                             Err(e) => {
                                 tracing::error!(task = %task.name, workflow = %child_name, error = %e, "child workflow spec no longer parses — failing task");
                                 if db::mark_task_failed(&pool, &task.id, &worker_id, fence, Some(format!("child workflow '{child_name}' invalid: {e}"))).await? {
-                                    task_finished(&metrics, &seams, false).await;
+                                    task_finished(&metrics, &seams, &task.id, false).await;
                                 }
                             }
                             Ok(child_dag) => match db::create_run_triggered(&pool, &child_dag, &child_yaml, &child_trigger).await {
                                 Ok(child_run) => {
-                                    db::park_subworkflow(&pool, &task.id, fence, &child_run).await?;
-                                    info!(task = %task.name, task_id = %task.id, workflow = %child_name, %child_run, "sub-workflow triggered — parking until it finishes");
+                                    if db::park_subworkflow(&pool, &task.id, fence, &child_run).await? {
+                                        info!(task = %task.name, task_id = %task.id, workflow = %child_name, %child_run, "sub-workflow triggered — parking until it finishes");
+                                        // The child's first tasks are work for now.
+                                        // Postgres's create_run notifies; SQLite has
+                                        // no word of a run this tick made, so without
+                                        // this the child waited out the poll interval
+                                        // before its first claim, once a turn in a loop.
+                                        newly_terminal = true;
+                                    } else {
+                                        // Not parked: the trigger was asked to stop
+                                        // (its run was cancelled, or missed its
+                                        // deadline) after its claim, or its lease was
+                                        // taken back. Either way nothing will wait on
+                                        // the child just made, and no `sub_run_id`
+                                        // leads a stop to it: stop it here, or it runs
+                                        // to its end for nobody. The trigger's claim,
+                                        // where it was asked to stop, is this
+                                        // engine's to settle, as a deferred submit's is.
+                                        warn!(task_id = %task.id, %child_run, "sub-workflow trigger could not be parked — its child run is cancelled");
+                                        db::cancel_run(&pool, &child_run).await?;
+                                        if db::settle_stopped_task(&pool, &task.id, &worker_id, fence).await? {
+                                            newly_terminal = true;
+                                        }
+                                    }
                                 }
                                 Err(e)
                                     if dagron_core::models::is_capacity_refusal(&e) =>
@@ -4634,11 +5020,66 @@ pub async fn run(seams: Seams) -> Result<()> {
                                 }
                                 Err(e) => {
                                     if db::mark_task_failed(&pool, &task.id, &worker_id, fence, Some(format!("failed to start child workflow '{child_name}': {e}"))).await? {
-                                        task_finished(&metrics, &seams, false).await;
+                                        task_finished(&metrics, &seams, &task.id, false).await;
                                     }
                                 }
                             },
                         },
+                    }
+                    continue;
+                }
+
+                // A message to an agent (`type: agent`): appended to the agent's
+                // conversation and this task parked on it, in one transaction,
+                // until the agent's handler answers that turn; no worker is
+                // dispatched. Its answer resolves the task where the worker's
+                // completion is written (`dagron_core::agent`).
+                let agent_call = carried_spec.as_deref().filter(|s| s.is_agent()).and_then(|s| s.agent.clone());
+                if let Some(call) = &agent_call {
+                    let fence = task.version.saturating_add(1);
+                    if let Some(why) = agent_refusal() {
+                        if db::mark_task_failed(&pool, &task.id, &worker_id, fence, Some(why.into())).await? {
+                            task_finished(&metrics, &seams, &task.id, false).await;
+                        }
+                        continue;
+                    }
+                    let sending = dagron_core::agent::AgentTask {
+                        id: &task.id,
+                        run_id: &task.run_id,
+                        name: &task.name,
+                        fence,
+                        attempt: task.attempt,
+                    };
+                    let failed = match db::dispatch_agent_task(&pool, &sending, call).await {
+                        Ok(dagron_core::agent::AgentDispatch::Parked { conversation_id, seq }) => {
+                            // An answer found here resolved it already, and
+                            // queued its end: the `finishes` sweep counts it.
+                            info!(task = %task.name, task_id = %task.id, agent = %call.name, %conversation_id, seq, "message sent to an agent — parked until it answers");
+                            None
+                        }
+                        Ok(dagron_core::agent::AgentDispatch::Closed { conversation_id }) => Some(format!(
+                            "conversation {conversation_id} of agent {} is closed: it takes no message",
+                            call.name
+                        )),
+                        Ok(dagron_core::agent::AgentDispatch::NotParked) => {
+                            // Asked to stop after its claim, or the claim taken
+                            // back: nothing was sent, and the claim is settled
+                            // here, as a sub-workflow trigger's is.
+                            if db::settle_stopped_task(&pool, &task.id, &worker_id, fence).await? {
+                                newly_terminal = true;
+                            }
+                            None
+                        }
+                        Err(e) if e.downcast_ref::<dagron_core::conversation::Invalid>().is_some() => {
+                            Some(format!("the message to agent {} is refused: {e}", call.name))
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    if let Some(why) = failed {
+                        tracing::error!(task = %task.name, task_id = %task.id, %why, "type: agent could not be sent — failing task");
+                        if db::mark_task_failed(&pool, &task.id, &worker_id, fence, Some(why)).await? {
+                            task_finished(&metrics, &seams, &task.id, false).await;
+                        }
                     }
                     continue;
                 }
@@ -4656,7 +5097,14 @@ pub async fn run(seams: Seams) -> Result<()> {
                 // could only be tried again.
                 let task_environment: Option<String> =
                     carried_spec.as_deref().and_then(|s| s.environment.clone());
+                // Its services' secrets are its own here too: a task whose only
+                // secret is a service's is asked before a cached output stands
+                // in for it, as any other is.
                 let names_a_secret = ctx.env.iter().any(|e| e.value_from.is_some())
+                    || ctx
+                        .services
+                        .iter()
+                        .any(|s| s.env.iter().any(|e| e.value_from.is_some()))
                     || carried_spec
                         .as_deref()
                         .and_then(|s| s.defer.as_ref())
@@ -4680,7 +5128,7 @@ pub async fn run(seams: Seams) -> Result<()> {
                         )
                         .await?
                         {
-                            task_finished(&metrics, &seams, false).await;
+                            task_finished(&metrics, &seams, &task.id, false).await;
                         }
                         continue;
                     }
@@ -4723,7 +5171,7 @@ pub async fn run(seams: Seams) -> Result<()> {
                             // A cache hit is a real success: it advances
                             // dependents and records `produces:`, so it spends
                             // quota exactly as an execution would.
-                            task_finished(&metrics, &seams, true).await;
+                            task_finished(&metrics, &seams, &task.id, true).await;
                             newly_terminal = true;
                             record_produces(
                                 &pool,
@@ -4763,10 +5211,19 @@ pub async fn run(seams: Seams) -> Result<()> {
                 // Task identity env: lets a task talk about itself to the
                 // management API — report a checkpoint, tail a sibling's logs —
                 // without the workflow author threading ids through params.
+                // And the wall clock the executor will hold it to (its
+                // `timeout_secs`, the default, under any ceiling: what every
+                // executor enforces), so a step that makes one long call (a
+                // model, a tool) can end it in time to say which clock it ran
+                // out of, rather than be killed mid-call with nothing said.
                 for (name, value) in [
                     ("DAGRON_RUN_ID", task.run_id.clone()),
                     ("DAGRON_TASK", task.name.clone()),
                     ("DAGRON_TASK_ID", task.id.clone()),
+                    (
+                        "DAGRON_TASK_TIMEOUT_SECS",
+                        dagron_executor::executor::effective_timeout_secs(ctx.timeout_secs).to_string(),
+                    ),
                 ] {
                     ctx.env.push(dag::EnvVar {
                         name: name.to_string(),
@@ -4972,7 +5429,7 @@ pub async fn run(seams: Seams) -> Result<()> {
                             )
                             .await?
                             {
-                                task_finished(&metrics, &seams, false).await;
+                                task_finished(&metrics, &seams, &task.id, false).await;
                             }
                             continue;
                         }
@@ -5017,7 +5474,7 @@ pub async fn run(seams: Seams) -> Result<()> {
                             )
                             .await?
                             {
-                                task_finished(&metrics, &seams, false).await;
+                                task_finished(&metrics, &seams, &task.id, false).await;
                             }
                             continue;
                         }
@@ -5075,7 +5532,7 @@ pub async fn run(seams: Seams) -> Result<()> {
                             )
                             .await?
                             {
-                                task_finished(&metrics, &seams, false).await;
+                                task_finished(&metrics, &seams, &task.id, false).await;
                             }
                             continue;
                         }
@@ -5088,25 +5545,42 @@ pub async fn run(seams: Seams) -> Result<()> {
                 // missing secret fails the task rather than running it with an
                 // empty credential. Which stores are read was asked above, and
                 // is asked again by the resolver itself, as it reads them.
-                if let Err(e) = environments::resolve_secrets(
-                    &pool,
-                    &task.run_id,
-                    task_environment.as_deref(),
-                    &mut ctx.env,
-                )
-                .await
-                {
-                    tracing::error!(task = %task.name, task_id = %task.id, error = %e, "secret resolution failed — marking task failed");
+                // Its services' secrets are read from the same stores, as the
+                // task's are.
+                let resolved = async {
+                    environments::resolve_secrets(
+                        &pool,
+                        &task.run_id,
+                        task_environment.as_deref(),
+                        &mut ctx.env,
+                    )
+                    .await?;
+                    for service in ctx.services.iter_mut() {
+                        environments::resolve_secrets(
+                            &pool,
+                            &task.run_id,
+                            task_environment.as_deref(),
+                            &mut service.env,
+                        )
+                        .await
+                        .map_err(|e| e.context(format!("service '{}'", service.name)))?;
+                    }
+                    anyhow::Ok(())
+                }
+                .await;
+                if let Err(e) = resolved {
+                    // With its causes: a service's says which service, and its cause which secret.
+                    tracing::error!(task = %task.name, task_id = %task.id, error = %format!("{e:#}"), "secret resolution failed — marking task failed");
                     if db::mark_task_failed(
                         &pool,
                         &task.id,
                         &worker_id,
                         task.version.saturating_add(1),
-                        Some(format!("secret resolution failed: {e}")),
+                        Some(format!("secret resolution failed: {e:#}")),
                     )
                     .await?
                     {
-                        task_finished(&metrics, &seams, false).await;
+                        task_finished(&metrics, &seams, &task.id, false).await;
                     }
                     continue;
                 }
@@ -5135,7 +5609,7 @@ pub async fn run(seams: Seams) -> Result<()> {
                             )
                             .await?
                             {
-                                task_finished(&metrics, &seams, false).await;
+                                task_finished(&metrics, &seams, &task.id, false).await;
                             }
                             continue;
                         }
@@ -5165,6 +5639,14 @@ pub async fn run(seams: Seams) -> Result<()> {
                     if let Some(us) = waited.num_microseconds().filter(|&us| us >= 0) {
                         metrics.observe_dispatch_latency(us as f64 / 1_000_000.0);
                     }
+                }
+
+                // The envelope it goes out under, after every floor, fenced on
+                // this claim: what its run's attestation digests. Only a task
+                // with one writes.
+                if let Some(iso) = &ctx.isolation {
+                    db::record_dispatched_isolation(&pool, &task.id, task.version.saturating_add(1), &iso.canonical())
+                        .await?;
                 }
 
                 // Per-task dispatch span (#28): groups the trace-context
@@ -5353,10 +5835,17 @@ pub async fn run(seams: Seams) -> Result<()> {
             // a claim that was lost, or a teardown alone. It is no result of
             // the task's, so none of what follows applies to it. A task that
             // was asked to stop is cancelled once its work was seen gone, and
-            // its run ends with the last such task. One whose work nobody saw
-            // go is left as it is, and looked for again when its lease, cut
-            // short here, has lapsed. A claim lost any other way has a row
-            // that is another's now: nothing is written.
+            // its run ends with the last such task: that, and not the cancel,
+            // is what lets a run waiting on its concurrency key in, what a
+            // retry or a re-run of the task waits for, and when the run's end
+            // is posted. One whose stop was not confirmed within its bound
+            // (the task's grace and `STOP_CONFIRM_SECS` past it) is cancelled
+            // too, so that no cancel waits for good, and says so: its output,
+            // its log and its run's output say the stop was not confirmed,
+            // and why. Its worker goes on stopping it in the background, and
+            // its next dispatch, if it has one, starts nothing while what this
+            // attempt left is still there. A claim lost any other way has a
+            // row that is another's now: nothing is written.
             match result.stopped {
                 worker::Stopped::No => {}
                 worker::Stopped::Gone => {
@@ -5372,22 +5861,27 @@ pub async fn run(seams: Seams) -> Result<()> {
                     continue;
                 }
                 worker::Stopped::Unseen => {
-                    if db::release_stopping_task(
+                    let note = unconfirmed_stop_note(result.output.as_deref());
+                    // Into its log while the task is still `running`: once
+                    // terminal, the log refuses it.
+                    note_failure(&pool, &result.task_id, result.fence, &note).await;
+                    if db::settle_unconfirmed_stop(
                         &pool,
                         &result.task_id,
                         &result.worker_id,
                         result.fence,
-                        STOP_RETRY_SECS,
+                        &note,
                     )
                     .await?
                     {
                         warn!(
                             task_id = %result.task_id, teardown = result.teardown,
-                            retry_in_secs = STOP_RETRY_SECS,
                             reason = result.output.as_deref().unwrap_or(""),
-                            "the task was asked to stop and its work was not seen gone: \
-                             it reads as still stopping, and will be looked for again"
+                            "the task was asked to stop and its stop was not confirmed in time: \
+                             cancelled, said to be unconfirmed; its work is still being stopped \
+                             in the background"
                         );
+                        newly_terminal = true;
                     }
                     continue;
                 }
@@ -5459,7 +5953,7 @@ pub async fn run(seams: Seams) -> Result<()> {
                             )
                             .await?
                             {
-                                task_finished(&metrics, &seams, false).await;
+                                task_finished(&metrics, &seams, &result.task_id, false).await;
                                 newly_terminal = true;
                             }
                             continue;
@@ -5554,7 +6048,7 @@ pub async fn run(seams: Seams) -> Result<()> {
                             )
                             .await?
                             {
-                                task_finished(&metrics, &seams, false).await;
+                                task_finished(&metrics, &seams, &result.task_id, false).await;
                                 newly_terminal = true;
                             }
                             continue;
@@ -5585,7 +6079,7 @@ pub async fn run(seams: Seams) -> Result<()> {
                 // lineage. Both are best-effort: a failure here never fails the
                 // run. Only tasks that use a feature pay for the name lookup.
                 if marked {
-                    task_finished(&metrics, &seams, true).await;
+                    task_finished(&metrics, &seams, &result.task_id, true).await;
                     newly_terminal = true;
                     let needs_wf = task_spec
                         .as_ref()
@@ -5725,7 +6219,9 @@ pub async fn run(seams: Seams) -> Result<()> {
                 // Normally retry while the budget allows, but a `timeout_secs`
                 // deadline kill on a task with `retry_on_timeout: false` fails at
                 // once — a timeout usually recurs (#24).
-                if dagron_core::models::should_retry_failed_with_class(
+                // Nor a failure whose process was not seen to go (`retryable`): its
+                // next attempt could run beside it.
+                if result.retryable && dagron_core::models::should_retry_failed_with_class(
                     actual_attempt,
                     result.max_attempts,
                     result.timed_out,
@@ -5787,6 +6283,7 @@ pub async fn run(seams: Seams) -> Result<()> {
                             .unwrap_or("unclassified"),
                         timed_out = result.timed_out,
                         not_retried_due_to_timeout,
+                        retryable = result.retryable,
                         "task failed — not retrying"
                     );
                     if db::mark_task_failed(
@@ -5798,7 +6295,7 @@ pub async fn run(seams: Seams) -> Result<()> {
                     )
                     .await?
                     {
-                        task_finished(&metrics, &seams, false).await;
+                        task_finished(&metrics, &seams, &result.task_id, false).await;
                         newly_terminal = true;
                     }
                     // Die-together: a failed gang member takes its siblings
@@ -5896,6 +6393,34 @@ pub async fn run(seams: Seams) -> Result<()> {
                 }
             }
         }
+        // ── Step 5a: what waited on the runs that just ended ────────────────
+        // A `type: workflow` trigger parked on one of them can be resolved
+        // now. The sub-workflow sweep would find it only when its interval
+        // next came round (`SWEEP_INTERVAL_MS`: 500 ms by default and in the
+        // low-latency profile), and a `repeat:` loop paid that once a turn.
+        // Asked by the runs' keys, as the reap above asked; the sweep stays
+        // the net, for a run that ended where no tick saw it. A trigger
+        // resolved or re-armed is work to claim, so the loop goes round now.
+        // A failure here leaves them to that net rather than failing the tick.
+        if !ended.is_empty() {
+            let runs: Vec<String> = ended.iter().map(|(run_id, _)| run_id.clone()).collect();
+            match db::reconcile_subworkflows_of(&pool, &runs).await {
+                Ok(settled) => {
+                    if !settled.done.is_empty() || settled.again > 0 {
+                        newly_terminal = true;
+                    }
+                    for (task_id, succeeded) in settled.done {
+                        info!(%task_id, succeeded, "sub-workflow finished — resolved trigger task as its child ended");
+                        task_finished(&metrics, &seams, &task_id, succeeded).await;
+                    }
+                }
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "could not resolve the triggers waiting on the runs that ended; the sub-workflow sweep will"
+                ),
+            }
+        }
+
         // Each end's work is its `run.completed` event's, done by the
         // end-of-run workers ([`run_end`]); they are told there is some.
         if !ended.is_empty() {
@@ -5947,6 +6472,20 @@ pub async fn run(seams: Seams) -> Result<()> {
         // there is nothing left to do — exit cleanly. UNLESS an ops time-source
         // (cron / DB schedules) or the management API is active: then the process
         // is a long-running server and must stay up for future fires.
+        if let Some(until) = shutting_down {
+            if in_flight == 0 {
+                info!("asked to stop: the work this engine ran is stopped — exiting");
+                break;
+            }
+            if tokio::time::Instant::now() >= until {
+                warn!(
+                    in_flight,
+                    "asked to stop: not every worker said its work stopped in time — exiting \
+                     with it unconfirmed"
+                );
+                break;
+            }
+        }
         if !stay_resident && exhausted.load(Ordering::SeqCst) && in_flight == 0 {
             let active = db::count_active_runs(&pool).await?;
             if active == 0 {
@@ -5998,6 +6537,24 @@ pub async fn run(seams: Seams) -> Result<()> {
                 if let Ok(taken) = taken {
                     metrics.add_notifications(taken);
                 }
+            }
+            _ = shutdown.next() => {
+                if shutting_down.is_some() {
+                    warn!(in_flight, "asked to stop again: exiting now, with work unconfirmed");
+                    break;
+                }
+                shutting_down = Some(tokio::time::Instant::now() + SHUTDOWN_WAIT);
+                for (task_id, (fence, stop)) in &held {
+                    if !stop.is_requested() {
+                        info!(%task_id, fence, "the engine is stopping: stopping the task's work");
+                        stop.request();
+                    }
+                }
+                info!(
+                    in_flight,
+                    "asked to stop: claiming nothing more, and stopping the work in flight \
+                     (a second signal exits at once)"
+                );
             }
         }
     }
@@ -6297,8 +6854,8 @@ mod tests {
         }
         #[async_trait::async_trait]
         impl super::hooks::Meter for CountingMeter {
-            async fn on_task_completed(&self, success: bool) {
-                if success {
+            async fn on_task_completed(&self, end: &crate::hooks::TaskEnd) {
+                if end.success {
                     self.ok.fetch_add(1, Ordering::Relaxed);
                 } else {
                     self.bad.fetch_add(1, Ordering::Relaxed);
@@ -6313,9 +6870,9 @@ mod tests {
         };
         let metrics = dagron_core::metrics::Metrics::new();
 
-        super::task_finished(&metrics, &seams, true).await;
-        super::task_finished(&metrics, &seams, false).await;
-        super::task_finished(&metrics, &seams, false).await;
+        super::task_finished(&metrics, &seams, "t", true).await;
+        super::task_finished(&metrics, &seams, "t", false).await;
+        super::task_finished(&metrics, &seams, "t", false).await;
 
         assert_eq!(meter.ok.load(Ordering::Relaxed), 1, "one success metered");
         assert_eq!(meter.bad.load(Ordering::Relaxed), 2, "two failures metered");
@@ -6325,6 +6882,82 @@ mod tests {
         // whole reason they share a function.
         assert_eq!(metrics.tasks_succeeded.load(Ordering::Relaxed), 1);
         assert_eq!(metrics.tasks_failed.load(Ordering::Relaxed), 2);
+    }
+
+    /// What ended outside this engine's own completion (an approval a person
+    /// resolved, an agent's answer, a job dagron-api refused a remote runner)
+    /// is counted by the `finishes` sweep, through `task_finished`, under its
+    /// queue row's key: once while nothing fails, and again with the same key
+    /// where an engine claimed it and died before dropping it, which a meter
+    /// keeping a ledger keeps once.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn the_finishes_sweep_counts_each_queued_end_under_one_key() {
+        use std::sync::atomic::Ordering;
+
+        #[derive(Default)]
+        struct Ledger(std::sync::Mutex<Vec<crate::hooks::TaskEnd>>);
+        #[async_trait::async_trait]
+        impl super::hooks::Meter for Ledger {
+            async fn on_task_completed(&self, end: &crate::hooks::TaskEnd) {
+                self.0.lock().unwrap().push(end.clone());
+            }
+        }
+
+        let path =
+            std::env::temp_dir().join(format!("module54_finishes_{}.db", uuid::Uuid::new_v4()));
+        let pool = crate::db::init_pool(path.to_str().unwrap()).await.unwrap();
+        // A gate a person approves through dagron-api, and two ends queued as
+        // the API queues them.
+        let yaml = "name: gated\ntasks:\n  - { name: gate, type: approval }\n";
+        let run = crate::db::create_run(&pool, &dag::DagGraph::from_yaml(yaml).unwrap(), yaml)
+            .await
+            .unwrap();
+        crate::db::advance_ready_tasks(&pool).await.unwrap();
+        let gate = crate::db::list_tasks(&pool, &run).await.unwrap().remove(0).id;
+        assert!(crate::db::resolve_approval(&pool, &run, &gate, true, Some("alice"), None)
+            .await
+            .unwrap());
+        crate::db::queue_finish(&pool, "an-answered-agent-task", true).await.unwrap();
+        crate::db::queue_finish(&pool, "a-refused-job", false).await.unwrap();
+
+        let ledger = std::sync::Arc::new(Ledger::default());
+        let seams = super::Seams {
+            meter: ledger.clone(),
+            ..Default::default()
+        };
+        let metrics = dagron_core::metrics::Metrics::new();
+        assert_eq!(super::count_finishes(&pool, &metrics, &seams, "engine-a").await.unwrap(), 3);
+        assert_eq!(super::count_finishes(&pool, &metrics, &seams, "engine-a").await.unwrap(), 0, "once");
+        let told: Vec<_> = ledger.0.lock().unwrap().clone();
+        assert_eq!(
+            told.iter().map(|e| (e.task_id.as_str(), e.success)).collect::<Vec<_>>(),
+            [(gate.as_str(), true), ("an-answered-agent-task", true), ("a-refused-job", false)]
+        );
+        assert!(told.iter().all(|e| e.key.starts_with("finish:")), "keyed by the queue: {told:?}");
+        assert_eq!(
+            (
+                metrics.tasks_succeeded.load(Ordering::Relaxed),
+                metrics.tasks_failed.load(Ordering::Relaxed)
+            ),
+            (2, 1),
+            "the counters moved with the meter"
+        );
+
+        // An engine claims an end and dies before it drops it: the claim lapses,
+        // and the end is told again, under the same key.
+        crate::db::queue_finish(&pool, "a-crash", true).await.unwrap();
+        let dead = crate::db::claim_finishes(&pool, "engine-dead", 10).await.unwrap();
+        assert_eq!(dead.len(), 1);
+        assert_eq!(super::count_finishes(&pool, &metrics, &seams, "engine-b").await.unwrap(), 0, "held while claimed");
+        let lapsed = (chrono::Utc::now() - chrono::TimeDelta::seconds(crate::db::FINISH_RETAKE_SECS + 1)).to_rfc3339();
+        sqlx::query("UPDATE task_finishes SET taken_at = ?1").bind(&lapsed).execute(&pool).await.unwrap();
+        assert_eq!(super::count_finishes(&pool, &metrics, &seams, "engine-b").await.unwrap(), 1);
+        let last = ledger.0.lock().unwrap().last().cloned().unwrap();
+        assert_eq!((last.task_id.as_str(), last.key.clone()), ("a-crash", format!("finish:{}", dead[0].id)));
+        assert_eq!(super::count_finishes(&pool, &metrics, &seams, "engine-b").await.unwrap(), 0, "and dropped");
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
     }
 
     /// Nothing in this crate may count or meter a task outside `task_finished`.

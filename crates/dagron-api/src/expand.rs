@@ -376,121 +376,17 @@ fn set_depends_on(task: &mut Value, deps: Vec<String>) -> Result<(), ApiError> {
 // reference is by name and resolves to the library as saved *now* — save the
 // library under a new name to pin a spec to a fixed copy.
 
+// The merge itself is dagron-core's (`dagron_core::uses`), shared with
+// dagron-gitops so a spec that imports is judged the same way through git as
+// through this API; what stays here is loading the libraries from the datastore.
+
 /// The libraries a spec imports (the raw `use:` entries).
-pub(crate) fn direct_uses(spec: &Value) -> Vec<String> {
-    spec.get("use")
-        .and_then(Value::as_sequence)
-        .map(|s| s.iter().filter_map(|v| v.as_str().map(str::trim).map(str::to_string)).collect())
-        .unwrap_or_default()
-}
-
-/// Split a `use:` entry into `(library, template)`.
-fn split_use(entry: &str) -> Result<(&str, Option<&str>), ApiError> {
-    let (lib, tpl) = match entry.split_once('/') {
-        Some((l, t)) => (l.trim(), Some(t.trim())),
-        None => (entry.trim(), None),
-    };
-    if lib.is_empty() || tpl.is_some_and(str::is_empty) || tpl.is_some_and(|t| t.contains('/')) {
-        return Err(bad(format!(
-            "`use:` entry '{entry}' is not valid — write `<library>` or `<library>/<template>`"
-        )));
-    }
-    Ok((lib, tpl))
-}
-
-fn template_name(t: &Value) -> Option<String> {
-    str_field(t, "name")
-}
-
-/// The templates `name` needs from `lib`: itself and, transitively, every sibling
-/// its tasks call with `template:`.
-fn template_closure(lib: &str, templates: &[Value], name: &str) -> Result<Vec<String>, ApiError> {
-    let find = |n: &str| templates.iter().find(|t| template_name(t).as_deref() == Some(n));
-    if find(name).is_none() {
-        let have: Vec<String> = templates.iter().filter_map(template_name).collect();
-        return Err(bad(format!(
-            "library '{lib}' has no template '{name}' (it declares: {})",
-            if have.is_empty() { "none".to_string() } else { have.join(", ") }
-        )));
-    }
-    let mut out: Vec<String> = Vec::new();
-    let mut stack = vec![name.to_string()];
-    while let Some(n) = stack.pop() {
-        if out.contains(&n) {
-            continue;
-        }
-        // A callee the library does not declare is left for the engine to report
-        // as an unknown template, with the task that calls it.
-        if let Some(t) = find(&n) {
-            for task in tasks_of(t) {
-                if let Some(callee) = str_field(task, "template") {
-                    stack.push(callee);
-                }
-            }
-            out.push(n);
-        }
-    }
-    Ok(out)
-}
+pub(crate) use dagron_core::uses::direct_uses;
 
 /// Append the templates named by `root`'s `use:` to its `templates:` block and
 /// drop `use:`. Pure: `libs` is every library the spec names, already loaded.
-fn merge_uses(mut root: Value, libs: &HashMap<String, Value>) -> Result<Value, ApiError> {
-    let entries = direct_uses(&root);
-    // template name -> the library it came from ("" for the spec's own).
-    let mut owner: HashMap<String, String> = HashMap::new();
-    if let Some(local) = root.get("templates").and_then(Value::as_sequence) {
-        for t in local {
-            if let Some(n) = template_name(t) {
-                owner.insert(n, String::new());
-            }
-        }
-    }
-    let mut imported: Vec<Value> = Vec::new();
-    for entry in &entries {
-        let (lib, only) = split_use(entry)?;
-        let spec = libs.get(lib).ok_or_else(|| {
-            bad(format!("`use:` names unknown workflow '{lib}' — save that library first"))
-        })?;
-        let templates: &[Value] =
-            spec.get("templates").and_then(Value::as_sequence).map(|s| s.as_slice()).unwrap_or(&[]);
-        if templates.is_empty() {
-            return Err(bad(format!("`use:` names '{lib}', which declares no `templates:`")));
-        }
-        let wanted: Vec<String> = match only {
-            Some(t) => template_closure(lib, templates, t)?,
-            None => templates.iter().filter_map(template_name).collect(),
-        };
-        for name in wanted {
-            match owner.get(&name) {
-                Some(o) if o == lib => continue, // the same template imported twice
-                Some(o) => {
-                    let from =
-                        if o.is_empty() { "this spec".to_string() } else { format!("library '{o}'") };
-                    return Err(bad(format!(
-                        "template '{name}' is defined by {from} and imported from library '{lib}' — \
-                         rename one, or import only the templates you need with `use: {lib}/<template>`"
-                    )));
-                }
-                None => {}
-            }
-            if let Some(t) =
-                templates.iter().find(|t| template_name(t).as_deref() == Some(name.as_str()))
-            {
-                imported.push(t.clone());
-                owner.insert(name, lib.to_string());
-            }
-        }
-    }
-    let map = root.as_mapping_mut().ok_or_else(|| bad("spec must be a mapping"))?;
-    map.remove(Value::from("use"));
-    let slot = map.entry(Value::from("templates")).or_insert_with(|| Value::Sequence(Vec::new()));
-    match slot {
-        Value::Sequence(seq) => seq.extend(imported),
-        Value::Null => *slot = Value::Sequence(imported),
-        _ => return Err(bad("`templates:` must be a list")),
-    }
-    Ok(root)
+fn merge_uses(root: Value, libs: &HashMap<String, Value>) -> Result<Value, ApiError> {
+    dagron_core::uses::merge_uses(root, libs).map_err(bad)
 }
 
 /// Resolve `root`'s `use:` imports. Borrows `yaml` untouched when the spec
@@ -504,12 +400,7 @@ pub(crate) async fn resolve_template_uses<'y>(
     if entries.is_empty() {
         return Ok((root, Cow::Borrowed(yaml)));
     }
-    let mut names: Vec<String> = Vec::new();
-    for e in &entries {
-        names.push(split_use(e)?.0.to_string());
-    }
-    names.sort();
-    names.dedup();
+    let names = dagron_core::uses::library_names(&root).map_err(bad)?;
     let sql = format!("SELECT name, spec FROM workflows WHERE name {}", crate::db::in_list("$1"));
     let rows: Vec<(String, String)> =
         sqlx::query_as(&sql)
@@ -524,14 +415,7 @@ pub(crate) async fn resolve_template_uses<'y>(
     for (name, spec_yaml) in rows {
         let spec: Value = serde_yaml::from_str(&spec_yaml)
             .map_err(|e| bad(format!("library '{name}' has an invalid spec: {e}")))?;
-        // One level only: a library that imports another would make a spec's
-        // templates depend on a chain nobody can see from the spec.
-        if !direct_uses(&spec).is_empty() {
-            return Err(bad(format!(
-                "library '{name}' uses other libraries — a library must declare its templates \
-                 itself; import both libraries from the spec instead"
-            )));
-        }
+        dagron_core::uses::check_library(&name, &spec).map_err(bad)?;
         libs.insert(name, spec);
     }
     let merged = merge_uses(root, &libs)?;
@@ -753,7 +637,9 @@ mod tests {
 
         let g = expand_iac_example(wf, &[("tool", "tofu"), ("promote_through", "prod")]);
         for t in ["checks.fmt", "checks.init", "dev.plan", "staging.apply", "prod.plan"] {
-            let c = command_of(&g, t);
+            // `.terraform/` is OpenTofu's data directory as well, so the saved
+            // plan's private path under it is no `terraform` binary.
+            let c = command_of(&g, t).replace(".terraform/", "");
             assert!(c.contains("tofu ") && !c.contains("terraform"), "{t}: {c}");
         }
     }

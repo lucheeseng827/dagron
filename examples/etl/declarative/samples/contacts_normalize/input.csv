@@ -1,0 +1,19 @@
+Contact ID,Full Name,Phone,Email,Signed Up At,Source
+101,Hana Nguyen,+44 7769 874809,Hana.Nguyen@example.com,2026-11-02T09:15:00Z,CRM
+102,Omar Patel,07136 299447,omar.patel@example.com,02/11/2026 10:30,crm
+103,José Lim,+60 (12) 345-6789, jose.lim@example.com ,2026-11-02 11:05,Web
+104,Mei Ling Tan,+65 9123 4567,mei.tan@example.com,2026-11-03T08:00:00+08:00,web
+105,Ayo Adeyemi,07700 900123,ayo@example.com,03/11/2026 14:45,CRM
+106,Priya Raman,+91 98765 43210,priya.raman@example,2026-11-03T15:20:00Z,web
+107,Lars Berg,,lars.berg@example.com,2026-11-03T16:00:00Z,crm
+108,Sofia Rossi,+39 312 345 6789,sofia.rossi@example.com,2026-11-31T09:00:00Z,web
+109,Kenji Sato,+81 90-1234-5678,kenji.sato@example.com,yesterday,crm
+,Unknown Person,+44 7000 000000,nobody@example.com,2026-11-04T10:00:00Z,web
+110,Ana María Pérez,+34 612 34 56 78,ana.perez@example.com,04/11/2026 09:05,WEB
+111,Tom,+1 (415) 555-0100,tom@example.com,2026-11-04T12:00:00-08:00,crm
+101,Hana Nguyen,+44 7769 874809,hana.nguyen@example.com,2026-11-05T09:15:00Z,crm
+101,Hana Nguyen,+44 7769 874809,hana.nguyen@example.com,2026-11-05T09:15:00Z,web
+112,Chen Wei,+86 138 0013 8000,chen.wei@example.com,2026-11-05 18:30:15.250,web
+113,Fatima Zahra,07911 123456,fatima.zahra@example.com,05/11/2026 07:00,CRM
+114,Noah Smith,+44 20 7946 0958,NOAH.SMITH@EXAMPLE.COM,2026-11-06T09:00:00Z,crm
+115,Elif Kaya,+90 532 123 45 67,elif.kaya@example.com,2026/11/06 10:00,web

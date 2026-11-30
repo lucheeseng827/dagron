@@ -40,6 +40,7 @@ fn downstream(name: &str, because_of: &str) -> PlanModel {
 
 fn envelope(models: Vec<PlanModel>) -> PlanEnvelope {
     PlanEnvelope {
+        provenance: None,
         plan: PlanResponse { models, ..Default::default() },
         graph: None,
         options: opts(),
@@ -155,10 +156,12 @@ fn the_reason_is_preserved_for_explainability() {
 #[test]
 fn a_planner_failure_is_not_compiled_into_a_run() {
     let env = PlanEnvelope {
+        provenance: None,
         plan: PlanResponse {
             models: vec![],
             next_state: None,
             error: Some(PlanError { code: "parse".into(), message: "bad sql".into() }),
+            cold: false,
         },
         graph: None,
         options: opts(),
@@ -330,6 +333,7 @@ fn insert_overwrite(col: &str, parts: &[&str]) -> Replace {
 #[test]
 fn the_replace_placeholders_expand_to_the_declaration_not_to_sql() {
     let env = PlanEnvelope {
+        provenance: None,
         plan: PlanResponse {
             models: vec![replaced("events", insert_overwrite("dt", &["2026-06-20"]))],
             ..Default::default()
@@ -363,6 +367,7 @@ fn the_unique_key_placeholder_joins_on_commas_and_is_empty_without_one() {
         widened: None,
     };
     let env = PlanEnvelope {
+        provenance: None,
         plan: PlanResponse {
             models: vec![replaced("a", merge), direct("b")],
             ..Default::default()
@@ -385,6 +390,7 @@ fn the_unique_key_placeholder_joins_on_commas_and_is_empty_without_one() {
 #[test]
 fn the_task_records_the_replace_facts_even_when_the_command_ignores_them() {
     let env = PlanEnvelope {
+        provenance: None,
         plan: PlanResponse {
             models: vec![replaced("events", insert_overwrite("dt", &["2026-06-20", "2026-06-21"]))],
             ..Default::default()
@@ -415,6 +421,7 @@ fn a_widening_is_recorded_on_the_task_so_the_run_history_shows_it() {
         widened: Some(Widening::NoUniqueKey),
     };
     let env = PlanEnvelope {
+        provenance: None,
         plan: PlanResponse { models: vec![replaced("events", widened)], ..Default::default() },
         graph: None,
         options: CompileOptions {
@@ -435,6 +442,7 @@ fn a_widening_is_recorded_on_the_task_so_the_run_history_shows_it() {
 #[test]
 fn a_v2_plan_compiles_exactly_as_before() {
     let env = PlanEnvelope {
+        provenance: None,
         plan: PlanResponse { models: vec![direct("a"), direct("b")], ..Default::default() },
         graph: None,
         options: CompileOptions {

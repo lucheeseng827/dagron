@@ -333,6 +333,47 @@ docker run --rm -v "$PWD:/src" dagron-test-bb:1 cat /src/f
     assert!(left.is_empty(), "volumes left: {left:?}");
 }
 
+/// A container the task runs with its daemon, given a directory the task
+/// made with `mktemp -d` (`-v "$dir:/in"`), finds what the task wrote there:
+/// the task and its daemon share `/tmp`, as a runner's steps and its daemon
+/// share a filesystem. A non-root user may write the shared `/tmp`, which is
+/// sticky as a `/tmp` is. Nothing of it is left.
+#[tokio::test]
+async fn a_container_the_task_runs_finds_what_it_wrote_in_its_tmp() {
+    let _one = LOCK.lock().await;
+    if daemon().await.is_none() {
+        assert!(
+            runtime().is_none(),
+            "DAGRON_TEST_DAEMON_RUNTIME is set, and no daemon answers"
+        );
+        return;
+    }
+    let exec = with_workspaces().await;
+    let id = format!("t-dind-tmp-{}", std::process::id());
+    let before = volumes();
+    let script = r#"set -e
+mkdir -p /workspace/bb && cd /workspace/bb
+cp /bin/busybox . && cp /lib/ld-musl-*.so.1 .
+printf 'FROM scratch\nCOPY busybox /bin/busybox\nCOPY ld-musl-* /lib/\nENTRYPOINT ["/bin/busybox"]\n' > Dockerfile
+docker build -q -t dagron-test-bb:1 . >/dev/null
+dir=$(mktemp -d)
+echo written-in-tmp > "$dir/f"
+docker run --rm -v "$dir:/in" dagron-test-bb:1 cat /in/f
+echo "mode $(stat -c %a /tmp)"
+su nobody -s /bin/sh -c 'touch /tmp/by-nobody' && echo "nobody writes"
+"#;
+    let mut ctx = task(script, &id);
+    ctx.workspace = Some(Default::default());
+    let out = exec.execute(&ctx).await.expect("the attempt runs");
+    assert!(out.success, "{}", out.output);
+    assert!(out.output.contains("written-in-tmp"), "{}", out.output);
+    assert!(out.output.contains("mode 1777"), "{}", out.output);
+    assert!(out.output.contains("nobody writes"), "{}", out.output);
+    assert!(containers_of(&id).is_empty(), "{:?}", containers_of(&id));
+    let left: Vec<_> = volumes().difference(&before).cloned().collect();
+    assert!(left.is_empty(), "volumes left: {left:?}");
+}
+
 /// A task with a daemon and a workspace whose claim is taken away while it
 /// runs leaves nothing: neither its containers nor the workspace, which
 /// the daemon has mounted until it is removed.

@@ -1,0 +1,30 @@
+[package]
+name = "dagron-step-connector"
+version = "0.1.0"
+edition = "2021"
+# MSRV — see the root Cargo.toml for how 1.88 was measured.
+rust-version = "1.88"
+description = "dagron connector step — run an existing connector image (Airbyte's protocol) and land each stream it reads as JSON lines."
+
+[[bin]]
+name = "dagron-step-connector"
+path = "src/main.rs"
+
+[features]
+default = []
+# s3://, gs://, az:// outputs. The installer image builds it with this.
+object-store = ["dagron-files/object-store"]
+
+[dependencies]
+dagron-extract = { path = "../dagron-extract" }
+dagron-files = { path = "../dagron-files" }
+dagron-logging = { path = "../dagron-logging" }
+serde = { version = "1", features = ["derive"] }
+# raw_value: a record's data is landed as the connector wrote it, not
+# re-serialized (a number past f64, or the order of its keys, kept).
+serde_json = { version = "1", features = ["raw_value"] }
+serde_yaml = "0.9"
+
+[target.'cfg(unix)'.dependencies]
+# The stop (SIGTERM recorded in an atomic), and the connector stopped with it.
+libc = "0.2"

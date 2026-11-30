@@ -2,7 +2,7 @@
 
 **What runs a dagron-ci job's steps inside the job's own image: per-step timeouts, cancellation, cleanup and a result, in an image that has nothing but `sh`.**
 
-- **Image:** `mancube/dagron-ci-exec`: two static (musl) binaries, `dagron-ci-exec` and `dagron-ci-cache`, and a relocatable Node.js, on **scratch**. Runs as **nonroot** (uid 65532).
+- **Image:** `mancube/dagron-ci-exec`: three static (musl) binaries, `dagron-ci-exec`, `dagron-ci-cache` and `dagron-step-connector`, and a relocatable Node.js, on **scratch**. Runs as **nonroot** (uid 65532).
 - **Arch:** `linux/amd64`, `linux/arm64`
 - **Runtime:** **not a service.** No ports. Its entrypoint takes `install DIR`, and it runs as an init container.
 - **Website:** dagron.dev · **Source / full docs:** github.com/lucheeseng827/dagron · Apache-2.0
@@ -13,7 +13,7 @@ You do not run this image yourself. Point the dagron engine at it, and every
 dagron-ci job starts with an init container from it:
 
 ```bash
-DAGRON_CI_EXEC_IMAGE=docker.io/mancube/dagron-ci-exec:0.11.2
+DAGRON_CI_EXEC_IMAGE=docker.io/mancube/dagron-ci-exec:0.12.0
 ```
 
 The init container runs `dagron-ci-exec install /dagron/bin` into a volume of
@@ -22,6 +22,11 @@ whatever image the job names: `alpine`, `debian`, a distroless image with
 only `sh`. On Docker the init container also makes the job's workspace volume,
 which starts open to every user (`0777`), so a job image that runs as any user
 can write in it.
+
+It also installs the adapter a `step: connector` task runs in a SaaS
+connector's own image (an Airbyte source, as published): `install --with
+connector` puts `dagron-step-connector` beside the step runner, for a task
+that asks for it.
 
 `compose.ci.yaml` sets this variable for you. On Kubernetes, the CI quickstart
 (`docs/CI_QUICKSTART.md`) sets it through the `mancube/dagron` chart's
@@ -52,8 +57,8 @@ Beside it:
 | Tag | Meaning |
 |---|---|
 | `latest` | newest stable release |
-| `0.11.2` | pinned version (= current `latest`) |
-| `0.11` | floating minor: newest `0.11.x` |
+| `0.12.0` | pinned version (= current `latest`) |
+| `0.12` | floating minor: newest `0.12.x` |
 
 First published with 0.11.0. Use the same version as your engine and
 `mancube/dagron-ci`.
@@ -65,7 +70,7 @@ An image that carries the binary needs no init container for it. Put it at
 
 ```dockerfile
 FROM your-ci-image:1.2.3
-COPY --from=mancube/dagron-ci-exec:0.11 \
+COPY --from=mancube/dagron-ci-exec:0.12 \
      /usr/local/bin/dagron-ci-exec /dagron/bin/dagron-ci-exec
 ```
 

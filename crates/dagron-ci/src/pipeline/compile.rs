@@ -339,7 +339,7 @@ pub fn left_out(compiled: &Compiled, made: &[String]) -> Vec<String> {
                 name.strip_prefix(job.as_str())
                     .is_some_and(|rest| rest.starts_with('.'))
             };
-            !made.contains(job) && !(*fans && made.iter().any(instance))
+            !made.contains(job) && (!*fans || !made.iter().any(instance))
         })
         .map(|(job, _)| job)
         .collect()
@@ -736,7 +736,7 @@ fn task(t: &Task, settings: &Settings) -> Yaml {
         );
     }
     for (k, v) in &t.fields {
-        if k != "env" && k != "workspace" {
+        if k != "env" && k != "workspace" && k != super::STOP_GRACE_KEY {
             out.insert(key(k), yaml(v));
         }
     }
@@ -744,6 +744,11 @@ fn task(t: &Task, settings: &Settings) -> Yaml {
         Some(Value::Array(own)) => own.iter().map(yaml).collect(),
         _ => Vec::new(),
     };
+    // `stop_grace_secs`: the step runner's grace, and the executor's for the
+    // task's container or process, which both read from the task's variables.
+    if let Some(secs) = t.fields.get(super::STOP_GRACE_KEY).and_then(Value::as_u64) {
+        env.push(env_entry(STEP_GRACE_ENV, &secs.to_string()));
+    }
     if !t.steps.is_empty() {
         let speaks = protocol_of(t);
         for (name, value) in variables(&t.steps, speaks) {
@@ -884,6 +889,12 @@ fn task(t: &Task, settings: &Settings) -> Yaml {
     }
     Yaml::Mapping(out)
 }
+
+/// The variable the step runner (`dagron-ci-exec`) and the executors (for the
+/// task's container or pod, `dagron_executor::executor::ENV_STEP_GRACE`) read
+/// a stopped task's grace from: what `stop_grace_secs` compiles to. A test
+/// holds the two names equal; the binary does not link the executor.
+pub(crate) const STEP_GRACE_ENV: &str = "CI_STEP_GRACE_SECS";
 
 /// The variables that carry what a job is beside its steps: step protocol
 /// [`STEP_PROTOCOL_3`]. What a needed task came to is not among them: the
@@ -1056,8 +1067,15 @@ fn shell_driver(steps: &[Step]) -> String {
          done\n\
          ci_run() {{\n\
          \x20 if [ \"$1\" -gt 0 ]; then\n\
-         \x20   if command -v timeout >/dev/null 2>&1; then\n\
-         \x20     timeout -k 10 \"$1\" sh -ec \"$2\"\n\
+         \x20   if [ -n \"${{ci_timeout:-}}\" ]; then\n\
+         \x20     # The job's grace to stop, as dagron-ci-exec gives it (10 s\n\
+         \x20     # unset); 0 is none: `-k 0` would mean never kill.\n\
+         \x20     ci_grace=\"${{{STEP_GRACE_ENV}:-10}}\"\n\
+         \x20     if [ \"$ci_grace\" -eq 0 ]; then\n\
+         \x20       \"$ci_timeout\" -s KILL \"$1\" sh -ec \"$2\"\n\
+         \x20     else\n\
+         \x20       \"$ci_timeout\" -k \"$ci_grace\" \"$1\" sh -ec \"$2\"\n\
+         \x20     fi\n\
          \x20     return $?\n\
          \x20   fi\n\
          \x20   printf '%s\\n' \"::dagron-ci::warning::no timeout(1) in this image; the step runs without its $1 s limit\" >&2\n\
@@ -1075,6 +1093,20 @@ fn shell_driver(steps: &[Step]) -> String {
          \x20 printf '%s\\n' \"::dagron-ci::step::$1::continued\" >&2\n\
          }}\n"
     );
+    if steps.iter().any(|s| s.timeout_secs.unwrap_or(0) > 0) {
+        // Looked up once for the task, as each step runs in a subshell.
+        script.push_str(
+            "# GNU timeout(1) stops a step and what it started; uutils' (the\n\
+             # `timeout` of Ubuntu 25.10 on) stops only the step's shell, so\n\
+             # GNU's is taken where an image has both (`gnutimeout` there).\n\
+             ci_timeout=\"$(command -v gnutimeout 2>/dev/null || command -v timeout 2>/dev/null || :)\"\n\
+             if [ -n \"$ci_timeout\" ]; then\n\
+             \x20 case \"$(\"$ci_timeout\" --version 2>/dev/null)\" in\n\
+             \x20   *uutils*) printf '%s\\n' \"::dagron-ci::warning::this image's timeout(1) is uutils', which stops a step past its limit but not what the step started; give the image GNU coreutils or dagron-ci-exec\" >&2 ;;\n\
+             \x20 esac\n\
+             fi\n",
+        );
+    }
     for (i, step) in steps.iter().enumerate() {
         let n = i + 1;
         let limit = step.timeout_secs.unwrap_or(0);

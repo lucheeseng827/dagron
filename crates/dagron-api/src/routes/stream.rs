@@ -51,9 +51,12 @@ pub async fn stream_events(
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let rx = state.tx.subscribe();
 
-    let stream = BroadcastStream::new(rx).map(|item| match item {
-        Ok(ev) => Ok(event_json(&ev)),
-        Err(_lagged) => Ok(Event::default().event("resync").data("lagged")),
+    let stream = BroadcastStream::new(rx).filter_map(|item| match item {
+        // A conversation's inbox woke a runner's claim: no run changed, and
+        // its id is not the list pages' to see.
+        Ok(ev) if ev.run_id.starts_with(dagron_core::conversation::WAKE_PREFIX) => None,
+        Ok(ev) => Some(Ok(event_json(&ev))),
+        Err(_lagged) => Some(Ok(Event::default().event("resync").data("lagged"))),
     });
 
     Sse::new(stream).keep_alive(KeepAlive::default())

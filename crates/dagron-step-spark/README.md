@@ -132,6 +132,7 @@ Entirely by environment, like every other dagron step.
 | `SPARK_REST_BODY` / `SPARK_REST_BODY_FILE` | the JSON body to POST |
 | `SPARK_REST_HANDLE_PATH` | dotted path to the job id in the response |
 | `SPARK_REST_HEADER_*` | request headers — `SPARK_REST_HEADER_AUTHORIZATION` becomes `Authorization` |
+| `LOG_LEVEL` / `RUST_LOG` | how much the step logs, to stderr (default `warn`: stdout is the task's output, and the Docker and Kubernetes executors keep stderr in it too) |
 
 `SPARK_WAIT=inline` is the fallback for an engine too old to park, and it only means
 anything on `spark-submit`, where the CLI genuinely blocks on the child process. On

@@ -1,0 +1,53 @@
+# The pull request. Each stack the change touches is planned, and the job's
+# check on the pull request says what the plan would do: resources and
+# actions, linked to the run where each resource's change is drawn, values
+# masked. Nothing is applied and no value is kept: the plan is a private
+# temporary, and its text never reaches the log.
+#
+# Review it on the git server as you review code; merging is what deploys
+# (terraform-deploy.yaml). Copy to .dagron/ci/ in your repository.
+name: terraform-pr
+on:
+  pull_request: { branches: [main], paths: ["infra/**"] }
+# A new push to the pull request replaces the plan of the push before.
+concurrency: { key: "{{ ci_group }}", cancel_superseded: true }
+task_defaults:
+  timeout_secs: 1800
+tasks:
+  - name: checks
+    docker_image: registry.example.com/platform/tofu-runner:1
+    steps:
+      - name: fmt
+        run: tofu fmt -check -recursive -diff infra
+      - name: validate
+        run: |
+          for s in infra/stacks/*/; do
+            tofu -chdir="$s" init -backend=false -input=false -no-color > /dev/null
+            tofu -chdir="$s" validate -no-color
+          done
+
+  # One job per stack. `depth: 0` fetches the history `changed` compares
+  # with: a stack nothing of which changed says so, and is not planned.
+  - name: plan_network
+    stop_grace_secs: 120
+    depends_on: [checks]
+    docker_image: registry.example.com/platform/tofu-runner:1
+    workspace: { checkout: { depth: 0 } }
+    artifact_api: true
+    # The plan reads the cloud: give it a role that can read and not write,
+    # through the environment's policy (which runs may use it) and OIDC (no
+    # stored credential). Both need the operator's set-up: see the README.
+    # environment: terraform-plan
+    # identity: { oidc: { audience: sts.amazonaws.com } }
+    steps:
+      - run: infra/ci/plan.sh network pr
+
+  - name: plan_app
+    stop_grace_secs: 120
+    depends_on: [checks]
+    docker_image: registry.example.com/platform/tofu-runner:1
+    workspace: { checkout: { depth: 0 } }
+    artifact_api: true
+    steps:
+      # app reads network's outputs: a change to network plans app too.
+      - run: infra/ci/plan.sh app pr infra/stacks/network

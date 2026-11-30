@@ -11,6 +11,7 @@ The dagron workflow UI, over `dagron-api`:
 |---|---|
 | Auth / session | self-contained email/password login → HttpOnly `dagron_session` cookie; `AuthGuard` probes `/api/me`. No external IdP. |
 | Run board / DAG graph / run detail | the core dagron views |
+| Job logs (`/runs/job`) | a run's job logs full page: jobs and steps to move by, find, links to lines, keyboard (`?`) |
 | Submit / cancel / retry / dead-letters / metrics | over `dagron-api` |
 | Workflows-as-first-class, editor, schedule, GitOps | the visual workflow surface |
 

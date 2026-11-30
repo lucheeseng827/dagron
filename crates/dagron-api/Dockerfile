@@ -43,6 +43,8 @@ COPY crates/dagron-crypto/ ./crates/dagron-crypto/
 COPY crates/dagron-artifact/ ./crates/dagron-artifact/
 COPY crates/dagron-state/ ./crates/dagron-state/
 COPY crates/dagron-core/ ./crates/dagron-core/
+COPY crates/dagron-recipe/ ./crates/dagron-recipe/
+COPY crates/dagron-extract/ ./crates/dagron-extract/
 COPY crates/dagron-api/Cargo.toml ./crates/dagron-api/Cargo.toml
 WORKDIR /app/crates/dagron-api
 # Cargo features for the api binary, comma-separated. Empty is the lean build:

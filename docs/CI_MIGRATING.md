@@ -155,7 +155,7 @@ What reads differently here, and what the importer does about each:
 | `on.merge_group` | `on.merge_group` |
 | `on.schedule` | none: see above |
 | `jobs.<id>` | an entry of `tasks:`, with that `name` |
-| `runs-on`, `container.image` | `docker_image` |
+| `runs-on`, `container.image` | `docker_image`. GitHub sets a job container's entrypoint aside, and the Docker executor runs it, with the job's command as its arguments: the report says so of each such job, under changed on the way, as whether an image has one is not in the workflow |
 | `needs` | `depends_on` |
 | `steps[].run` | `steps[].run`. Each is its own `sh -e`: no `shell:`, and a `cd` does not carry over |
 | `steps[].uses: actions/checkout` | nothing: every job with steps starts with the commit checked out. `workspace: { checkout: { depth: 0 } }` for all history |

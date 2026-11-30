@@ -1,6 +1,7 @@
 // Typed dagron-api client — typed dagron-api client:
 // base "/api" (Next rewrite → dagron-api), bearer from localStorage, generic fetch.
 
+import type { StepCheck, StepInfo } from "@/lib/steps";
 import type {
   ApiToken,
   ArchivedRunDoc,
@@ -48,6 +49,7 @@ import type {
 } from "@/types/dagron";
 import { errorBody } from "@/lib/err";
 import { toParams, type LogFilterState } from "@/lib/log-filter";
+import type { RunOrder } from "@/lib/run-order";
 
 const BASE = "/api";
 
@@ -88,6 +90,13 @@ export interface Me {
 
 /// Fetch the current user's claims (for the sidebar identity chip).
 export const getMe = (): Promise<Me> => apiFetch(`/me`);
+
+/// The steps a task may name with `step:`, each with its recipe schema.
+export const listSteps = (): Promise<StepInfo[]> => apiFetch(`/steps`);
+
+/// Check a step task's `with:` by the step's own rules, as saving would.
+export const checkStep = (step: string, withValue: Record<string, unknown> | undefined): Promise<StepCheck> =>
+  apiFetch(`/steps/check`, { method: "POST", body: JSON.stringify({ step, with: withValue }) });
 
 export type SessionState = "authed" | "unauthed" | "error";
 
@@ -140,19 +149,27 @@ export function listRuns(params?: {
   /// The event a run's trigger record names, by its id at its source: a CI
   /// event's runs, one for each pipeline it started.
   event?: string;
+  /// The source a run's trigger record names: `plan` for the rebuilds state
+  /// plans made.
+  source?: string;
   limit?: number;
   offset?: number;
-}): Promise<RunSummary[]> {
+  /// `started_desc` (the server's default, newest first) or `started_asc`.
+  /// Oldest first pages by `offset` only: the API refuses it with a cursor.
+  order?: RunOrder;
+}, signal?: AbortSignal): Promise<RunSummary[]> {
   const qs = new URLSearchParams();
   if (params?.status) qs.set("status", params.status);
   if (params?.name) qs.set("name", params.name);
   if (params?.trigger) qs.set("trigger", params.trigger);
   if (params?.repo) qs.set("repo", params.repo);
   if (params?.event) qs.set("event", params.event);
+  if (params?.source) qs.set("source", params.source);
   if (params?.limit != null) qs.set("limit", String(params.limit));
   if (params?.offset != null) qs.set("offset", String(params.offset));
+  if (params?.order) qs.set("order", params.order);
   const q = qs.toString();
-  return apiFetch(`/runs${q ? `?${q}` : ""}`);
+  return apiFetch(`/runs${q ? `?${q}` : ""}`, { signal });
 }
 
 /// The repositories runs came from, the one with the latest run first.
@@ -370,13 +387,13 @@ export const listArchivedRuns = (params?: {
   name?: string;
   limit?: number;
   offset?: number;
-}): Promise<ArchivedRunSummary[]> => {
+}, signal?: AbortSignal): Promise<ArchivedRunSummary[]> => {
   const qs = new URLSearchParams();
   if (params?.name) qs.set("name", params.name);
   if (params?.limit != null) qs.set("limit", String(params.limit));
   if (params?.offset != null) qs.set("offset", String(params.offset));
   const q = qs.toString();
-  return apiFetch(`/archive/runs${q ? `?${q}` : ""}`);
+  return apiFetch(`/archive/runs${q ? `?${q}` : ""}`, { signal });
 };
 
 /// Full archive document for one run. 404 = never archived; 410 = compacted to
@@ -729,6 +746,53 @@ export const enrolUnit = <R extends EnrolResult = EnrolResult>(input: EnrolInput
 /// `{plan, graph?, options?}`; the caller wraps it before sending.
 export const explainStatePlan = (envelope: unknown): Promise<StateExplanation> =>
   apiFetch(`/state/plans/explain`, { method: "POST", body: JSON.stringify(envelope) });
+
+/// An artifact's bytes, exactly as stored, by the API path a listing gave
+/// (`GET /api/approvals` → `show[].url`). Bytes rather than text, because the
+/// State plans view hashes what it read and approves that hash: a decode and
+/// re-encode would be a second copy that is not the one the gate binds.
+export async function getArtifactBytes(url: string, signal?: AbortSignal): Promise<Uint8Array> {
+  // Only this API's own artifact routes: the path comes from a listing, and a
+  // listing is not a reason to send this session's cookie anywhere else.
+  if (!url.startsWith(`${BASE}/runs/`)) throw new Error(`not an artifact of this API: ${url}`);
+  const res = await fetch(url, { credentials: "same-origin", signal });
+  if (!res.ok) throw new Error(`${res.status}: ${await errorBody(res)}`);
+  return new Uint8Array(await res.arrayBuffer());
+}
+
+/// Where a task's artifact is read from: the same path `GET /api/approvals`
+/// gives in `show[].url`, so {@link getArtifactBytes} accepts it.
+export const runArtifactUrl = (runId: string, task: string, name: string): string =>
+  `${BASE}/runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(task)}/${encodeURIComponent(name)}`;
+
+/// Whether a task wrote an artifact. Any store: a file a task wrote into
+/// `$DAGRON_ARTIFACTS` is found here, where the index's listing has only uploads.
+export const runArtifactExists = (runId: string, task: string, name: string): Promise<boolean> =>
+  apiFetch<{ exists: boolean }>(
+    `/runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(task)}/${encodeURIComponent(name)}/exists`,
+  ).then((r) => r.exists);
+
+/// Ask dagron-ci for a run of a repository's pipelines, as this session's user:
+/// `POST /api/ci/runs`, which dagron-api relays to dagron-ci's run API. `key`
+/// makes a repeat the same run (`Idempotency-Key`).
+export const requestCiRun = (
+  body: { repo: string; ref: string; sha?: string; pipeline?: string; inputs?: Record<string, string> },
+  key?: string,
+): Promise<import("@/lib/tf-lock").CiRunAnswer> =>
+  apiFetch(`/ci/runs`, { method: "POST", body: JSON.stringify(body), headers: key ? { "Idempotency-Key": key } : undefined });
+
+/// The pipelines at a ref of a repository (`host/owner/name`) that a dispatch
+/// could run, with their inputs; read by dagron-ci as the caller.
+export const listDispatchable = (repo: string, ref: string): Promise<import("@/lib/run-pipeline").DispatchListing> =>
+  apiFetch(`/ci/pipelines?${new URLSearchParams({ repo, ref })}`);
+
+/// A run's artifacts that are complete, by task and name (Postgres build).
+/// One page; `after` is the `next` of the page before.
+export const listRunArtifacts = (
+  runId: string,
+  after?: string,
+): Promise<{ artifacts: { task: string; name: string; size_bytes: number; sha256: string | null }[]; next: string | null }> =>
+  apiFetch(`/runs/${encodeURIComponent(runId)}/artifacts${after ? `?after=${encodeURIComponent(after)}` : ""}`);
 
 /// Compile a state plan to workflow YAML without submitting it.
 export const compileStatePlan = (envelope: unknown): Promise<StateCompiled> =>

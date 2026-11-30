@@ -4,7 +4,11 @@ Deploying, upgrading, backing up and debugging a dagron installation. Knobs
 live in [`CONFIG.md`](CONFIG.md); endpoints in [`API.md`](API.md); internals in
 [`ARCHITECTURE.md`](ARCHITECTURE.md). Backup, upgrade and disaster-recovery
 **procedures** — including recovering from a lost database or a migration that
-fails mid-upgrade — are in [`BACKUP_RECOVERY.md`](BACKUP_RECOVERY.md).
+fails mid-upgrade — are in [`BACKUP_RECOVERY.md`](BACKUP_RECOVERY.md). For an
+incident, [`DR_PLAYBOOK.md`](DR_PLAYBOOK.md) is the playbook a support
+technician follows component by component (detect, contain, recover,
+validate, sign off), with the record it ends in
+([`DR_RECORD_TEMPLATE.md`](DR_RECORD_TEMPLATE.md)) and a drill to rehearse it.
 
 ## Deploy
 
@@ -94,10 +98,10 @@ Ready-made scripts and a restore rehearsal you can run in minutes:
   the engine's own CPU and memory (`process_*`). `dagron-api` re-surfaces JSON
   counts at `GET /api/metrics` for the UI. Every series is documented in the
   [metrics guide](METRICS.md).
-- **Dashboards:** a ready-to-run Prometheus + Grafana stack with eight bundled
+- **Dashboards:** a ready-to-run Prometheus + Grafana stack with nine bundled
   dashboards is in [`examples/monitoring/`](../examples/monitoring/): overview,
   workflows by namespace, workflow statistics, run time, jobs, dead letters,
-  instance metrics, and health and latency.
+  instance metrics, health and latency, and dagron-ci.
 - **Alert on:** failed runs trending up; `dead_letters` count > 0 and growing
   (submissions being rejected — redrive or fix them); reconcile-tick histogram
   upper buckets filling (a pegged tick shows up under load); Postgres
@@ -147,6 +151,9 @@ Ready-made scripts and a restore rehearsal you can run in minutes:
 | Startup error: `EXECUTOR=kubernetes requires building with --features kubernetes` | Executor is compile-time gated (no silent downgrade). | Rebuild with the feature, or use `local`/`docker`. |
 | Startup error: ``s3://… needs the `archive-s3` feature`` (or `archive-gcs`, `archive-azure`) | The object store behind `GC_ARCHIVE_URL` is compile-time gated (no silent plain purge). The published images have all three; a source build with default features has none. The `configuration resolved` line a binary logs as it starts names what it was built with (`features=`). | Use a published image, or rebuild with the feature. |
 | Task killed at ~25 s | Default per-task `timeout_secs` is **25** (sits inside the 30 s lease). | Set `timeout_secs` on the task. |
+| A cancelled run reads **stopping** (`running`, `stopping_as: cancelled`) for a while before it reads `cancelled` | A cancel asks; the run ends once its tasks' work is confirmed stopped. A local task's process group is sent SIGTERM, given the task's grace (`CI_STEP_GRACE_SECS`, default 10 s), sent SIGKILL and reaped; a container is stopped with that grace and removed, its services with it; a pod is deleted with it and watched until it is gone. A task that ignores SIGTERM takes its whole grace. A timeout ends a local task the same way. | Nothing to do: what waits on the run (a run behind it on its concurrency key, a re-run, its commit status) waits for this so that two copies never run at once. Give a task a shorter grace if it should be killed sooner. |
+| A cancelled task's output reads `stop not confirmed: …` | Its stop was not confirmed within its grace and 15 s: a process that did not die on SIGKILL (uninterruptible sleep), a daemon that would not say a container was removed, a pod left `Terminating` (an unreachable node). The task and run end `cancelled` all the same, and say so; engine log: `its stop was not confirmed in time`. The worker goes on stopping it in the background (`… has been seen through since` when it is), and the task's next dispatch starts nothing beside what is left. | Look for the leftover by the task's labels (`docker ps -a --filter label=dagron.dev/task-id=<id>`, `kubectl get pods -l dagron.dev/task-id=<id>`) or the pid in the log, and remove it. |
+| The engine takes a few seconds to exit on SIGTERM or Ctrl-C | It stops the work it runs first, as a cancel does (the tasks' rows are left for another engine to take up once their leases lapse), and exits when its workers have said so. A second signal exits at once. | Give the engine's container or pod a stop timeout (`terminationGracePeriodSeconds`) longer than its tasks' grace. |
 | Task ran twice after a crash/restart | Lease expiry + reclaim (default 30 s) re-dispatches; version fencing rejects the stale attempt's write. Expected crash-recovery behaviour. | Make tasks idempotent; see [`ARCHITECTURE.md` §5.5](ARCHITECTURE.md#55-crash-recovery--orphaned-lease-reclaimed-by-a-survivor). |
 | Tasks sit `ready` with a **Waiting on quota** badge in the console; engine log: `waiting on namespace quota` | Kubernetes executor: the apiserver refused the task's pod because the namespace is at its `ResourceQuota` (`exceeded quota: tenant-quota, requested: limits.cpu=550m, used: limits.cpu=3750m, limited: limits.cpu=4`). Nothing was started, so the task went back to the queue with its attempt intact and is dispatched again after about 5 s, backing off to about a minute between tries. Deliberate backpressure, not an error — until it has waited `DAGRON_QUOTA_WAIT_MAX_SECS` (default 6 h), when the task fails. Waiting tasks are admitted in no particular order: each probes on its own backoff and the first pod create after room frees gets it. Neither `priority` nor how long a task has waited decides who runs next, and a newly ready task probes more often than one that has waited a while. Every probe is an ordinary dispatch, so the engine logs its INFO `dispatching` line for it: about one line a minute per waiting task, so log volume grows with the number of waiters. | Raise the quota, lower the task's `resources`, or cap how many run at once with `POOLS` so fewer are dispatched into a full namespace. Where the order matters, give the tasks a `pool:` and cap it with `POOLS` at or below what the quota fits, so they queue at the claim, which is ordered (`priority`, then due time), instead of at the quota. `scheduler_tasks_waiting_on_quota` and `scheduler_quota_wait_oldest_age_seconds` say how many and for how long ([`METRICS.md`](METRICS.md)). `DAGRON_QUOTA_WAIT_MAX_SECS=0` turns the wait off, and a refusal is a failed attempt ([`CONFIG.md`](CONFIG.md)). |
 | One-shot run hangs instead of exiting (or exits when you wanted a server) | Residency is driven by config: `API_ADDR`/`CRON_CONFIG`/`GC_RETENTION_SECS`/`DB_SCHEDULES` keep the process up. | Unset them for one-shot runs; set one (e.g. `API_ADDR`) — or use `dagron dev` — for a server. Note an *invalid* `API_ADDR` logs a warning and disables the API. |

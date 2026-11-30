@@ -1,0 +1,36 @@
+# Contacts: a CRM and a web form's sign-ups in one export, phones in every
+# format, UK numbers written nationally, sign-up times in ISO 8601 and in
+# DD/MM/YYYY, and the same person from both sources. Normalised into one row
+# per source and contact, with first and last names; every row that does not
+# make it is kept, with why, in the rejects file.
+name: contacts-normalize
+use: [etl-library]
+
+parameters:
+  input:   /data/samples/contacts_normalize/input.csv
+  output:  /data/out/contacts_normalize.csv
+  rejects: /data/out/contacts_normalize_rejects.csv
+
+tasks:
+  - name: clean
+    template: csv-clean
+    arguments:
+      input:   "{{ input }}"
+      output:  "{{ output }}"
+      rejects: "{{ rejects }}"
+      recipe: |
+        version: 1
+        steps:
+          - rename:    { Contact ID: id, Full Name: full_name, Phone: phone, Email: email, Signed Up At: signed_up_at, Source: source }
+          - transform: { "*": trim, email: lower, source: lower }
+          # Digits and a leading +, then a UK national number made international.
+          - replace:   { column: phone, pattern: '[^0-9+]', with: "" }
+          - replace:   { column: phone, pattern: '^0', with: "+44" }
+          # 02/11/2026 10:30 -> 2026-11-02T10:30
+          - replace:   { column: signed_up_at, pattern: '^(\d{2})/(\d{2})/(\d{4}) ', with: "${3}-${2}-${1}T" }
+          - split:     { column: full_name, by: " ", into: [first_name, last_name] }
+          - derive:    { contact_key: "{source}:{id}" }
+          - filter:    { id: not_null, email: "*@*.*", phone: "+*" }
+          - cast:      { id: int, signed_up_at: timestamp }
+          - dedupe:    [contact_key]
+          - select:    [contact_key, id, first_name, last_name, email, phone, signed_up_at]

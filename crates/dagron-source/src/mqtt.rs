@@ -1098,7 +1098,7 @@ mod tests {
                                 }
                                 let code = if refuse_subscribe { 0x80 } else { 0x01 };
                                 let mut ack = vec![pkid[0], pkid[1]];
-                                ack.extend(std::iter::repeat(code).take(filters.len()));
+                                ack.extend(std::iter::repeat_n(code, filters.len()));
                                 wr.write_all(&frame(0x90, &ack)).await.ok();
                                 let _ = seen.send(Seen::Subscribe(filters));
                             }

@@ -136,10 +136,7 @@ pub(crate) async fn put_body(
     // Stream the request body straight into the store (encrypted per-chunk when a
     // KEK provider is configured) — the artifact is never fully buffered in memory.
     // The body size is still bounded by the route's RequestBodyLimitLayer.
-    let reader = StreamReader::new(
-        body.into_data_stream()
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e)),
-    );
+    let reader = StreamReader::new(body.into_data_stream().map_err(std::io::Error::other));
     // Counted and hashed as they pass: a store that seals what it is given
     // could not say afterwards what that was.
     let (reader, tally) = Measured::new(reader);
@@ -193,6 +190,7 @@ pub(crate) async fn get_body(
 /// `POST /api/artifacts/rotate` (admin) — re-key every stored artifact from the
 /// previous KEK (`*_OLD` env) to the current one. Rewraps the per-object data key
 /// only (no payload re-encryption). Returns `{ "rotated": N }`.
+#[cfg(feature = "enterprise")]
 pub async fn rotate_artifacts(
     AuthUser(claims): AuthUser,
     State(state): State<AppState>,

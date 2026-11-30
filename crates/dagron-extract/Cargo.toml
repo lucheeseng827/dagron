@@ -1,0 +1,28 @@
+[package]
+name = "dagron-extract"
+version = "0.1.0"
+edition = "2021"
+# MSRV — see the root Cargo.toml for how 1.88 was measured.
+rust-version = "1.88"
+description = "dagron's extract steps' configuration (step: sql-export, step: http-extract): parsed and checked, no I/O, so every door a workflow comes through checks a step task's `with:` by the step's own rules."
+
+[lib]
+name = "dagron_extract"
+path = "src/lib.rs"
+
+[dependencies]
+# The YAML parser dagron-core reads workflows with (YAML 1.2), so a spec means
+# the same thing as the workflow around it.
+serde_yaml = "0.9"
+# A step task's `with:`, as dagron-core holds it.
+serde_json = "1"
+# Header names and values checked as the HTTP client will send them: reqwest's
+# own types (it re-exports this crate's), already in the lock through hyper.
+http = "1"
+# An https source parsed as the step's client parses it (reqwest's own Url),
+# so a URL the step could not fetch is refused on save. Already in the lock.
+url = "2"
+# A wildcard source's names matched by the clean step's own matcher, so what
+# file-fetch lands is what csv-clean's pattern input reads back: one
+# implementation, not two kept in step. No I/O, as this crate has none.
+dagron-recipe = { path = "../dagron-recipe" }

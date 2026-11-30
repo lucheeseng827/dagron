@@ -55,7 +55,7 @@ Open **http://localhost:8080**.
 ## 2. Author your first workflow
 
 1. Go to **Workflows → New**.
-2. Pick **“Start from an example…” → Hello world** (or just edit the default).
+2. The example gallery opens by itself: pick **Hello world** (or **Blank workflow**, or close it and just edit the default). The **Examples** button reopens it.
    You now have:
 
    ```yaml
@@ -76,14 +76,22 @@ Open **http://localhost:8080**.
      Cycles are blocked as you draw them.
    - **YAML**: full control, with the same live graph beside it.
 
-   > **When Visual is locked.** The canvas draws one node per task. Some spec
-   > features mean that picture isn't the graph that runs — `with_items:` fans
-   > one task out into many, `hook:` wires a task to every other task, `type:
-   > wait` is a sensor with no command, `cache:` can skip execution entirely.
-   > Rather than let you edit a drawing that lies, the editor **disables the
-   > Visual tab** for such a spec ("this workflow uses features the visual
-   > editor can't edit — use the YAML tab") and lists the fields responsible.
-   > Nothing is dropped: the spec is untouched and fully editable as YAML.
+   > **Rows that say what a node does.** The canvas draws one node per task,
+   > so a task that is more than a command says so on its node: `⟳ ×3
+   > parallel` for a fan-out, `✋ approval gate`, `⏳ waits 30s` (or `until URL
+   > answers`, `until dataset lands`) for a sensor, `⛁ cached`, `↤ reads
+   > build` for `env_from`, and `⚑ on failure · after all` for a hook, which
+   > the engine wires to every other task without drawn edges. Selecting one
+   > shows its own fields: an approval gate's message and timeout, a sensor's
+   > condition (no command box), a cache key and max age, the variables read
+   > from earlier tasks, and the hook kind.
+   >
+   > **When Visual is locked.** A field the editor doesn't know yet (a gang,
+   > a child-run `type: workflow`, pod `resources`), or a known one in a shape
+   > it can't read back losslessly, **disables the Visual tab** ("this workflow
+   > uses features the visual editor can't edit — use the YAML tab") and lists
+   > the fields responsible. Nothing is dropped: the spec is untouched and
+   > fully editable as YAML.
 4. Click **Save**. You’re redirected to the saved workflow; **▶ Run**, **Sync to
    Git**, **Delete**, and the **Schedules** drawer appear.
 
@@ -133,7 +141,7 @@ What's in the library (search with e.g. `s3`, `parquet`, `ml`):
 |---|---|
 | Tasks | shell task, Docker task, retrying task, task with timeout. |
 | Data & storage | S3 create temp storage, S3 download input, S3 upload results, S3 delete temp storage (`all_done`), compress files (tar.gz), extract archive. |
-| Data engineering | CSV → Parquet (pandas), Postgres → CSV export (psql), dbt run, data quality gate (fails the run on bad data). |
+| Data engineering | Clean CSV (a `step: csv-clean` task: a YAML recipe, no script; its panel lists the recipe's steps and checks the recipe as saving would), CSV → Parquet (pandas), Postgres → CSV export (psql), dbt run, data quality gate (fails the run on bad data). |
 | ML & Python | Python script, train model (scikit-learn), evaluate model (accuracy gate), batch inference. |
 | Integration | HTTP fetch → file (with retries), notify webhook (Slack/Teams). |
 | Control flow | sub-workflow call, cleanup (`all_done`), failure handler (`one_failed`), approval gate. |
@@ -258,7 +266,7 @@ compact `workflow_ref` form; only the run is expanded.
 `workflow_ref` composes two **saved** workflows. A `template:` composes within
 one spec: declare a reusable sub-DAG under `templates:`, then call it from a
 task. Nothing else has to be saved first, so the workflow is self-contained —
-this is the **“Start from an example → DAG of DAGs (template call)”** starter:
+this is the **DAG of DAGs (template call)** example in the gallery:
 
 ```yaml
 name: dag-of-dags
@@ -465,8 +473,28 @@ tasks:
     not_triggerer: true                         # whoever started the run may not approve it
 ```
 
-Ready-to-load specs live in [`../examples/ui/`](../examples/ui/) and are the same
-ones behind the “Start from an example” menu. The richer template patterns —
+The example gallery opens by itself on **New workflow** while the workspace
+has no saved workflows; after that the **Examples** button opens it. A
+checkbox at its foot ("Show examples when I start a new workflow") overrides
+that either way, for your browser. It is also the catalogue of the **Blocks**
+rail: a Workflows / Blocks toggle under one search, where picking a block adds
+it to the workflow being edited, and the rail's **Browse all examples and
+blocks** link opens it on the rail's search. On a saved workflow's page it
+lists blocks only, since loading a whole example would replace the workflow.
+A card's thumbnail draws a fan-out as its copies (dashed when the count is
+only known at run time) and a hook last, joined by dashed edges.
+
+The example gallery holds one starter per feature, grouped by
+what it shows: basics, composition (templates, fan-out, chaining), control
+flow (parameters, `when:`, branching on a task's output, fan-out from output),
+reliability (retries, timeouts, hooks), people and time (approval gates,
+sensors), data (datasets, cache), operations (concurrency, deadlines, a run's
+result) and steps (`step: csv-clean`, which needs the Docker executor). They
+are defined in [`../frontend/src/lib/starters.ts`](../frontend/src/lib/starters.ts),
+and a test parses each with dagron's own parser (a chained one, which only
+dagron-api can resolve, is checked to name another starter instead). A few
+are also standalone
+files in [`../examples/ui/`](../examples/ui/). The richer template patterns —
 parameters, fan-out, conditionals, recursion — live in
 [`../examples/templates/`](../examples/templates/README.md); they save and run
 through this API too, but only the plain call (§5.5) is *visually* editable.

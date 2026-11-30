@@ -24,7 +24,8 @@
 //!   of the connection is `PGHOST`, `PGPORT`, `PGDATABASE` and `PGUSER`, which the
 //!   task sets and the CLI inherits. The SQL names no host and holds no secret.
 //! * **The deadline kills it.** `SQL_TIMEOUT_SECS` bounds the run, and a CLI still
-//!   running at it is killed, which ends its statement.
+//!   running at it is killed, which ends its statement. So does a stop (SIGTERM):
+//!   a CLI left behind would go on writing to the stage and the attached Postgres.
 
 use std::process::Stdio;
 use std::time::Duration;
@@ -85,14 +86,26 @@ pub async fn run(settings: &Settings, statement: &str, mode: Mode) -> Result<()>
         Ok::<(), std::io::Error>(())
     };
     let deadline = Duration::from_secs(settings.timeout_secs);
-    let waited = tokio::time::timeout(deadline, async {
-        // A CLI that exits early (a parse error on line one) closes stdin before the
-        // rest of a long script is written. That is not this step's failure; its
-        // exit status says what happened.
-        let _ = feed.await;
-        child.wait().await
-    })
-    .await;
+    let waited = tokio::select! {
+        waited = tokio::time::timeout(deadline, async {
+            // A CLI that exits early (a parse error on line one) closes stdin before
+            // the rest of a long script is written. That is not this step's failure;
+            // its exit status says what happened.
+            let _ = feed.await;
+            child.wait().await
+        }) => waited,
+        // The CLI is this process's own child, so it is killed here rather than
+        // through the stop's registry: no other future can drop it first.
+        signal = crate::stop::requested() => {
+            let _ = child.kill().await;
+            out.abort();
+            err.abort();
+            return Err(crate::stop::stopped(
+                signal,
+                "the DuckDB CLI was killed, and the transaction its script had open rolled back",
+            ));
+        }
+    };
 
     let status = match waited {
         Ok(status) => status.context("waiting for the DuckDB CLI")?,

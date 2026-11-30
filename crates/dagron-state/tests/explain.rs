@@ -33,6 +33,7 @@ fn downstream(name: &str, because_of: &str, cols: &[&str]) -> PlanModel {
 
 fn envelope(models: Vec<PlanModel>) -> PlanEnvelope {
     PlanEnvelope {
+        provenance: None,
         plan: PlanResponse { models, ..Default::default() },
         graph: None,
         options: CompileOptions {
@@ -305,4 +306,64 @@ fn a_non_atomic_write_is_called_out_before_the_table() {
     assert!(md.contains("> - `events` (databricks)"), "{md}");
     assert!(!md.contains("> - `daily`"), "an atomic write is not called out:\n{md}");
     assert!(md.contains("Rendered as **databricks** SQL: 3 statement(s) across 2 model(s)."), "{md}");
+}
+
+/// Where the plan came from is said under the summary, and handed to a client in
+/// the JSON: what kind of plan, for which target, at which commit, from which run.
+/// A restatement also says it leaves committed state alone — the reason its
+/// pipeline has no commit step.
+#[test]
+fn provenance_is_said_under_the_summary_and_carried_in_the_json() {
+    use dagron_state::compile::{PlanKind, Provenance};
+
+    let mut env = envelope(vec![direct("a")]);
+    let plain = explained(&env);
+    assert!(plain.provenance.is_none());
+    assert!(!plain.markdown.contains("A plan"), "nothing to say without provenance:\n{}", plain.markdown);
+
+    env.provenance = Some(Provenance {
+        kind: PlanKind::Plan,
+        target: Some("prod".into()),
+        repo: Some("github.com/acme/app".into()),
+        commit: Some("30b92cd61e4b4708e725f29891d22b4c96af9f0a".into()),
+        ci_run: Some("0190f0a0-0000-7000-8000-000000000009".into()),
+    });
+    let ex = explained(&env);
+    assert!(
+        ex.markdown.contains(
+            "A plan for `prod`, at `30b92cd61e4b` in `github.com/acme/app` · CI run `0190f0a0-0000-7000-8000-000000000009`."
+        ),
+        "{}",
+        ex.markdown
+    );
+    let json = serde_json::to_value(&ex).unwrap();
+    assert_eq!(json["provenance"]["target"], "prod");
+    assert_eq!(json["provenance"]["kind"], "plan");
+
+    env.provenance = Some(Provenance { kind: PlanKind::Restate, target: Some("prod".into()), ..Default::default() });
+    let ex = explained(&env);
+    assert!(
+        ex.markdown.contains("A **restatement** for `prod` — it neither reads nor advances committed state."),
+        "{}",
+        ex.markdown
+    );
+}
+
+#[test]
+fn a_cold_plan_is_said_first_and_carried_in_the_json() {
+    let mut env = envelope(vec![direct("stg_orders"), direct("mart_revenue")]);
+    env.plan.cold = true;
+    let ex = explained(&env);
+    assert!(ex.cold);
+    assert!(ex.markdown.contains(dagron_state::explain::COLD_WARNING), "{}", ex.markdown);
+    assert!(
+        ex.markdown.find("A cold plan").unwrap() < ex.markdown.find("| Model |").unwrap(),
+        "before the table, which would otherwise read as a change to every model"
+    );
+    assert_eq!(serde_json::to_value(&ex).unwrap()["cold"], true);
+
+    // A warm plan says nothing of it, and carries no key.
+    let warm = explained(&envelope(vec![direct("stg_orders")]));
+    assert!(!warm.markdown.contains("cold plan"), "{}", warm.markdown);
+    assert!(serde_json::to_value(&warm).unwrap().get("cold").is_none());
 }

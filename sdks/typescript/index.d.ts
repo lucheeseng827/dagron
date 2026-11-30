@@ -1,11 +1,42 @@
 // Type declarations for the dagron SDK (hand-written so TS consumers get types
 // without a build step). The version tracks the dagron-api version this SDK
-// covers — `0.9.x` means "speaks to the 0.9 gateway".
+// covers — `0.12.x` means "speaks to the 0.12 gateway".
 
 /** A literal env var, or one resolved from a secret at dispatch. */
 export type EnvEntry =
   | { name: string; value: string | number | boolean }
-  | { name: string; valueFrom: string | { secret: string }; value?: string };
+  | {
+      name: string;
+      /** A secret's name; `optional` makes it empty where the run's environment has none. */
+      valueFrom: string | { secret: string; optional?: boolean };
+      value?: string;
+    };
+
+/** One of a task's `services`: a container beside it while it runs. */
+export interface ServiceSpec {
+  /** The name the task reaches it by: lowercase letters, digits and `-`. */
+  name: string;
+  image: string;
+  /** What the image's entrypoint is given in place of its own command. */
+  args?: string[];
+  /** As a task's `env`, secrets (`valueFrom`) included. */
+  env?: Record<string, string> | EnvEntry[];
+  /** A command run in the service until it exits 0: one `sh -c` line, or argv. */
+  ready?: string | string[];
+  readyTimeoutSecs?: number;
+  readyIntervalSecs?: number;
+  readyProbeTimeoutSecs?: number;
+  /** `requests` and `limits`, as a task's. Kubernetes only. */
+  resources?: Record<string, unknown>;
+}
+
+/** A variable given from an earlier task of the run (`envFrom`). */
+export interface EnvFromEntry {
+  name: string;
+  /** The earlier task, which this task must depend on. */
+  task: string;
+  read: "status" | "last_line";
+}
 
 /** `wait:` — a deferrable sensor. Exactly one form is set. */
 export interface WaitSpec {
@@ -217,6 +248,33 @@ export interface TaskOptions {
   gang?: number | { size: number };
   /** Trust envelope — the privileges this task runs under. */
   isolation?: Record<string, unknown>;
+  /** A step dagron knows (`"csv-clean"`, `"csv-clean@1"`): it supplies the command and image. */
+  step?: string;
+  /** The step's configuration (wire: `with`); checked by the step's own rules on save. */
+  with?: Record<string, unknown>;
+  /** Fan out over the lines an earlier task printed; the task must depend on it. */
+  withOutputOf?: string;
+  /** Containers beside the task while it runs. */
+  services?: ServiceSpec[];
+  /** Variables given from earlier tasks of the run. */
+  envFrom?: EnvFromEntry[];
+  /** Its workspace: size, checkout, caches, actions, tools. */
+  workspace?: Record<string, unknown>;
+  imagePullPolicy?: "if_not_present" | "always" | "never";
+  /** A Docker daemon beside the task. */
+  dockerDaemon?: boolean;
+  /** A privileged container, where the operator allows one. */
+  privileged?: boolean;
+  /** For an approval gate: what is asked. */
+  approvalMessage?: string;
+  /** For an approval gate: artifacts to read first, each `<task>/<name>`. */
+  approvalShow?: string[];
+  /** For an approval gate: who may decide (identities, or `group:<name>`). */
+  approvers?: string[];
+  /** For an approval gate: the run's triggerer may not decide it. */
+  notTriggerer?: boolean;
+  /** The environment this task's secrets are read from, in place of the workflow's. */
+  environment?: string;
 }
 
 /** Spec-level properties, all optional. An unknown key throws. */
@@ -260,6 +318,21 @@ export interface DagOptions {
   onDatasets?: string[];
   /** Whether `onDatasets` fires on `all` or `any` of them. */
   datasetsMode?: "all" | "any";
+  /** Scope `maxActiveRuns` to runs sharing this value (`"{{ stack }}"`). Needs `maxActiveRuns`. */
+  concurrencyKey?: string;
+  /** A run arriving at the cap: refused (the default), queued, or superseding. Needs `maxActiveRuns`. */
+  whenFull?: "refuse" | "queue" | "supersede";
+}
+
+/** A step a server knows (`GET /api/steps`). */
+export interface StepInfo {
+  name: string;
+  versions: number[];
+  /** The keys its `with:` takes. */
+  with: string[];
+  description: string;
+  /** The JSON Schema of `with.recipe`; `null` for a step that takes none. */
+  recipe_schema: Record<string, unknown> | null;
 }
 
 /** Inferred severity of a stored log line — best-effort, from the line's head. */
@@ -311,6 +384,8 @@ export interface DagSpec {
   task_defaults?: Record<string, unknown>;
   run_timeout_secs?: number;
   max_active_runs?: number;
+  concurrency_key?: string;
+  when_full?: "refuse" | "queue" | "supersede";
   result_from?: string;
   budget?: Record<string, unknown>;
   deadline?: Record<string, unknown>;
@@ -326,6 +401,13 @@ declare class TaskSet {
   readonly name: string;
   /** Add a task; returns its name (use it in a later task's `dependsOn`). */
   task(name: string, opts?: TaskOptions): string;
+  /** Add a step task: `step` configured by `config` (wire: `with`). */
+  step(
+    name: string,
+    step: string,
+    config?: Record<string, unknown>,
+    opts?: Omit<TaskOptions, "step" | "with">,
+  ): string;
   /** Add a human approval gate (`type: approval`). */
   approval(
     name: string,
@@ -400,6 +482,22 @@ export interface RunFailure {
   message: string | null;
   /** Whether `message` is a tail of something longer. */
   truncated: boolean;
+}
+
+/** A window of a task's output, from {@link Client.getTaskOutput}. */
+export interface TaskOutputWindow {
+  task_id: string;
+  name: string;
+  status: string;
+  /** This window's text; `null` for a task with no output. */
+  output: string | null;
+  offset: number;
+  /** Where to go on from. */
+  next_offset: number;
+  /** The whole output's length, in characters. */
+  size: number;
+  /** True on the last window of a finished task. */
+  eof: boolean;
 }
 
 /** Run detail as returned by {@link Client.getRun}. */
@@ -554,6 +652,30 @@ export declare class Client {
     runId: string,
     opts?: LogFilter & { tasks?: string[]; statuses?: string[] },
   ): Promise<Dict>;
+  getTaskAttempts(runId: string, taskId: string, opts?: LogFilter): Promise<Dict>;
+  /** One window of a task's whole output (stdout as it ended); `getRun` carries only its end. */
+  getTaskOutput(
+    runId: string,
+    taskId: string,
+    opts?: { offset?: number; window?: number },
+  ): Promise<TaskOutputWindow>;
+  /** A task's whole output as one string, read a window at a time. */
+  readTaskOutput(runId: string, taskId: string, opts?: { window?: number }): Promise<string>;
+  /** Follow a run's task logs live (`start`, `log`, `end` events). */
+  followRunLogs(
+    runId: string,
+    opts?: LogFilter & { tasks?: string[]; statuses?: string[]; start?: "start" | "end"; timeout?: number },
+  ): AsyncGenerator<StreamEvent>;
+  /** Follow one task's log live; `cursor` goes on from a `log` event's cursor. */
+  followTaskLogs(
+    runId: string,
+    taskId: string,
+    opts?: LogFilter & { cursor?: string; start?: "start" | "end"; timeout?: number },
+  ): AsyncGenerator<StreamEvent>;
+  /** A run's attestations: the signed records of what it executed. */
+  runAttestations(runId: string): Promise<Dict>;
+  /** A page of a signing key's chain after `after`, in order (admin). */
+  attestationChain(keyId: string, opts?: { after?: number; limit?: number }): Promise<Dict>;
   cancelRun(runId: string): Promise<number>;
   rerunRun(runId: string, opts?: { params?: Dict }): Promise<Dict>;
   resubmitRun(runId: string): Promise<string>;
@@ -647,6 +769,27 @@ export declare class Client {
   getBackfill(backfillId: string): Promise<Dict>;
   cancelBackfill(backfillId: string): Promise<Dict>;
 
+  // conversations
+  createConversation(agent: string, opts?: { key?: string; state?: Dict }): Promise<Dict>;
+  getConversation(conversationId: string): Promise<Dict>;
+  sendEvent(
+    conversationId: string,
+    payload: unknown,
+    opts?: { kind?: string; idempotencyKey?: string },
+  ): Promise<{ seq: number; duplicate: boolean }>;
+  conversationEvents(conversationId: string, opts?: { after?: number; limit?: number }): Promise<Dict[]>;
+  conversationJournal(conversationId: string, opts?: { after?: number; limit?: number }): Promise<Dict[]>;
+  closeConversation(conversationId: string): Promise<Dict>;
+
+  // agents
+  registerAgent(
+    name: string,
+    opts?: { description?: string; isolation?: Dict; budgetTokens?: number; maxOpenConversations?: number },
+  ): Promise<Dict>;
+  getAgent(name: string): Promise<Dict>;
+  listAgents(): Promise<Dict[]>;
+  unregisterAgent(name: string): Promise<Dict>;
+
   // environments & settings
   listEnvironments(): Promise<Dict[]>;
   createEnvironment(
@@ -677,6 +820,15 @@ export declare class Client {
   ): Promise<string>;
   getArtifact(runId: string, task: string, name: string): Promise<Uint8Array>;
   artifactExists(runId: string, task: string, name: string): Promise<boolean>;
+  /** A run's complete artifacts a page at a time: pass `next` back as `after`. */
+  listRunArtifacts(
+    runId: string,
+    opts?: { after?: string; limit?: number },
+  ): Promise<{ artifacts: Dict[]; next?: string | null }>;
+  /** The steps this server knows. */
+  listSteps(): Promise<StepInfo[]>;
+  /** Check a step's `with:` without saving: `{ok}` or `{ok: false, error}`. */
+  checkStep(step: string, config?: Record<string, unknown>): Promise<{ ok: boolean; error?: string }>;
   syncArtifacts(): Promise<Dict>;
 
   // dead letters & GitOps

@@ -24,8 +24,15 @@
 //! transaction with a version row per workflow stamped with the bundle's
 //! provenance. A bundle that fails any check changes nothing, and
 //! `DAGRON_BUNDLE_REQUIRE=1` makes the worker refuse plain repos altogether.
+//!
+//! **Template libraries.** A spec that imports templates (`use: [lib]`) is only
+//! checkable once its libraries are merged in, so it is validated after the
+//! other files: against the libraries this sync defines (the version git is
+//! about to write) and then those already saved, merged the way dagron-api
+//! merges them (`dagron_core::uses`). What is stored is the file as written,
+//! `use:` and all; dagron-api resolves the imports again at each run.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path as FsPath, PathBuf};
 use std::time::Duration;
 
@@ -85,6 +92,15 @@ pub enum Fetched {
         valid: Vec<(String, String)>,
         errors: Vec<String>,
         skipped: usize,
+        /// `(file, yaml)` of every spec that imports template libraries
+        /// (`use:`), not yet validated: its libraries may be saved workflows,
+        /// which this half cannot see. See [`resolve_imports`].
+        imports: Vec<(String, String)>,
+        /// The `name:` of every spec this sync defines that failed to parse or
+        /// to validate (where its name can be read): a library among them is the
+        /// repository's, broken, and not the saved copy. See
+        /// [`refuse_importers`].
+        broken: Vec<String>,
     },
     Bundle {
         rev: String,
@@ -150,9 +166,14 @@ impl std::fmt::Debug for GitAuth {
 /// missing, …); per-file parse errors are collected into `Reconcile::errors` so
 /// one bad file doesn't block the good ones.
 pub async fn reconcile(pool: &sqlx::PgPool, repo: &Repo) -> Result<Reconcile, String> {
-    let (rev, valid, errors, skipped) =
+    let (rev, mut valid, mut errors, skipped, imports) =
         match fetch_and_validate(&repo.url, &repo.branch, &repo.path, repo.auth.as_ref()).await? {
-            Fetched::Plain { rev, valid, errors, skipped } => (rev, valid, errors, skipped),
+            Fetched::Plain { rev, valid, errors, skipped, imports, broken } => {
+                let (imports, refused) = refuse_importers(imports, &broken, BROKEN);
+                let mut errors = errors;
+                errors.extend(refused);
+                (rev, valid, errors, skipped, imports)
+            }
             Fetched::Bundle { rev, dir, _scratch } => {
                 // Fail closed on the worker's own configuration: a bundle on a
                 // worker with no trust set is not "unsigned, so sync it the
@@ -181,7 +202,182 @@ pub async fn reconcile(pool: &sqlx::PgPool, repo: &Repo) -> Result<Reconcile, St
                 });
             }
         };
+    if !imports.is_empty() {
+        let rows = load_libraries(pool, &libraries_outside(&valid, &imports)).await?;
+        let (saved, retiring) = split_retiring(rows, repo.prune.then_some(repo.id.as_str()));
+        let (imports, refused) = refuse_importers(imports, &retiring, RETIRING);
+        errors.extend(refused);
+        for result in resolve_imports(&valid, &imports, Some(&saved)) {
+            match result {
+                Ok(spec) => valid.push(spec),
+                Err(e) => errors.push(e),
+            }
+        }
+    }
     apply_plain(pool, repo, rev, valid, errors, skipped).await
+}
+
+/// The saved workflows named `names` (`name`, `spec`, `managed_by`): the
+/// template libraries a sync's imports need that the sync does not define
+/// itself. The same rows dagron-api resolves `use:` against.
+async fn load_libraries(pool: &sqlx::PgPool, names: &[String]) -> Result<Vec<SavedLibrary>, String> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<SavedLibrary> = sqlx::query_as("SELECT name, spec, managed_by FROM workflows WHERE name = ANY($1)")
+        .bind(names)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| format!("loading template libraries: {e}"))?;
+    Ok(rows)
+}
+
+/// Whether a spec imports template libraries (`use:`).
+pub(crate) fn has_imports(yaml: &str) -> bool {
+    serde_yaml::from_str::<serde_yaml::Value>(yaml)
+        .map(|v| !dagron_core::uses::direct_uses(&v).is_empty())
+        .unwrap_or(false)
+}
+
+/// A spec's `name:`, where it can be read: from the YAML, or, from a file that
+/// no longer parses, its top-level `name:` line.
+fn spec_name(yaml: &str) -> Option<String> {
+    if let Ok(v) = serde_yaml::from_str::<serde_yaml::Value>(yaml) {
+        return v.get("name")?.as_str().map(str::to_string);
+    }
+    let line = yaml.lines().find_map(|l| l.strip_prefix("name:"))?;
+    let value = line.split(" #").next().unwrap_or("").trim();
+    let value = value.trim_matches(|c| c == '"' || c == '\'');
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+/// A saved workflow a sync's import may name: `name`, `spec`, `managed_by`.
+type SavedLibrary = (String, String, Option<String>);
+
+/// Why a library this sync defines but could not validate is not looked up.
+const BROKEN: &str = "whose file in this sync is invalid (its error is listed); not checked against the saved copy";
+/// Why a saved library this pruning sync is about to retire is not used.
+const RETIRING: &str =
+    "whose file is gone from this repository, which prunes: this sync would retire it; not checked against the saved copy";
+
+/// The saved libraries a sync may resolve imports against, and the names of
+/// those it must not: with `pruning` (this repository's id, when it prunes),
+/// a library this repository manages and no longer defines is retired by this
+/// very sync, so a pipeline accepted against it would lose it at once.
+fn split_retiring(rows: Vec<SavedLibrary>, pruning: Option<&str>) -> (HashMap<String, String>, Vec<String>) {
+    let mut saved = HashMap::new();
+    let mut retiring = Vec::new();
+    for (name, spec, managed_by) in rows {
+        if pruning.is_some() && managed_by.as_deref() == pruning {
+            retiring.push(name);
+        } else {
+            saved.insert(name, spec);
+        }
+    }
+    (saved, retiring)
+}
+
+/// Refuse the importing files that use a library named in `libraries`, saying
+/// `why`: one this sync defines but could not validate ([`BROKEN`]), or one it
+/// is about to retire ([`RETIRING`]). Checked against the saved copy instead,
+/// a pipeline would be accepted against a library the repository no longer
+/// holds, and run against it. The rest are returned, to resolve.
+fn refuse_importers(imports: Vec<(String, String)>, libraries: &[String], why: &str) -> (Vec<(String, String)>, Vec<String>) {
+    if libraries.is_empty() {
+        return (imports, Vec::new());
+    }
+    let mut kept = Vec::new();
+    let mut refused = Vec::new();
+    for (file, yaml) in imports {
+        let names = serde_yaml::from_str::<serde_yaml::Value>(&yaml)
+            .ok()
+            .and_then(|v| dagron_core::uses::library_names(&v).ok())
+            .unwrap_or_default();
+        match names.iter().find(|n| libraries.contains(n)) {
+            Some(lib) => refused.push(format!("{file}: imports library '{lib}', {why}")),
+            None => kept.push((file, yaml)),
+        }
+    }
+    (kept, refused)
+}
+
+/// The library names `imports` use that no file in `synced` defines: the ones
+/// to look for among saved workflows. A malformed `use:` entry is skipped here
+/// and reported by [`resolve_imports`].
+fn libraries_outside(synced: &[(String, String)], imports: &[(String, String)]) -> Vec<String> {
+    let mut names: Vec<String> = imports
+        .iter()
+        .filter_map(|(_, yaml)| serde_yaml::from_str::<serde_yaml::Value>(yaml).ok())
+        .filter_map(|v| dagron_core::uses::library_names(&v).ok())
+        .flatten()
+        .filter(|n| !synced.iter().any(|(s, _)| s == n))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Validate each importing spec in `imports` (`(file, yaml)`) with its
+/// libraries merged in, as dagron-api validates one on save.
+///
+/// A library is looked for among the specs this sync defines (`synced`, and
+/// the importing files themselves, which a library may not be), then among
+/// `saved`. `saved: None` is a signed bundle: what a library holds decides what
+/// runs, so a bundle may only import libraries it signs.
+///
+/// One result per file, in order: `(name, yaml)` with the YAML exactly as
+/// written, `use:` and all, or the error, prefixed with the file.
+pub(crate) fn resolve_imports(
+    synced: &[(String, String)],
+    imports: &[(String, String)],
+    saved: Option<&HashMap<String, String>>,
+) -> Vec<Result<(String, String), String>> {
+    // The importing files by their `name:`, for the one-level rule's message.
+    let importing: Vec<(String, &str)> = imports
+        .iter()
+        .filter_map(|(_, yaml)| {
+            let v: serde_yaml::Value = serde_yaml::from_str(yaml).ok()?;
+            Some((v.get("name")?.as_str()?.to_string(), yaml.as_str()))
+        })
+        .collect();
+    let find = |lib: &str| -> Option<&str> {
+        synced
+            .iter()
+            .find(|(n, _)| n == lib)
+            .map(|(_, y)| y.as_str())
+            .or_else(|| importing.iter().find(|(n, _)| n == lib).map(|(_, y)| *y))
+            .or_else(|| saved.and_then(|s| s.get(lib)).map(String::as_str))
+    };
+    imports
+        .iter()
+        .map(|(file, yaml)| {
+            let resolve = || -> Result<(String, String), String> {
+                let root: serde_yaml::Value =
+                    serde_yaml::from_str(yaml).map_err(|e| format!("invalid YAML: {e}"))?;
+                let mut libs = HashMap::new();
+                for lib in dagron_core::uses::library_names(&root)? {
+                    let text = find(&lib).ok_or_else(|| match saved {
+                        Some(_) => format!(
+                            "`use:` names '{lib}', which is neither a workflow in this repository's path \
+                             nor a saved one — add the library beside this file, or save it first"
+                        ),
+                        None => format!(
+                            "`use:` names '{lib}', which this bundle does not define — a signed bundle \
+                             may only import libraries it signs, or what runs is not what was signed"
+                        ),
+                    })?;
+                    let spec: serde_yaml::Value = serde_yaml::from_str(text)
+                        .map_err(|e| format!("library '{lib}' has an invalid spec: {e}"))?;
+                    dagron_core::uses::check_library(&lib, &spec)?;
+                    libs.insert(lib, spec);
+                }
+                let merged = dagron_core::uses::merge_uses(root, &libs)?;
+                let probe = serde_yaml::to_string(&merged).map_err(|e| format!("re-serializing spec: {e}"))?;
+                Ok((validate(&probe)?, yaml.clone()))
+            };
+            resolve().map_err(|e| format!("{file}: {e}"))
+        })
+        .collect()
 }
 
 /// The datastore half of a plain (unsigned) sync: upsert every valid spec as git-managed, then prune.
@@ -311,6 +507,8 @@ async fn fetch_and_validate(
     let mut valid = Vec::new();
     let mut errors = Vec::new();
     let mut skipped = 0usize;
+    let mut imports = Vec::new();
+    let mut broken = Vec::new();
     for file in &files {
         let rel = file.strip_prefix(&scratch).unwrap_or(file).display().to_string();
         let yaml = match std::fs::read_to_string(file) {
@@ -322,14 +520,21 @@ async fn fetch_and_validate(
         };
         match spec_shape(&yaml) {
             Shape::Foreign => skipped += 1,
-            Shape::Unparseable(e) => errors.push(format!("{rel}: {e}")),
+            Shape::Unparseable(e) => {
+                broken.extend(spec_name(&yaml));
+                errors.push(format!("{rel}: {e}"));
+            }
+            Shape::Spec if has_imports(&yaml) => imports.push((rel, yaml)),
             Shape::Spec => match validate(&yaml) {
                 Ok(name) => valid.push((name, yaml)),
-                Err(msg) => errors.push(format!("{rel}: {msg}")),
+                Err(msg) => {
+                    broken.extend(spec_name(&yaml));
+                    errors.push(format!("{rel}: {msg}"));
+                }
             },
         }
     }
-    Ok(Fetched::Plain { rev, valid, errors, skipped })
+    Ok(Fetched::Plain { rev, valid, errors, skipped, imports, broken })
 }
 
 /// Whether [`BUNDLE_REQUIRE_ENV`] asks this worker to refuse unsigned repos.
@@ -386,20 +591,21 @@ pub(crate) fn validate(yaml: &str) -> Result<String, String> {
             let is_ref = task.get("workflow_ref").is_some();
             let has_cmd = task.get("command").is_some();
             let has_tpl = task.get("template").is_some();
+            let has_step = task.get("step").is_some();
             // The same rule `dagron_api::routes::control::validate_graph`
             // applies: a task is exactly one of a leaf, a sub-DAG call, or a
             // chain. Without it a spec the API refuses could still be admitted
             // through git — and, since `bundle::prepare` validates through here
             // too, through a *signed* bundle, which is precisely the path whose
             // whole claim is that it is equivalent to the API's.
-            if [has_cmd, has_tpl, is_ref].iter().filter(|set| **set).count() > 1 {
+            if [has_cmd, has_step, has_tpl, is_ref].iter().filter(|set| **set).count() > 1 {
                 let name = task
                     .get("name")
                     .and_then(serde_yaml::Value::as_str)
                     .unwrap_or("<unnamed>")
                     .to_string();
                 return Err(format!(
-                    "task '{name}' sets more than one of `command` / `template` / `workflow_ref` — use exactly one"
+                    "task '{name}' sets more than one of `command` / `step` / `template` / `workflow_ref` — use exactly one"
                 ));
             }
             if is_ref && !has_cmd {
@@ -997,6 +1203,9 @@ impl Drop for TempDir {
 }
 
 #[cfg(test)]
+// The env lock is held across awaits on purpose: it keeps every test that
+// sets the process environment from running while another reads it.
+#[allow(clippy::await_holding_lock)]
 mod tests {
     use super::*;
 
@@ -1061,6 +1270,13 @@ tasks:
 
         // Each kind on its own still passes.
         assert!(validate("name: x\ntasks:\n  - name: a\n    command: [\"true\"]\n").is_ok());
+        let step = "name: x\ntasks:\n  - name: a\n    step: csv-clean\n    with: { input: a, output: b, recipe: [{ dedupe: [id] }] }\n";
+        assert!(validate(step).is_ok());
+        let err = validate(&step.replace("step: csv-clean", "step: csv-clean\n    workflow_ref: other")).unwrap_err();
+        assert!(err.contains("more than one of `command` / `step`"), "{err}");
+        // …and the step's rules apply to what git syncs, as to what the API saves.
+        let err = validate(&step.replace("dedupe", "dedup")).unwrap_err();
+        assert!(err.contains("task 'a': with.recipe step 1:"), "{err}");
         assert!(validate("name: x\ntasks:\n  - name: a\n    workflow_ref: other\n").is_ok());
     }
 
@@ -1373,6 +1589,240 @@ tasks:
         // travels with it.
         drop(fetched);
         assert!(!dir.exists(), "scratch checkout leaked at {}", dir.display());
+    }
+
+    // ── `use:` (template libraries) ──────────────────────────────────────────
+
+    const LIB: &str = "name: etl-library\ntasks: []\ntemplates:\n  - name: clean\n    tasks:\n      - { name: step, command: [\"true\"] }\n";
+    const PIPE: &str = "name: orders\nuse: [etl-library]\ntasks:\n  - { name: c, template: clean }\n";
+
+    fn one(synced: &[(&str, &str)], import: &str, saved: Option<&[(&str, &str)]>) -> Result<(String, String), String> {
+        let synced: Vec<(String, String)> = synced.iter().map(|(n, y)| (n.to_string(), y.to_string())).collect();
+        let saved: Option<HashMap<String, String>> =
+            saved.map(|s| s.iter().map(|(n, y)| (n.to_string(), y.to_string())).collect());
+        let mut out = resolve_imports(&synced, &[("dagron/orders.yaml".into(), import.into())], saved.as_ref());
+        assert_eq!(out.len(), 1);
+        out.remove(0)
+    }
+
+    /// The gap this closes: the engine's parser refuses a spec whose `use:` is
+    /// unresolved, so a pipeline that imports never synced at all.
+    #[test]
+    fn a_pipeline_that_imports_validates_with_its_library_merged_in() {
+        assert!(validate(PIPE).unwrap_err().contains("use:"), "the engine alone refuses it");
+        let (name, yaml) = one(&[("etl-library", LIB)], PIPE, Some(&[])).unwrap();
+        assert_eq!(name, "orders");
+        // Stored as written: dagron-api resolves `use:` again at each run.
+        assert_eq!(yaml, PIPE);
+        // The library may instead be one already saved.
+        assert_eq!(one(&[], PIPE, Some(&[("etl-library", LIB)])).unwrap().0, "orders");
+    }
+
+    /// The library this sync writes wins over the saved one: it is what the
+    /// pipeline will run against once the sync lands.
+    #[test]
+    fn the_library_in_the_sync_wins_over_the_saved_one() {
+        let old = "name: etl-library\ntasks: []\ntemplates:\n  - name: other\n    tasks:\n      - { name: s, command: [\"true\"] }\n";
+        assert!(one(&[("etl-library", LIB)], PIPE, Some(&[("etl-library", old)])).is_ok());
+        // Against the saved one alone, the template the pipeline calls is missing.
+        let err = one(&[], PIPE, Some(&[("etl-library", old)])).unwrap_err();
+        assert!(err.contains("clean"), "{err}");
+    }
+
+    #[test]
+    fn an_import_problem_names_the_file_and_the_cause() {
+        let err = one(&[], PIPE, Some(&[])).unwrap_err();
+        assert!(err.starts_with("dagron/orders.yaml: "), "{err}");
+        assert!(err.contains("'etl-library', which is neither a workflow in this repository's path nor a saved one"), "{err}");
+
+        // A template of the spec's own with an imported template's name.
+        let clash = format!("{PIPE}templates:\n  - name: clean\n    tasks:\n      - {{ name: x, command: [\"true\"] }}\n");
+        let err = one(&[("etl-library", LIB)], &clash, Some(&[])).unwrap_err();
+        assert!(err.contains("template 'clean' is defined by this spec and imported from library 'etl-library'"), "{err}");
+
+        // A `use:` entry that is not a library name.
+        let err = one(&[], "name: o\nuse: [a/b/c]\ntasks: []\n", Some(&[])).unwrap_err();
+        assert!(err.contains("is not valid"), "{err}");
+
+        // The merged spec still goes through the engine's parser.
+        let calls_nothing = "name: o\nuse: [etl-library]\ntasks:\n  - { name: c, template: nope }\n";
+        assert!(one(&[("etl-library", LIB)], calls_nothing, Some(&[])).is_err());
+    }
+
+    /// One level, as dagron-api has it: a library that itself imports is refused,
+    /// whether it is in the sync (where it is one of the importing files) or saved.
+    #[test]
+    fn a_library_that_imports_is_refused() {
+        let chained = "name: etl-library\nuse: [base]\ntasks: []\ntemplates:\n  - name: clean\n    tasks:\n      - { name: s, command: [\"true\"] }\n";
+        let imports = vec![("dagron/lib.yaml".to_string(), chained.to_string()), ("dagron/orders.yaml".to_string(), PIPE.to_string())];
+        let out = resolve_imports(&[], &imports, Some(&HashMap::new()));
+        let err = out[1].as_ref().unwrap_err();
+        assert!(err.contains("library 'etl-library' uses other libraries"), "{err}");
+        let err = one(&[], PIPE, Some(&[("etl-library", chained)])).unwrap_err();
+        assert!(err.contains("uses other libraries"), "{err}");
+    }
+
+    /// `saved: None` is a signed bundle: a saved library is ordinary mutable
+    /// state, so a bundle importing one would not decide what runs.
+    #[test]
+    fn a_bundle_may_import_only_libraries_it_defines() {
+        assert!(one(&[("etl-library", LIB)], PIPE, None).is_ok());
+        let err = one(&[], PIPE, None).unwrap_err();
+        assert!(err.contains("which this bundle does not define"), "{err}");
+    }
+
+    #[test]
+    fn only_libraries_the_sync_lacks_are_looked_up() {
+        let imports = vec![
+            ("a.yaml".to_string(), "name: a\nuse: [etl-library, shared/x]\ntasks: []\n".to_string()),
+            ("b.yaml".to_string(), "name: b\nuse: [shared]\ntasks: []\n".to_string()),
+        ];
+        let synced = vec![("etl-library".to_string(), LIB.to_string())];
+        assert_eq!(libraries_outside(&synced, &imports), ["shared"]);
+    }
+
+    /// A library the sync defines but cannot validate is the repository's,
+    /// broken: a pipeline importing it is refused, not checked against the
+    /// saved (older) copy and accepted.
+    #[tokio::test]
+    async fn a_pipeline_whose_library_is_broken_in_the_sync_is_refused() {
+        let _env = env_lock();
+        let root = std::env::temp_dir().join(format!("dagron-gitops-test-{}", Uuid::new_v4()));
+        let _guard = TempDir(root.clone());
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join("dagron")).unwrap();
+        std::fs::write(repo.join("dagron/a-orders.yaml"), PIPE).unwrap();
+        // Valid YAML with its name, and a task that depends on one it lacks.
+        let broken_lib = LIB.replace("tasks: []", "tasks:\n  - { name: x, command: [\"true\"], depends_on: [missing] }");
+        assert_eq!(spec_name(&broken_lib).as_deref(), Some("etl-library"));
+        assert!(validate(&broken_lib).is_err(), "the library must fail validation for this test");
+        std::fs::write(repo.join("dagron/z-etl-library.yaml"), &broken_lib).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "a broken library"]);
+
+        let Fetched::Plain { valid, errors, imports, broken, .. } =
+            fetch_and_validate(&format!("file://{}", repo.display()), "main", "dagron", None).await.unwrap()
+        else {
+            panic!("a plain repo was taken for a bundle")
+        };
+        assert!(valid.is_empty(), "{valid:?}");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(broken, ["etl-library"]);
+        let (kept, refused) = refuse_importers(imports, &broken, BROKEN);
+        assert!(kept.is_empty(), "the pipeline is not resolved against a saved copy");
+        assert_eq!(refused.len(), 1);
+        assert!(refused[0].contains("a-orders.yaml") && refused[0].contains("library 'etl-library'"), "{refused:?}");
+        // A library file that no longer parses at all: its name is read from
+        // its `name:` line, and the pipeline is refused all the same.
+        let unparseable = "name: etl-library\ntemplates:\n  - name: clean\n    tasks: [ { name: x\n";
+        assert!(serde_yaml::from_str::<serde_yaml::Value>(unparseable).is_err());
+        assert_eq!(spec_name(unparseable).as_deref(), Some("etl-library"));
+        assert_eq!(spec_name("name: 'quoted' # a comment\n: : bad\n").as_deref(), Some("quoted"));
+        assert_eq!(spec_name("  name: indented\n: : bad\n"), None, "only a top-level name");
+
+        // A pipeline that imports something else is left to resolve.
+        let other = vec![("b.yaml".to_string(), "name: b\nuse: [shared]\ntasks: []\n".to_string())];
+        let (kept, refused) = refuse_importers(other, &broken, BROKEN);
+        assert_eq!((kept.len(), refused.len()), (1, 0));
+    }
+
+    /// A pruning sync retires the workflows it manages whose file is gone, so
+    /// a pipeline may not lean on one of them: it would be accepted and lose
+    /// its library in the same sync. Another repository's library, or a
+    /// hand-saved one, or any library when the sync does not prune, is used.
+    #[test]
+    fn a_library_this_sync_retires_is_not_resolved_against() {
+        let rows = || -> Vec<SavedLibrary> {
+            vec![
+                ("ours-gone".into(), LIB.into(), Some("repo-1".into())),
+                ("theirs".into(), LIB.into(), Some("repo-2".into())),
+                ("by-hand".into(), LIB.into(), None),
+            ]
+        };
+        let (saved, retiring) = split_retiring(rows(), Some("repo-1"));
+        assert_eq!(retiring, ["ours-gone"]);
+        let mut names: Vec<&String> = saved.keys().collect();
+        names.sort();
+        assert_eq!(names, ["by-hand", "theirs"]);
+        let (saved, retiring) = split_retiring(rows(), None);
+        assert!(retiring.is_empty());
+        assert_eq!(saved.len(), 3, "a sync that does not prune retires nothing");
+
+        let imports = vec![("dagron/orders.yaml".to_string(), PIPE.replace("etl-library", "ours-gone"))];
+        let (kept, refused) = refuse_importers(imports, &["ours-gone".to_string()], RETIRING);
+        assert!(kept.is_empty());
+        assert!(refused[0].contains("library 'ours-gone'") && refused[0].contains("would retire it"), "{refused:?}");
+    }
+
+    /// End to end over a `file://` repo: the pipeline sorts before its library,
+    /// and the order makes no difference.
+    #[tokio::test]
+    async fn a_repo_with_a_library_and_a_pipeline_syncs_both() {
+        let _env = env_lock();
+        let root = std::env::temp_dir().join(format!("dagron-gitops-test-{}", Uuid::new_v4()));
+        let _guard = TempDir(root.clone());
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join("dagron")).unwrap();
+        std::fs::write(repo.join("dagron/a-orders.yaml"), PIPE).unwrap();
+        std::fs::write(repo.join("dagron/z-etl-library.yaml"), LIB).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "a library and a pipeline"]);
+
+        let Fetched::Plain { valid, errors, imports, .. } =
+            fetch_and_validate(&format!("file://{}", repo.display()), "main", "dagron", None).await.unwrap()
+        else {
+            panic!("a plain repo was taken for a bundle")
+        };
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(valid.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["etl-library"]);
+        assert_eq!(imports.len(), 1);
+        assert!(imports[0].0.ends_with("a-orders.yaml"), "{imports:?}");
+        assert!(libraries_outside(&valid, &imports).is_empty(), "nothing to load from the datastore");
+        let resolved = resolve_imports(&valid, &imports, Some(&HashMap::new()));
+        assert_eq!(resolved[0].as_ref().unwrap().0, "orders");
+    }
+
+    /// The declarative ETL reference layout (examples/etl/declarative): its
+    /// library and its pipelines, as a team's repository would hold them.
+    #[test]
+    fn the_declarative_etl_example_syncs() {
+        let dir = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/etl/declarative");
+        let read = |p: &str| std::fs::read_to_string(dir.join(p)).unwrap();
+        let lib = read("etl-library.yaml");
+        let synced = vec![(validate(&lib).unwrap(), lib)];
+        let mut imports = Vec::new();
+        for f in ["contacts_normalize", "customers_dedupe", "events_filter", "orders_clean"] {
+            let path = format!("pipelines/{f}.yaml");
+            let yaml = read(&path);
+            assert!(has_imports(&yaml), "{path} imports etl-library");
+            imports.push((path, yaml));
+        }
+        let names: Vec<String> = resolve_imports(&synced, &imports, Some(&HashMap::new()))
+            .into_iter()
+            .map(|r| r.unwrap().0)
+            .collect();
+        assert_eq!(names, ["contacts-normalize", "customers-dedupe", "events-filter", "orders-clean"]);
+    }
+
+    /// The `step: csv-clean` flavour (examples/etl/declarative/step-task): the
+    /// same pipelines sync against it, the inline one syncs on its own, and a
+    /// recipe typo is refused at sync, naming the task and the step.
+    #[test]
+    fn the_step_task_example_syncs_and_refuses_a_recipe_typo() {
+        let dir = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/etl/declarative");
+        let read = |p: &str| std::fs::read_to_string(dir.join(p)).unwrap();
+        let lib = read("step-task/etl-library.yaml");
+        let synced = vec![(validate(&lib).unwrap(), lib)];
+        let orders = read("pipelines/orders_clean.yaml");
+        let imports = vec![("pipelines/orders_clean.yaml".to_string(), orders.clone())];
+        assert_eq!(resolve_imports(&synced, &imports, Some(&HashMap::new()))[0].as_ref().unwrap().0, "orders-clean");
+        assert_eq!(validate(&read("step-task/orders_clean.yaml")).unwrap(), "orders-clean-step");
+
+        let typo = vec![("pipelines/orders_clean.yaml".to_string(), orders.replace("- dedupe:", "- dedup:"))];
+        let err = resolve_imports(&synced, &typo, Some(&HashMap::new())).remove(0).unwrap_err();
+        assert!(err.contains("task 'clean.step': with.recipe step 8:") && err.contains("dedup"), "{err}");
     }
 
     /// A workflow file whose YAML no longer parses must land in `errors`, beside the good files.

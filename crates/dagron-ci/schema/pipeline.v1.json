@@ -50,6 +50,7 @@
       "type": ["object", "null"],
       "properties": { "env": { "$ref": "#/$defs/dagron_env" } }
     },
+    "team": { "description": "dagron's own: the team the run is counted against where MAX_INFLIGHT_RUNS_PER_TEAM caps each team's runs in flight." },
     "templates": { "description": "dagron's own." },
     "use": { "description": "dagron's own." }
   },
@@ -234,6 +235,8 @@
             { "type": "null" }
           ]
         },
+        "ready_interval_secs": { "type": ["integer", "null"], "minimum": 1, "maximum": 600 },
+        "ready_probe_timeout_secs": { "type": ["integer", "null"], "minimum": 1, "maximum": 600 },
         "ready_timeout_secs": { "type": ["integer", "null"], "minimum": 1, "maximum": 600 },
         "resources": {
           "type": ["object", "null"],
@@ -263,7 +266,8 @@
             { "type": "array", "items": { "type": "string" } }
           ]
         },
-        "allow_failure": {}, "approval_message": {}, "approval_on_timeout": {},
+        "agent": {}, "allow_failure": {}, "approval_message": {},
+        "approval_on_timeout": {},
         "approval_show": {}, "approval_timeout_secs": {}, "approvers": {},
         "arguments": {}, "binds": {}, "cache": {}, "command": {}, "defer": {},
         "artifact_api": {
@@ -356,13 +360,13 @@
           "maxItems": 8,
           "items": { "$ref": "#/$defs/service" }
         },
-        "template": {}, "timeout_secs": {},
+        "step": {}, "template": {}, "timeout_secs": {},
         "tokens": {
           "description": "dagron's own: the model tokens the task may spend, which it reserves of a token budget over its run before it is dispatched, where the engine keeps the meter. At least 1.",
           "type": "integer", "minimum": 1
         },
         "trigger_rule": {},
-        "type": {}, "wait": {}, "when": {}, "with_items": {}, "with_output_of": {},
+        "type": {}, "wait": {}, "when": {}, "with": {}, "with_items": {}, "with_output_of": {},
         "with_param": {}, "workflow": {},
         "workspace": {
           "description": "The directory the task starts in, made for each attempt, with the event's commit checked out unless checkout is false. A task with steps has one unless this is null. size binds on Kubernetes.",
@@ -405,7 +409,7 @@
           ]
         }
       },
-      "not": { "required": ["steps", "command"] },
+      "not": { "anyOf": [{ "required": ["steps", "command"] }, { "required": ["steps", "step"] }] },
       "additionalProperties": false
     }
   }

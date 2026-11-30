@@ -1,15 +1,18 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import LiveToggle from "@/components/LiveToggle";
+import TimeFormatToggle from "@/components/TimeFormatToggle";
 import TriggerBadge from "@/components/TriggerBadge";
 import { listArchivedRuns, listRuns, listWorkflows } from "@/lib/dagron-api";
 import { runColor, runDuration, runReads, statusColor } from "@/lib/adapter";
 import { errMsg } from "@/lib/err";
+import { makeLatestRead } from "@/lib/latest-read";
 import { useLiveRefresh, useLiveUpdates } from "@/lib/live";
-import { PAGE_SIZES, usePageSize, type PageSize } from "@/lib/shell-prefs";
-import { absTime, timeAgo, duration } from "@/lib/time";
+import { readRunOrder, startedHeader, toggleRunOrder, withRunOrder, type RunOrder } from "@/lib/run-order";
+import { PAGE_SIZES, useAbsoluteTimes, usePageSize, type PageSize } from "@/lib/shell-prefs";
+import { duration, timeCell } from "@/lib/time";
 import type { ArchivedRunSummary, RunSummary, TaskStatus } from "@/types/dagron";
 
 // Comp column layout: ● | Workflow | Run | Started | Duration | Trigger
@@ -44,9 +47,14 @@ export default function RunsPage() {
   const [pageSize, setPageSize] = usePageSize();
   // One extra row is requested per page purely to detect "has next page".
   const [hasMore, setHasMore] = useState(false);
+  // Newest first unless `?order=` says otherwise. Sorted by the API, so that
+  // oldest first is the oldest runs there are, not of this page.
+  const [order, setOrder] = useState<RunOrder>("started_desc");
+  const [absolute] = useAbsoluteTimes();
 
   useEffect(() => {
     const qs = new URLSearchParams(window.location.search);
+    setOrder(readRunOrder(qs));
     const s = qs.get("status");
     if (s && (STATUS_FILTERS as readonly string[]).includes(s)) setStatus(s as StatusFilter);
     // `tab` seeds the same way, so archiving a run can land the operator where
@@ -69,32 +77,53 @@ export default function RunsPage() {
       .catch(() => {});
   }, []);
 
+  // The newest question is the one answered (lib/latest-read): a read for
+  // other filters, order or page supersedes the one in flight, whose answer
+  // is then dropped, so the first read, made before the URL seeds them, does
+  // not land over the one they ask for. A live refresh of the same list
+  // waits for the read in flight instead of racing it, so a burst of events
+  // against a slow API still shows each answer.
+  const reads = useRef(makeLatestRead());
   const load = useCallback(() => {
+    const key = JSON.stringify([tab, status, name, trigger, repo, page, pageSize, order]);
+    const fail = (e: unknown) => setError(errMsg(e));
     if (tab === "live") {
-      listRuns({
-        status: status === "all" ? undefined : status,
-        name: name || undefined,
-        trigger: trigger || undefined,
-        repo: repo || undefined,
-        limit: pageSize + 1,
-        offset: page * pageSize,
-      })
-        .then((rs) => {
+      reads.current.request({
+        key,
+        fetch: (signal) =>
+          listRuns(
+            {
+              status: status === "all" ? undefined : status,
+              name: name || undefined,
+              trigger: trigger || undefined,
+              repo: repo || undefined,
+              limit: pageSize + 1,
+              offset: page * pageSize,
+              order,
+            },
+            signal,
+          ),
+        apply: (rs) => {
           setHasMore(rs.length > pageSize);
           setRuns(rs.slice(0, pageSize));
           setError(null);
-        })
-        .catch((e) => setError(errMsg(e)));
+        },
+        fail,
+      });
     } else {
-      listArchivedRuns({ name: name || undefined, limit: pageSize + 1, offset: page * pageSize })
-        .then((rs) => {
+      reads.current.request({
+        key,
+        fetch: (signal) =>
+          listArchivedRuns({ name: name || undefined, limit: pageSize + 1, offset: page * pageSize }, signal),
+        apply: (rs) => {
           setHasMore(rs.length > pageSize);
           setArchived(rs.slice(0, pageSize));
           setError(null);
-        })
-        .catch((e) => setError(errMsg(e)));
+        },
+        fail,
+      });
     }
-  }, [tab, status, name, trigger, repo, page, pageSize]);
+  }, [tab, status, name, trigger, repo, page, pageSize, order]);
   useEffect(() => load(), [load]);
   // Live mode: refetch on activity from the account-wide event stream. Task
   // events only move the live list — the archive tab holds no stream open.
@@ -105,6 +134,15 @@ export default function RunsPage() {
     fn();
     setPage(0);
   };
+
+  // A click on Started flips the order, from the first page, and keeps it in
+  // the URL so a refresh or a shared link reads the list the same way.
+  const flipOrder = () => {
+    const next = toggleRunOrder(order);
+    setFilter(() => setOrder(next));
+    window.history.replaceState(null, "", withRunOrder(window.location.href, next));
+  };
+  const sorted = startedHeader(order);
 
   const shown = tab === "live" ? runs.length : archived.length;
   const first = shown === 0 ? 0 : page * pageSize + 1;
@@ -160,7 +198,9 @@ export default function RunsPage() {
           <h1 className="dy-h1" style={{ marginBottom: 0 }}>
             Runs
           </h1>
-          <p className="dy-subtitle">Every execution across all workflows, newest first.</p>
+          <p className="dy-subtitle">
+            Every execution across all workflows, {tab === "live" && order === "started_asc" ? "oldest" : "newest"} first.
+          </p>
         </div>
         <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
           {tab === "live" && <LiveToggle status={conn} onRefresh={load} />}
@@ -243,10 +283,13 @@ export default function RunsPage() {
             deciding how much to look at is the same kind of decision as
             deciding what to look at, and on a long page the footer copy is a
             scroll away from where that decision gets made. */}
-        <div style={{ marginLeft: "auto" }}>{rowsControl}</div>
+        <div style={{ marginLeft: "auto", display: "flex", gap: 10, alignItems: "center" }}>
+          <TimeFormatToggle />
+          {rowsControl}
+        </div>
       </div>
 
-      {error && <p style={{ color: "var(--red)" }}>{error}</p>}
+      {error &&<p style={{ color: "var(--red)" }}>{error}</p>}
 
       <div className="dy-card" style={{ padding: 0, overflow: "hidden" }}>
         {/* header row */}
@@ -267,7 +310,21 @@ export default function RunsPage() {
           <div />
           <div>Workflow</div>
           <div>Run</div>
-          <div>{tab === "live" ? "Started" : "Archived"}</div>
+          {tab === "live" ? (
+            <div role="columnheader" aria-sort={sorted.ariaSort}>
+              <button
+                type="button"
+                onClick={flipOrder}
+                title={sorted.next}
+                aria-label={`Started, ${sorted.ariaSort}. ${sorted.next}`}
+                className="dy-sorthead"
+              >
+                Started <span aria-hidden="true">{sorted.arrow}</span>
+              </button>
+            </div>
+          ) : (
+            <div>Archived</div>
+          )}
           <div>Duration</div>
           <div>{tab === "live" ? "Trigger" : "Tier"}</div>
         </div>
@@ -275,6 +332,7 @@ export default function RunsPage() {
         {tab === "live" &&
           runs.map((r) => {
             const color = runColor(r);
+            const started = timeCell(r.created_at, absolute);
             return (
               <Link
                 key={r.id}
@@ -289,8 +347,8 @@ export default function RunsPage() {
                 <span className="mono" style={{ color: "var(--blue)" }}>
                   {r.id.slice(0, 8)}
                 </span>
-                <span style={{ color: "var(--muted)" }} title={absTime(r.created_at)}>
-                  {timeAgo(r.created_at)}
+                <span style={{ color: "var(--muted)", whiteSpace: "nowrap" }} title={started.title}>
+                  {started.text}
                 </span>
                 <span className="mono" style={{ color: "#c9d1d9" }}>
                   {runDuration(r)}
@@ -311,6 +369,7 @@ export default function RunsPage() {
           archived.map((r) => {
             const color = statusColor(r.status as TaskStatus);
             const compacted = r.compacted_at != null;
+            const at = timeCell(r.archived_at, absolute);
             const row = (
               <>
                 <span className="dy-dot" style={{ width: 9, height: 9, background: color }} title={r.status} />
@@ -320,8 +379,8 @@ export default function RunsPage() {
                 <span className="mono" style={{ color: compacted ? "var(--dim)" : "var(--blue)" }}>
                   {r.run_id.slice(0, 8)}
                 </span>
-                <span style={{ color: "var(--muted)" }} title={absTime(r.archived_at)}>
-                  {timeAgo(r.archived_at)}
+                <span style={{ color: "var(--muted)", whiteSpace: "nowrap" }} title={at.title}>
+                  {at.text}
                 </span>
                 <span className="mono" style={{ color: "#c9d1d9" }}>
                   {r.created_at && r.finished_at ? duration(r.created_at, r.finished_at) : "—"}

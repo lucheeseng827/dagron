@@ -7,6 +7,12 @@
 // box; a `hook:` task is wired to every other task by edges the canvas never
 // draws. Editing those is how a spec gets quietly corrupted.
 //
+// Sensors, caches and hooks used to be on that list. They are modeled now, and
+// paid for the same way loops are (below): each draws a row on its node that
+// says what it does — `⏳ waits 30s`, `⛁ cached`, `⚑ on failure · after all` —
+// and the panel edits them as what they are (a sensor has no
+// command box). A hook's edges are still not drawn; its row says where it runs.
+//
 // "One node, many rows" is *not* on that list, and deliberately so. A template
 // call has always drawn as a single node reading `sub-DAG · 3 tasks`, because a
 // node that says what it expands to is not pretending to be a leaf. A loop is
@@ -25,15 +31,29 @@
 // engine feature, a typo — locks the tab rather than being silently editable.
 
 import yaml from "js-yaml";
-import { KNOWN_SPEC_KEYS, KNOWN_TASK_KEYS } from "@/lib/spec-model";
+import {
+  ENV_FROM_READS,
+  HOOK_KINDS,
+  isCacheAge,
+  KNOWN_SPEC_KEYS,
+  KNOWN_TASK_KEYS,
+  WAIT_KINDS,
+} from "@/lib/spec-model";
 
 /// Task keys the editor doesn't put in the panel but can carry without the
 /// canvas telling a lie: one task in, one task out, and no panel field means
 /// something different because of them. Most are emitted by the block palette.
 const CARRIED_TASK_KEYS = new Set([
-  "type", // value-checked below: approval/task only
+  "type", // value-checked below: approval/wait/task only
   "approval_timeout_secs",
   "approval_on_timeout",
+  // An approval gate's own settings: what the approver is told and shown, who
+  // may approve, and what the approval binds. None changes the graph.
+  "approval_message",
+  "approval_show",
+  "binds",
+  "approvers",
+  "not_triggerer",
   "retry_max_delay_secs",
   "retry_on_timeout",
   "when", // conditional skip — still exactly one node
@@ -53,10 +73,7 @@ const CARRIED_TASK_KEYS = new Set([
 const UNSUPPORTED_TASK_KEYS: Record<string, string> = {
   gang: "expands into co-scheduled member tasks the canvas doesn't draw",
   gang_member: "is engine-internal gang bookkeeping, not an authored field",
-  hook: "is auto-wired to every other task by edges the canvas doesn't draw",
-  wait: "is a deferred sensor, not a command step",
   workflow: "triggers a child run, not a command step",
-  cache: "can skip execution entirely, which the canvas doesn't show",
   resources: "sets pod CPU/memory the editor can't show or change",
 };
 
@@ -80,10 +97,10 @@ const CARRIED_SPEC_KEYS = new Set([
   "datasets_mode",
 ]);
 
-/// `type:` values the editor understands. `approval` is a palette block; `task`
-/// is the ordinary default. `wait` / `workflow` are command-less kinds whose
-/// panel would offer a command box — they lock instead.
-const SUPPORTED_TASK_TYPES = new Set(["approval", "task"]);
+/// `type:` values the editor understands. `approval` and `wait` are command-less
+/// kinds the panel edits as such; `task` is the ordinary default. `workflow`
+/// (a child run) still locks.
+const SUPPORTED_TASK_TYPES = new Set(["approval", "wait", "task"]);
 
 export interface VisualSupport {
   /// True when every field in the spec is one the visual editor can edit or
@@ -161,6 +178,55 @@ function taskReasons(raw: unknown, insideTemplate = false): string[] {
     out.push(`task '${name}': \`type: ${t.type}\` is a task kind the visual editor can't edit`);
   }
   out.push(...loopReasons(t, name));
+  out.push(...kindReasons(t, name));
+  return out;
+}
+
+/// Value-shape checks for the sensor, cache, env_from and hook fields. Like the
+/// loop keys these are modeled, so a value in a shape the model doesn't read
+/// would be dropped on the round-trip: it locks the tab instead.
+function kindReasons(t: Record<string, unknown>, name: string): string[] {
+  const out: string[] = [];
+  const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+  const sensor = t.type === "wait";
+  if (sensor !== (t.wait !== undefined)) {
+    out.push(`task '${name}': a sensor needs both \`type: wait\` and a \`wait:\` block`);
+  } else if (t.wait !== undefined) {
+    const w = t.wait;
+    const kinds = isObj(w) ? (WAIT_KINDS as readonly string[]).filter((k) => typeof w[k] === "string") : [];
+    if (!isObj(w) || kinds.length !== 1 || Object.keys(w).length !== 1) {
+      out.push(`task '${name}': \`wait\` must name exactly one of ${WAIT_KINDS.join(", ")} for the visual editor to show it`);
+    }
+  }
+  if (t.cache !== undefined) {
+    const c = t.cache;
+    const ok =
+      isObj(c) &&
+      typeof c.key === "string" &&
+      Object.keys(c).every((k) => k === "key" || (k === "max_age_secs" && isCacheAge(c[k])));
+    if (!ok) {
+      out.push(
+        `task '${name}': \`cache\` must be a \`key\` and an optional whole-second \`max_age_secs\` for the visual editor to show it`,
+      );
+    }
+  }
+  if (t.env_from !== undefined) {
+    const list = t.env_from;
+    const ok =
+      Array.isArray(list) &&
+      list.every(
+        (e) =>
+          isObj(e) &&
+          Object.keys(e).length === 3 &&
+          typeof e.name === "string" &&
+          typeof e.task === "string" &&
+          (ENV_FROM_READS as readonly string[]).includes(e.read as string),
+      );
+    if (!ok) out.push(`task '${name}': each \`env_from\` entry must be a \`name\`, a \`task\` and a \`read\` of ${ENV_FROM_READS.join(" or ")}`);
+  }
+  if (t.hook !== undefined && !(HOOK_KINDS as readonly string[]).includes(t.hook as string)) {
+    out.push(`task '${name}': \`hook\` must be ${HOOK_KINDS.join(" or ")}`);
+  }
   return out;
 }
 

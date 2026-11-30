@@ -1,0 +1,456 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "dagron cleaning recipe, version 1",
+  "description": "What dagron-step-csv runs: a list of steps, or a mapping with version, on_invalid and steps. The recipe of a `step: csv-clean` task's `with:`, of CSV_RECIPE, or of a file. This schema says what dagron-recipe parses; a value holding a `{{ … }}` placeholder where structure is expected is checked by dagron once it is filled. Column names need the data's header: the step checks those as it starts, and `dagron-step-csv --check` in CI.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/steps"
+    },
+    {
+      "type": "object",
+      "required": [
+        "steps"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "description": "The recipe language this was written for. A step that reads another refuses the recipe before anything runs.",
+          "type": "integer",
+          "const": 1
+        },
+        "on_invalid": {
+          "description": "What a value that does not cast does: drop its row (the default), or fail the task (exit 3).",
+          "enum": [
+            "drop",
+            "fail"
+          ]
+        },
+        "steps": {
+          "$ref": "#/$defs/steps"
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "steps": {
+      "description": "Steps run in order. Each is a mapping with one key.",
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/step"
+      }
+    },
+    "step": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "rename": {
+          "$ref": "#/$defs/rename"
+        },
+        "select": {
+          "$ref": "#/$defs/select"
+        },
+        "drop": {
+          "$ref": "#/$defs/drop"
+        },
+        "transform": {
+          "$ref": "#/$defs/transform"
+        },
+        "replace": {
+          "$ref": "#/$defs/replace"
+        },
+        "filter": {
+          "$ref": "#/$defs/filter"
+        },
+        "cast": {
+          "$ref": "#/$defs/cast"
+        },
+        "derive": {
+          "$ref": "#/$defs/derive"
+        },
+        "split": {
+          "$ref": "#/$defs/split"
+        },
+        "dedupe": {
+          "$ref": "#/$defs/dedupe"
+        }
+      }
+    },
+    "name": {
+      "description": "A column name, or in a column position a wildcard (`*` any run of characters, `?` exactly one). A number or a boolean is read as the text it denotes; a float is refused rather than re-printed: quote it.",
+      "type": [
+        "string",
+        "integer",
+        "boolean"
+      ]
+    },
+    "names": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/name"
+        },
+        {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/name"
+          }
+        }
+      ]
+    },
+    "rename": {
+      "title": "rename",
+      "description": "Renames columns: { old: new, … }.",
+      "examples": [
+        {
+          "Email": "email"
+        }
+      ],
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "$ref": "#/$defs/name"
+      }
+    },
+    "select": {
+      "title": "select",
+      "description": "Keeps these columns, in this order: names or wildcards.",
+      "examples": [
+        [
+          "id",
+          "email",
+          "amount"
+        ]
+      ],
+      "$ref": "#/$defs/names"
+    },
+    "drop": {
+      "title": "drop",
+      "description": "Removes these columns: names or wildcards.",
+      "examples": [
+        [
+          "notes",
+          "tmp_*"
+        ]
+      ],
+      "$ref": "#/$defs/names"
+    },
+    "transform": {
+      "title": "transform",
+      "description": "Applies functions to cells, in order: { column-or-wildcard: fn or [fn, …] }.",
+      "examples": [
+        {
+          "*": "trim",
+          "email": "lower",
+          "country": [
+            "trim",
+            "upper"
+          ]
+        }
+      ],
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "oneOf": [
+          {
+            "$ref": "#/$defs/function"
+          },
+          {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/$defs/function"
+            }
+          }
+        ]
+      }
+    },
+    "function": {
+      "enum": [
+        "trim",
+        "lower",
+        "upper"
+      ]
+    },
+    "replace": {
+      "title": "replace",
+      "description": "Whole-value replacement ({ column, values: { from: to-or-null } }, the first match wins, null empties the cell); substring replacement ({ column, find, with }, every occurrence); or a regex ({ column, pattern, with }, every match, `with` naming its groups as $1 or ${name}; write the pattern in single quotes so YAML leaves its backslashes alone).",
+      "examples": [
+        {
+          "column": "amount",
+          "find": ",",
+          "with": ""
+        }
+      ],
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "column",
+            "values"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "column": {
+              "$ref": "#/$defs/name"
+            },
+            "values": {
+              "type": "object",
+              "minProperties": 1,
+              "additionalProperties": {
+                "oneOf": [
+                  {
+                    "$ref": "#/$defs/name"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "column",
+            "find",
+            "with"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "column": {
+              "$ref": "#/$defs/name"
+            },
+            "find": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": [
+                    "integer",
+                    "boolean"
+                  ]
+                }
+              ]
+            },
+            "with": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/name"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "column",
+            "pattern",
+            "with"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "column": {
+              "$ref": "#/$defs/name"
+            },
+            "pattern": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": [
+                    "integer",
+                    "boolean"
+                  ]
+                }
+              ]
+            },
+            "with": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/name"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "filter": {
+      "title": "filter",
+      "description": "Keeps a row only if every condition holds: { column-or-wildcard: condition, … }. A wildcard key must hold for every column it matches.",
+      "examples": [
+        {
+          "id": "not_null",
+          "email": "*@*.*",
+          "amount": ">= 0",
+          "status": "!= deleted"
+        }
+      ],
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "$ref": "#/$defs/condition"
+      }
+    },
+    "condition": {
+      "description": "null or not_null; a wildcard or a string the cell equals; a comparison (== != < <= > >=), numeric when the operand is a number; { in: [...] } or { not_in: [...] }; or a number the cell numerically equals.",
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "number"
+        },
+        {
+          "type": "string",
+          "not": {
+            "pattern": "^\\s*(>=|<=|==|!=|>|<)\\s*$"
+          }
+        },
+        {
+          "type": "object",
+          "minProperties": 1,
+          "maxProperties": 1,
+          "additionalProperties": false,
+          "properties": {
+            "in": {
+              "$ref": "#/$defs/values"
+            },
+            "not_in": {
+              "$ref": "#/$defs/values"
+            }
+          }
+        }
+      ]
+    },
+    "values": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/name"
+        },
+        {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/name"
+          }
+        }
+      ]
+    },
+    "cast": {
+      "title": "cast",
+      "description": "Checks and writes values as a type: int, float, date (YYYY-MM-DD), timestamp (ISO 8601: a date, T or a space, HH:MM[:SS[.fraction]], then Z or an offset, or nothing), decimal(N) with N from 0 to 18. An empty cell passes; a value that does not cast drops its row, or fails the task under on_invalid: fail.",
+      "examples": [
+        {
+          "id": "int",
+          "amount": "decimal(2)",
+          "signup_date": "date"
+        }
+      ],
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^(int|float|date|timestamp|decimal\\(\\+?0*(1[0-8]|[0-9])\\))$"
+      }
+    },
+    "derive": {
+      "title": "derive",
+      "description": "Adds columns, each from a template of text and {column} references, in order: a later one may use an earlier one. A template with no reference is a constant. The new name must not be a column already.",
+      "examples": [
+        {
+          "full_name": "{first} {last}",
+          "source": "crm"
+        }
+      ],
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "oneOf": [
+          {
+            "type": "string",
+            "pattern": "^([^{}]|\\{[^{}*?]+\\})*$"
+          },
+          {
+            "type": [
+              "integer",
+              "boolean"
+            ]
+          }
+        ]
+      }
+    },
+    "split": {
+      "title": "split",
+      "description": "Splits one column on a literal separator into new columns; the last takes the rest of the value, and a value with fewer parts leaves the rest empty. The column stays.",
+      "examples": [
+        {
+          "column": "full_name",
+          "by": " ",
+          "into": [
+            "first_name",
+            "last_name"
+          ]
+        }
+      ],
+      "type": "object",
+      "required": [
+        "column",
+        "by",
+        "into"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "column": {
+          "$ref": "#/$defs/name"
+        },
+        "by": {
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": [
+                "integer",
+                "boolean"
+              ]
+            }
+          ]
+        },
+        "into": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "$ref": "#/$defs/name"
+          }
+        }
+      }
+    },
+    "dedupe": {
+      "title": "dedupe",
+      "description": "Keeps the first row of each key: the columns that make the key.",
+      "examples": [
+        [
+          "id"
+        ]
+      ],
+      "$ref": "#/$defs/names"
+    }
+  }
+}

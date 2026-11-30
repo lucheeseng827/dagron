@@ -1,0 +1,87 @@
+# partner_batch: a partner that drops several files a day on its FTPS server,
+# fetched together and cleaned as one. Fetch → clean, two step tasks, no script
+# and no image of its own:
+#
+#   fetch_orders   step: file-fetch   ftps://…/outbox/orders_<ds>_*.csv → raw/partner/batch/ds=…/
+#   clean_orders   step: csv-clean    raw/partner/batch/ds=…/orders_<ds>_*.csv → clean/…/orders.parquet
+#
+# The wildcard fetches every file of the day the partner has dropped, each
+# landing under its own name (so `output` ends in /), up to `max_files`; the
+# clean step reads them as one input, with the same wildcard. Every file is
+# fetched before any lands, so a connection that drops lands none; a day the
+# partner has dropped nothing for yet fails the fetch (and dagron retries it,
+# `max_attempts`), rather than landing nothing as if it were empty.
+#
+# FTPS is FTP over TLS, explicit (AUTH TLS, port 21). This partner's server
+# has a self-signed certificate, so `ca_cert` pins it: trusted as it is, as an
+# SFTP server is by its host key. Replace the one below with theirs, its
+# fingerprint (`openssl x509 -noout -fingerprint -sha256`) checked with the
+# partner, out of band. A server with a certificate from a public CA needs no
+# `ca_cert`. The password is a dagron secret, PARTNER_FTP_PASSWORD, never in
+# the spec; the lake's keys are S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY.
+#
+# `partner_host` decides where the password is sent, and `lake` where the data
+# is written, so both are pinned to their one value (`enum`): a run cannot
+# move them. `ds` is held to a date, which also keeps it from widening the
+# wildcard.
+name: partner_batch
+tags: [etl, extract]
+parameters:
+  ds: "2026-11-19"
+  lake: s3://etl
+  partner_host: ftp.partner.example
+  s3_endpoint: http://minio:9000
+param_schema:
+  ds:           { required: true, pattern: '\d{4}-\d{2}-\d{2}', description: "the day, YYYY-MM-DD" }
+  lake:         { required: true, enum: ["s3://etl"], description: "where the lake is" }
+  partner_host: { required: true, enum: ["ftp.partner.example"], description: "the partner's FTPS server" }
+  s3_endpoint:  { required: true, enum: ["http://minio:9000"], description: "the lake's S3 endpoint" }
+task_defaults:
+  timeout_secs: 1800
+  max_attempts: 3
+  retry_delay_secs: 600
+  env:
+    - { name: AWS_ENDPOINT_URL, value: "{{ s3_endpoint }}" }
+    - { name: AWS_REGION,       value: us-east-1 }
+    - { name: AWS_ALLOW_HTTP,   value: "true" }
+    - { name: AWS_ACCESS_KEY_ID,     value_from: { secret: S3_ACCESS_KEY_ID } }
+    - { name: AWS_SECRET_ACCESS_KEY, value_from: { secret: S3_SECRET_ACCESS_KEY } }
+
+tasks:
+  - name: fetch_orders
+    step: file-fetch
+    env:
+      - { name: PARTNER_FTP_PASSWORD, value_from: { secret: PARTNER_FTP_PASSWORD } }
+    with:
+      source: "ftps://dagron@{{ partner_host }}/outbox/orders_{{ ds }}_*.csv"
+      auth: { password: PARTNER_FTP_PASSWORD }
+      ca_cert: |
+        -----BEGIN CERTIFICATE-----
+        MIIBsTCCAVegAwIBAgIUM5gOWenoKZJXyh7nL66sjmeI7dwwCgYIKoZIzj0EAwIw
+        HjEcMBoGA1UEAwwTZnRwLnBhcnRuZXIuZXhhbXBsZTAeFw0yNjExMTkxODE2NDBa
+        Fw0zNjExMTYxODE2NDBaMB4xHDAaBgNVBAMME2Z0cC5wYXJ0bmVyLmV4YW1wbGUw
+        WTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARrBaZSs/KQ3HMNG6ps12269eJ3dBRX
+        TCJWUv/85/xgJOCeUZM2kvQF7h233neCRoWImNBuaD7WiN13m8Ow2n6io3MwcTAd
+        BgNVHQ4EFgQUH3UxRA6mx6Wxyfou0dDoYUvnehgwHwYDVR0jBBgwFoAUH3UxRA6m
+        x6Wxyfou0dDoYUvnehgwDwYDVR0TAQH/BAUwAwEB/zAeBgNVHREEFzAVghNmdHAu
+        cGFydG5lci5leGFtcGxlMAoGCCqGSM49BAMCA0gAMEUCIFLOMsZNTp0sj7/nV3l6
+        TqHLmmI/d8/htr+4VuIKrsSBAiEA1A26ZTP1q/yMIYJIb4Ep6UU1VEWwO9hAvm3r
+        6IGq0PQ=
+        -----END CERTIFICATE-----
+      output: "{{ lake }}/raw/partner/batch/ds={{ ds }}/"
+      max_files: 50
+      max_bytes: 1073741824
+
+  - name: clean_orders
+    depends_on: [fetch_orders]
+    step: csv-clean
+    with:
+      input: "{{ lake }}/raw/partner/batch/ds={{ ds }}/orders_{{ ds }}_*.csv"
+      output: "{{ lake }}/clean/partner/batch/ds={{ ds }}/orders.parquet"
+      rejects: "{{ lake }}/rejects/partner/batch/ds={{ ds }}/orders.csv"
+      recipe:
+        steps:
+          - transform: { "*": trim, email: lower }
+          - filter:    { order_id: not_null }
+          - cast:      { order_id: int, amount: decimal(2), ordered_at: timestamp }
+          - dedupe:    [order_id]

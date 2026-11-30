@@ -13,7 +13,7 @@
 //! | `GET  /readyz`       | readiness probe (datastore round trip)             |
 //! | `GET  /config`       | effective configuration + fleet fingerprint        |
 //! | `GET  /metrics`      | Prometheus exposition (process counters + DB gauges)|
-//! | `GET  /runs`         | list runs (`?status=`, `?limit=`)                  |
+//! | `GET  /runs`         | list runs (`?status=`, `?team=`, `?limit=`)        |
 //! | `POST /runs`         | submit a DAG (YAML/JSON body) → `{ run_id }`        |
 //! | `GET  /runs/{id}`    | run detail + its task rows                          |
 //! | `POST /runs/{id}/cancel` | cancel a running run                           |
@@ -78,6 +78,11 @@ use dagron_core::gauges::GaugeCache;
 #[derive(Clone)]
 pub struct ApiState {
     pub pool: db::Pool,
+    /// Where history is read from: a read replica where `DATABASE_REPLICA_URL`
+    /// names one and it is within the horizon of the primary, else `pool`
+    /// (`dagron_core::replica`, SCALE_ROADMAP 1.2). Everything else this API
+    /// reads is read from `pool`.
+    pub reads: dagron_core::replica::Reads,
     pub metrics: Arc<Metrics>,
     /// Admission cap for `POST /runs`: when the datastore already holds this many
     /// active (pending/running) runs, the submit path sheds load with `429 Too
@@ -89,6 +94,9 @@ pub struct ApiState {
     /// does not bound the work admitted. Counted against the task ROWS the
     /// submission will create, including gang expansion. `0` disables it.
     pub max_inflight_tasks: i64,
+    /// Each team's cap on its runs in flight (`MAX_INFLIGHT_RUNS_PER_TEAM`,
+    /// SCALE_ROADMAP 1.5), asked of a run once it is built and its team known.
+    pub team_caps: Arc<dagron_core::inflight::TeamCaps>,
     /// External run-admission gate (`DAGRON_ADMISSION_FILE`). While it reads
     /// closed, `POST /runs` answers `503` and creates nothing. Unset = always
     /// open, which is every deployment that has not opted in.
@@ -149,19 +157,24 @@ pub struct Served {
 }
 
 /// [`Served`], from what the engine read of its settings.
+#[allow(clippy::too_many_arguments)]
 pub fn served(
     pool: db::Pool,
+    reads: dagron_core::replica::Reads,
     metrics: Arc<Metrics>,
     max_inflight_runs: i64,
     max_inflight_tasks: i64,
+    team_caps: Arc<dagron_core::inflight::TeamCaps>,
     admission: crate::pressure::AdmissionGate,
     gauges: GaugeCache,
 ) -> Served {
     let api = ApiState {
         pool,
+        reads,
         metrics,
         max_inflight_runs,
         max_inflight_tasks,
+        team_caps,
         admission,
         gauges: Arc::new(gauges),
     };
@@ -179,7 +192,8 @@ pub fn served(
 /// down is the signal an operator alerts on.
 async fn db_gauges(state: &ApiState) -> Result<crate::models::MetricsSnapshot, ApiError> {
     let pool = &state.pool;
-    let history = state.pool.clone();
+    // The history tier is history whatever it finds: what has finished.
+    let history = state.reads.history().clone();
     Ok(state
         .gauges
         .read(
@@ -398,7 +412,27 @@ async fn render_metrics(st: &ApiState) -> Result<String, ApiError> {
         idle: st.pool.num_idle() as u32,
         max: st.pool.options().get_max_connections(),
     };
-    Ok(st.metrics.render(&snap, Some(&pool_stats)))
+    let mut text = st.metrics.render(&snap, Some(&pool_stats));
+    replica_gauges(&mut text, &st.reads);
+    Ok(text)
+}
+
+/// The read replica's gauges, where one is named: how far behind its primary
+/// it was when last sampled, while that could be read, and whether history
+/// is read from it now.
+fn replica_gauges(out: &mut String, reads: &dagron_core::replica::Reads) {
+    use std::fmt::Write;
+    if !reads.named() {
+        return;
+    }
+    if let Some(lag) = reads.lag() {
+        let _ = writeln!(out, "# HELP scheduler_db_replica_lag_seconds How far the read replica (DATABASE_REPLICA_URL) was behind its primary when last sampled; absent while that cannot be read.");
+        let _ = writeln!(out, "# TYPE scheduler_db_replica_lag_seconds gauge");
+        let _ = writeln!(out, "scheduler_db_replica_lag_seconds {}", lag.as_secs_f64());
+    }
+    let _ = writeln!(out, "# HELP scheduler_db_replica_serving_history 1 while history is read from the read replica, 0 while it is read from the primary: the replica is past DAGRON_REPLICA_HORIZON_SECS behind it, or its lag cannot be read.");
+    let _ = writeln!(out, "# TYPE scheduler_db_replica_serving_history gauge");
+    let _ = writeln!(out, "scheduler_db_replica_serving_history {}", u8::from(reads.serving_history()));
 }
 
 async fn metrics(State(st): State<ApiState>) -> Result<Response, ApiError> {
@@ -445,17 +479,49 @@ pub(crate) fn spawn_otlp_metrics(state: ApiState) {
 #[derive(Debug, Deserialize)]
 struct ListQuery {
     status: Option<String>,
+    /// One team's runs (SCALE_ROADMAP 1.5): the workflow's `team:`, or
+    /// `default`. Empty is every team's.
+    team: Option<String>,
     limit: Option<i64>,
+    /// Runs made at or after this instant (RFC 3339, or a date).
+    since: Option<String>,
+    /// Runs made before this instant.
+    until: Option<String>,
+    /// The `next_cursor` of the page before.
+    cursor: Option<String>,
 }
 
+/// `GET /runs?status=&team=&limit=&since=&until=&cursor=`: runs newest
+/// first, a page at a time (SCALE_ROADMAP 0.2), each with its team, and of
+/// one team where `team` names it (SCALE_ROADMAP 1.5). A full page carries `next_cursor`,
+/// which asked for again reads the page after it from where this one ended;
+/// the last carries `null`. Bounds that do not read, or that reach back past
+/// `DAGRON_RUN_LIST_MAX_DAYS`, are a `400`.
 async fn list_runs(
     State(st): State<ApiState>,
     Query(q): Query<ListQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     // Cap the page size so a hostile/typo'd `limit` can't ask for the whole table.
     let limit = q.limit.unwrap_or(50).clamp(1, 1000);
-    let runs = db::list_runs(&st.pool, q.status.as_deref(), limit).await?;
-    Ok(Json(json!({ "runs": runs })))
+    let now = chrono::Utc::now();
+    let window = dagron_core::runlist::Window::read(
+        q.since.as_deref(),
+        q.until.as_deref(),
+        q.cursor.as_deref(),
+        q.status.as_deref(),
+        dagron_core::runlist::max_days(),
+        now,
+    )
+    .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
+    // A page that can hold only runs made before the replica's horizon is
+    // history, and read from the replica where one is named; the first page,
+    // which holds the runs being made now, is the primary's.
+    let pool = st.reads.made_by(window.newest(), now);
+    let team = q.team.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    let runs = db::list_runs(pool, q.status.as_deref(), team, limit, &window).await?;
+    let last = runs.last().map(|r| (r.created_at.as_str(), r.id.as_str()));
+    let next_cursor = dagron_core::runlist::Window::next(limit, runs.len(), last);
+    Ok(Json(json!({ "runs": runs, "next_cursor": next_cursor })))
 }
 
 async fn get_run(
@@ -470,8 +536,44 @@ async fn get_run(
     // a run from before every run had a record.
     let trigger = db::run_trigger(&st.pool, &id).await?;
     Ok(Json(
-        json!({ "run": run, "tasks": tasks, "trigger": trigger }),
+        json!({ "run": run, "tasks": bounded_tasks(tasks).map_err(|e| {
+            ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("a task row did not serialise: {e}"))
+        })?, "trigger": trigger }),
     ))
+}
+
+/// A run's task rows as its detail shows them: each `output` cut to its last
+/// [`dagron_core::models::TASK_OUTPUT_TAIL_CHARS`] characters after its
+/// trailing whitespace ([`dagron_core::models::output_tail`]), with the whole
+/// length (`output_chars`) and whether it was cut (`output_truncated`), as
+/// dagron-api's run detail has them.
+/// The cut is made on the row before it is serialised, so the whole output is
+/// never copied into the response; it is still read whole from the datastore,
+/// which dagron-api's query does not do.
+fn bounded_tasks(
+    tasks: Vec<dagron_core::models::TaskRun>,
+) -> Result<Vec<serde_json::Value>, serde_json::Error> {
+    use dagron_core::models::output_tail;
+    tasks
+        .into_iter()
+        .map(|mut t| {
+            let whole = t.output.as_deref().map(|o| o.chars().count());
+            let mut truncated = false;
+            if let Some(o) = t.output.as_mut() {
+                let (tail, cut) = output_tail(o);
+                if cut {
+                    *o = tail.to_owned();
+                    truncated = true;
+                }
+            }
+            let mut v = serde_json::to_value(&t)?;
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("output_chars".into(), json!(whole));
+                obj.insert("output_truncated".into(), json!(truncated));
+            }
+            Ok(v)
+        })
+        .collect()
 }
 
 /// Query for `POST /runs`. `wait=true` turns the submit into a **synchronous
@@ -578,6 +680,73 @@ fn admission_refusal(e: &anyhow::Error) -> Option<(StatusCode, serde_json::Value
     None
 }
 
+/// The `429` for a run [`dagron_core::inflight`] refused, counted, with
+/// what is in flight and the cap it would pass.
+fn inflight_refusal(st: &ApiState, refused: &dagron_core::inflight::Refused) -> Response {
+    use dagron_core::inflight::Refused;
+    st.metrics.inc_admission_refused_inflight(refused);
+    let body = match refused {
+        Refused::Runs { active, cap } => {
+            info!(active, cap, "run rejected — at inflight cap");
+            json!({
+                "error": "too many in-flight runs",
+                "active": active,
+                "max_inflight_runs": cap,
+            })
+        }
+        Refused::Tasks {
+            active,
+            incoming,
+            cap,
+        } => {
+            info!(
+                active_tasks = active, incoming, cap,
+                "run rejected — would exceed the inflight task cap"
+            );
+            json!({
+                "error": "too many in-flight tasks",
+                "active_tasks": active,
+                "run_tasks": incoming,
+                "max_inflight_tasks": cap,
+            })
+        }
+        Refused::TeamRuns { team, active, cap } => {
+            info!(team, active, cap, "run rejected — at its team's inflight cap");
+            json!({
+                "error": "too many in-flight runs of this team",
+                "team": team,
+                "active": active,
+                "max_inflight_runs_per_team": cap,
+            })
+        }
+        // Refused while it was expanded: how many tasks it has is not known,
+        // only that they are more than the cap leaves room for.
+        Refused::TasksPastRoom { active, cap } => {
+            info!(
+                active_tasks = active, cap,
+                "run rejected — expands past the room the inflight task cap leaves"
+            );
+            json!({
+                "error": "too many in-flight tasks",
+                "active_tasks": active,
+                "max_inflight_tasks": cap,
+            })
+        }
+    };
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::RETRY_AFTER, "1")],
+        Json(body),
+    )
+        .into_response()
+}
+
+/// `POST /runs`: a run made from the YAML body. Refused before anything is
+/// written where admission is closed (`503`), the DAG is invalid (`400`), or
+/// the in-flight caps are reached (`429`, the check `dagron_core::inflight`
+/// makes for dagron-api's submits too); a capacity condition met while the run
+/// is made is answered `429` or `507`. `?wait=true` holds the answer until the
+/// run ends or `timeout_secs` passes ([`SubmitQuery`]).
 async fn submit_run(
     State(st): State<ApiState>,
     Query(q): Query<SubmitQuery>,
@@ -608,66 +777,47 @@ async fn submit_run(
             .into_response());
     }
 
+    // Admission control: shed load before it becomes an unbounded backlog. This
+    // is the API-path counterpart to the ingest source's MAX_INFLIGHT_RUNS valve
+    // — without it, `POST /runs` accepts faster than the engine can drain (a
+    // load-test finding). A 429 + Retry-After tells clients to back off. The
+    // same check as dagron-api's submits ([`dagron_core::inflight`]), on runs
+    // and then on tasks: a run is a poor unit for admission, as one submission
+    // can expand to 100k tasks and still count as 1, so the incoming run's own
+    // rows are added before the task cap is compared. What is in flight is
+    // read before the spec is: the run cap, or a task cap with no room left,
+    // refuses before the spec is parsed, and the room the task cap leaves
+    // bounds the expansion, which stops as soon as the run passes it.
+    let caps = dagron_core::inflight::Caps {
+        runs: st.max_inflight_runs,
+        tasks: st.max_inflight_tasks,
+    };
+    let room = match dagron_core::inflight::room(&st.pool, caps).await? {
+        Ok(room) => room,
+        Err(refused) => return Ok(inflight_refusal(&st, &refused)),
+    };
+
     // `{{ env.* }}` variables from the spec's declared environment; an unknown
     // environment is a 400, not a run without its variables.
     let env_params = crate::environments::template_params(&st.pool, &body)
         .await
         .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("{e}")))?;
-    let dag = DagGraph::from_yaml_with_params(&body, &env_params)
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid DAG: {e}")))?;
-
-    // Admission control: shed load before it becomes an unbounded backlog. This
-    // is the API-path counterpart to the ingest source's MAX_INFLIGHT_RUNS valve
-    // — without it, `POST /runs` accepts faster than the engine can drain (a
-    // load-test finding). A 429 + Retry-After tells clients to back off.
-    if st.max_inflight_runs > 0 {
-        let active = db::count_active_runs(&st.pool).await?;
-        if active >= st.max_inflight_runs {
-            info!(active, cap = st.max_inflight_runs, "run rejected — at inflight cap");
-            return Ok((
-                StatusCode::TOO_MANY_REQUESTS,
-                [(header::RETRY_AFTER, "1")],
-                Json(json!({
-                    "error": "too many in-flight runs",
-                    "active": active,
-                    "max_inflight_runs": st.max_inflight_runs,
-                })),
-            )
-                .into_response());
+    let dag = match DagGraph::from_yaml_with_params_within(&body, &env_params, room.rows()) {
+        Ok(dag) => dag,
+        Err(e) if e.is::<dagron_core::expand::PastTheRoom>() => {
+            return Ok(inflight_refusal(&st, &room.past()));
         }
+        Err(e) => return Err(ApiError(StatusCode::BAD_REQUEST, format!("invalid DAG: {e}"))),
+    };
+    // The run as built, counted as the datastore will hold it. Expansion
+    // within the room counted the same rows, so this refuses nothing it let
+    // through; it is the count of record should the two ever part.
+    if let Some(refused) = room.admit(&dag) {
+        return Ok(inflight_refusal(&st, &refused));
     }
-
-    // The same valve on tasks. `MAX_INFLIGHT_TASKS` reached the IngestActor and
-    // stopped there, so this path — the engine's own ops API, and the one the
-    // load-test fleet actually submits through — was capped on runs only. A run
-    // is a poor unit for admission: one submission can expand to 100k tasks and
-    // still count as 1.
-    //
-    // The incoming run's own rows are added before comparing, rather than
-    // checking `active >= cap` as the ingest valve does. Otherwise a fleet
-    // sitting one task under the cap admits an arbitrarily large run and lands
-    // far above it, which is the case the cap exists for.
-    if st.max_inflight_tasks > 0 {
-        let incoming = dag.task_row_count();
-        let active_tasks = db::count_active_tasks(&st.pool).await?;
-        if active_tasks + incoming > st.max_inflight_tasks {
-            info!(
-                active_tasks, incoming, cap = st.max_inflight_tasks,
-                "run rejected — would exceed the inflight task cap"
-            );
-            return Ok((
-                StatusCode::TOO_MANY_REQUESTS,
-                [(header::RETRY_AFTER, "1")],
-                Json(json!({
-                    "error": "too many in-flight tasks",
-                    "active_tasks": active_tasks,
-                    "run_tasks": incoming,
-                    "max_inflight_tasks": st.max_inflight_tasks,
-                })),
-            )
-                .into_response());
-        }
-    }
+    // Made within its team's cap on runs in flight (SCALE_ROADMAP 1.5), which
+    // the write below holds it to.
+    let dag = dag.within_team_caps(st.team_caps.clone());
 
     // This API has no login, so the record names nobody: that the run was
     // asked of it is all there is to say.
@@ -675,6 +825,10 @@ async fn submit_run(
     let run_id = match db::create_run_triggered(&st.pool, &dag, &body, &trigger).await {
         Ok(id) => id,
         Err(e) => {
+            // The team's cap, as the valve above answers its own.
+            if let Some(refused) = e.downcast_ref::<dagron_core::inflight::Refused>() {
+                return Ok(inflight_refusal(&st, refused));
+            }
             // Capacity conditions — the per-workflow cap (#21) and the
             // free-disk floor — are answered with a retryable status +
             // Retry-After (like the inflight valve above), never 500. Any
@@ -1680,10 +1834,12 @@ mod tests {
         let path = std::env::temp_dir().join(format!("module54_api_{}.db", uuid::Uuid::new_v4()));
         let pool = db::init_pool(path.to_str().unwrap()).await.unwrap();
         let state = ApiState {
+            reads: dagron_core::replica::Reads::primary(pool.clone()),
             pool,
             metrics: Arc::new(Metrics::new()),
             max_inflight_runs,
             max_inflight_tasks,
+            team_caps: Arc::new(dagron_core::inflight::TeamCaps::off()),
             admission: crate::pressure::AdmissionGate::default(),
             gauges: Arc::new(GaugeCache::new(GAUGE_CACHE_TTL, HISTORY_CACHE_TTL)),
         };
@@ -1779,9 +1935,11 @@ mod tests {
         let (state, path) = temp_state(0).await;
         let Served { api, export } = served(
             state.pool.clone(),
+            dagron_core::replica::Reads::primary(state.pool.clone()),
             Arc::new(Metrics::new()),
             0,
             0,
+            Arc::new(dagron_core::inflight::TeamCaps::off()),
             crate::pressure::AdmissionGate::default(),
             GaugeCache::new(HISTORY_CACHE_TTL, HISTORY_CACHE_TTL),
         );
@@ -1794,9 +1952,11 @@ mod tests {
         let (state, path2) = temp_state(0).await;
         let Served { api, export } = served(
             state.pool.clone(),
+            dagron_core::replica::Reads::primary(state.pool.clone()),
             Arc::new(Metrics::new()),
             0,
             0,
+            Arc::new(dagron_core::inflight::TeamCaps::off()),
             crate::pressure::AdmissionGate::default(),
             GaugeCache::new(HISTORY_CACHE_TTL, HISTORY_CACHE_TTL),
         );
@@ -1947,6 +2107,122 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// SCALE_ROADMAP 1.2: a page that can hold only runs made before the
+    /// horizon is read from the replica while it is within it; the first
+    /// page, a page that may hold a run made since, and every page while the
+    /// replica is behind or its lag unknown, from the primary. `/metrics`
+    /// says which, and says nothing of a replica where none is named.
+    #[tokio::test]
+    async fn a_page_of_old_runs_is_read_from_the_replica() {
+        let (primary, path) = temp_state(0).await;
+        let (replica, path2) = temp_state(0).await;
+        // A run the replica holds and the primary does not, made an hour ago:
+        // which pool a page was read from is whether it lists the run.
+        let made = submit_run(State(replica.clone()), no_wait(), ONE_TASK_DAG.to_string())
+            .await
+            .unwrap()
+            .into_response();
+        assert_eq!(made.status(), StatusCode::CREATED);
+        sqlx::query("UPDATE workflow_runs SET created_at = ?")
+            .bind((chrono::Utc::now() - chrono::TimeDelta::hours(1)).to_rfc3339())
+            .execute(&replica.pool)
+            .await
+            .unwrap();
+        let state = ApiState {
+            reads: dagron_core::replica::Reads::with_replica(
+                primary.pool.clone(),
+                replica.pool.clone(),
+                Duration::from_secs(300),
+            ),
+            ..primary.clone()
+        };
+        let listed = |until: Option<String>| {
+            let state = state.clone();
+            async move {
+                let q = ListQuery { status: None, team: None, limit: Some(10), since: None, until, cursor: None };
+                let Json(page) = list_runs(State(state), Query(q)).await.unwrap();
+                page["runs"].as_array().unwrap().len()
+            }
+        };
+        let old = || Some((chrono::Utc::now() - chrono::TimeDelta::minutes(30)).to_rfc3339());
+
+        assert_eq!(listed(old()).await, 0, "no lag sampled yet: the primary");
+        state.reads.observe(Ok(Duration::from_secs(1)));
+        assert_eq!(listed(old()).await, 1, "made before the horizon: the replica");
+        assert_eq!(listed(None).await, 0, "the first page holds what is being made: the primary");
+        let recent = Some((chrono::Utc::now() - chrono::TimeDelta::minutes(1)).to_rfc3339());
+        assert_eq!(listed(recent).await, 0, "may hold a run made since the horizon: the primary");
+        let text = render_metrics(&state).await.unwrap();
+        assert!(text.contains("\nscheduler_db_replica_serving_history 1\n"), "{text}");
+        assert!(text.contains("\nscheduler_db_replica_lag_seconds 1\n"), "{text}");
+
+        state.reads.observe(Ok(Duration::from_secs(600)));
+        assert_eq!(listed(old()).await, 0, "the replica is past the horizon: the primary");
+        let text = render_metrics(&state).await.unwrap();
+        assert!(text.contains("\nscheduler_db_replica_serving_history 0\n"), "{text}");
+        let alone = render_metrics(&primary).await.unwrap();
+        assert!(!alone.contains("scheduler_db_replica_"), "no replica named, no gauges");
+
+        primary.pool.close().await;
+        replica.pool.close().await;
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&path2);
+    }
+
+    /// `GET /runs` a page at a time: a full page names the next, the last
+    /// names none, the pages together are every run once, and bounds that do
+    /// not read are a `400`.
+    #[tokio::test]
+    async fn list_runs_pages_by_next_cursor() {
+        let (state, path) = temp_state(0).await;
+        for _ in 0..3 {
+            let made = submit_run(State(state.clone()), no_wait(), ONE_TASK_DAG.to_string())
+                .await
+                .unwrap()
+                .into_response();
+            assert_eq!(made.status(), StatusCode::CREATED);
+        }
+        let page = |cursor: Option<String>, since: Option<&str>| ListQuery {
+            status: None,
+            team: None,
+            limit: Some(2),
+            since: since.map(str::to_string),
+            until: None,
+            cursor,
+        };
+        let Json(first) = list_runs(State(state.clone()), Query(page(None, None)))
+            .await
+            .unwrap();
+        assert_eq!(first["runs"].as_array().unwrap().len(), 2);
+        let next = first["next_cursor"].as_str().unwrap().to_string();
+        let Json(second) = list_runs(State(state.clone()), Query(page(Some(next), None)))
+            .await
+            .unwrap();
+        assert_eq!(second["runs"].as_array().unwrap().len(), 1);
+        assert!(second["next_cursor"].is_null(), "{second}");
+        let mut ids: Vec<&str> = first["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(second["runs"].as_array().unwrap())
+            .map(|r| r["id"].as_str().unwrap())
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 3, "each run once");
+
+        for (cursor, since) in [(Some("not-a-cursor".to_string()), None), (None, Some("soon"))] {
+            let refused = list_runs(State(state.clone()), Query(page(cursor, since)))
+                .await
+                .unwrap_err();
+            assert_eq!(refused.0, StatusCode::BAD_REQUEST, "{}", refused.1);
+        }
+        state.pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// At `MAX_INFLIGHT_RUNS` in flight the next submit is a `429` with
+    /// `Retry-After: 1`, says what is in flight and which cap, and is counted.
     #[tokio::test]
     async fn submit_run_sheds_load_at_inflight_cap() {
         let (state, path) = temp_state(1).await;
@@ -1965,6 +2241,21 @@ mod tests {
             .into_response();
         assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(second.headers().get(header::RETRY_AFTER).unwrap(), "1");
+        let said: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(second.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            (&said["error"], &said["active"], &said["max_inflight_runs"]),
+            (&json!("too many in-flight runs"), &json!(1), &json!(1))
+        );
+        assert_eq!(
+            state
+                .metrics
+                .admission_refused_inflight_runs
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
 
         state.pool.close().await;
         let _ = std::fs::remove_file(&path);
@@ -2057,13 +2348,31 @@ mod tests {
         assert_eq!(first.status(), StatusCode::CREATED);
 
         // 3 active + 1 incoming > cap → rejected, even though the RUN cap is off
-        // and the datastore holds only one run.
+        // and the datastore holds only one run. No room is left, so it is
+        // refused before its spec is read: how many tasks it has is not said.
         let second = submit_run(State(state.clone()), no_wait(), ONE_TASK_DAG.to_string())
             .await
             .unwrap()
             .into_response();
         assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(second.headers().get(header::RETRY_AFTER).unwrap(), "1");
+        let said: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(second.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            (&said["active_tasks"], &said["run_tasks"], &said["max_inflight_tasks"]),
+            (&json!(3), &json!(null), &json!(3))
+        );
+        let counted = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            (
+                counted(&state.metrics.admission_refused_inflight_tasks),
+                counted(&state.metrics.admission_refused_inflight_runs)
+            ),
+            (1, 0),
+            "counted as a task-cap refusal"
+        );
 
         state.pool.close().await;
         let _ = std::fs::remove_file(&path);
@@ -2081,6 +2390,127 @@ mod tests {
             .unwrap()
             .into_response();
         assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS, "0 active + 3 > cap of 2");
+        state.pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A run far wider than the room the task cap leaves is refused while it
+    /// is expanded, before it is built whole: `429`, counted as a task-cap
+    /// refusal, and nothing written. A spec sent at the run cap is refused
+    /// before it is read at all, so even one that would not parse is a `429`.
+    #[tokio::test]
+    async fn a_run_wider_than_the_room_is_refused_while_it_is_expanded() {
+        let (state, path) = temp_state_with(0, 5).await;
+        let items: Vec<String> = (0..1000).map(|i| format!("\"i{i}\"")).collect();
+        let wide = format!(
+            "name: wide\ntasks:\n  - name: t\n    command: [\"true\"]\n    with_items: [{}]\n",
+            items.join(", ")
+        );
+        let r = submit_run(State(state.clone()), no_wait(), wide)
+            .await
+            .unwrap()
+            .into_response();
+        assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(r.headers().get(header::RETRY_AFTER).unwrap(), "1");
+        let said: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(
+            (&said["active_tasks"], &said["run_tasks"], &said["max_inflight_tasks"]),
+            (&json!(0), &json!(null), &json!(5))
+        );
+        let counted = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(counted(&state.metrics.admission_refused_inflight_tasks), 1);
+        let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM workflow_runs")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(runs, 0, "nothing written");
+        state.pool.close().await;
+        let _ = std::fs::remove_file(&path);
+
+        let (state, path) = temp_state_with(1, 0).await;
+        let first = submit_run(State(state.clone()), no_wait(), ONE_TASK_DAG.to_string())
+            .await
+            .unwrap()
+            .into_response();
+        assert_eq!(first.status(), StatusCode::CREATED);
+        let r = submit_run(State(state.clone()), no_wait(), "not: [a dag".to_string())
+            .await
+            .unwrap()
+            .into_response();
+        assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS, "at the run cap, unread");
+        state.pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// SCALE_ROADMAP 1.5: a team at its cap is refused, `429`, counted, with
+    /// nothing written, while another team's run is taken; a run is stored
+    /// with its team, and one that names none is `default`'s.
+    #[tokio::test]
+    async fn a_team_at_its_cap_waits_and_another_team_does_not() {
+        let (base, path) = temp_state_with(0, 0).await;
+        let state = ApiState {
+            team_caps: Arc::new(dagron_core::inflight::TeamCaps::parse("data:1,*:5").unwrap()),
+            ..base.clone()
+        };
+        let of = |team: &str| format!("name: t\nteam: {team}\ntasks:\n  - name: a\n    command: [\"true\"]\n");
+        let submit = |yaml: String| {
+            let state = state.clone();
+            async move { submit_run(State(state), no_wait(), yaml).await.unwrap().into_response() }
+        };
+        assert_eq!(submit(of("data")).await.status(), StatusCode::CREATED);
+        let refused = submit(of("data")).await;
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(refused.headers().get(header::RETRY_AFTER).unwrap(), "1");
+        let said: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(refused.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(
+            (&said["team"], &said["active"], &said["max_inflight_runs_per_team"]),
+            (&json!("data"), &json!(1), &json!(1))
+        );
+        assert_eq!(submit(of("ml")).await.status(), StatusCode::CREATED, "another team's room");
+        assert_eq!(submit(ONE_TASK_DAG.to_string()).await.status(), StatusCode::CREATED);
+        assert_eq!(
+            state.metrics.admission_refused_inflight_team_runs.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        let mut teams: Vec<String> = sqlx::query_scalar("SELECT team FROM workflow_runs")
+            .fetch_all(&state.pool)
+            .await
+            .unwrap();
+        teams.sort();
+        assert_eq!(teams, ["data", "default", "ml"], "the refused run wrote nothing");
+
+        // Each run is listed with its team, and the list narrows to one
+        // team's; a run's detail names its team too.
+        let list = |team: Option<&str>| ListQuery {
+            status: None,
+            team: team.map(str::to_string),
+            limit: Some(10),
+            since: None,
+            until: None,
+            cursor: None,
+        };
+        let Json(all) = list_runs(State(state.clone()), Query(list(None))).await.unwrap();
+        let mut listed: Vec<&str> = all["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["team"].as_str().unwrap())
+            .collect();
+        listed.sort();
+        assert_eq!(listed, ["data", "default", "ml"]);
+        let Json(blank) = list_runs(State(state.clone()), Query(list(Some(" ")))).await.unwrap();
+        assert_eq!(blank["runs"].as_array().unwrap().len(), 3, "an empty team is every team's");
+        let Json(data) = list_runs(State(state.clone()), Query(list(Some("data")))).await.unwrap();
+        let data = data["runs"].as_array().unwrap();
+        assert_eq!(data.len(), 1);
+        assert_eq!(data[0]["team"], "data");
+        let id = data[0]["id"].as_str().unwrap().to_string();
+        let Json(detail) = get_run(State(state.clone()), Path(id)).await.unwrap();
+        assert_eq!(detail["run"]["team"], "data");
         state.pool.close().await;
         let _ = std::fs::remove_file(&path);
     }
@@ -2611,6 +3041,56 @@ tasks:
             .sum();
         assert_eq!(matched, 1, "one pass matched, and the others still report zero");
 
+        state.pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// N1: the engine's run detail carries the end of each task's output, as
+    /// dagron-api's does, with its whole length and whether it was cut.
+    #[tokio::test]
+    async fn run_detail_carries_the_end_of_a_long_output() {
+        let (state, path) = temp_state(0).await;
+        let yaml = "name: t\ntasks:\n  - name: a\n    command: [\"true\"]\n  - name: b\n    command: [\"true\"]\n";
+        let dag = DagGraph::from_yaml(yaml).unwrap();
+        let run_id = db::create_run(&state.pool, &dag, yaml).await.unwrap();
+        db::advance_ready_tasks(&state.pool).await.unwrap();
+        let tail = dagron_core::models::TASK_OUTPUT_TAIL_CHARS;
+        let long = "é".repeat(tail + 10) + "END";
+        // A task's `output` is set as it ends; written here as it would be.
+        for t in db::claim_ready(&state.pool, "w", 10).await.unwrap() {
+            let body = if t.name == "a" { long.as_str() } else { "ok" };
+            sqlx::query("UPDATE task_runs SET output = ? WHERE id = ?")
+                .bind(body)
+                .bind(&t.id)
+                .execute(&state.pool)
+                .await
+                .unwrap();
+        }
+        let detail = get_run(State(state.clone()), Path(run_id)).await.unwrap().0;
+        let task = |name: &str| {
+            detail["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap()
+                .clone()
+        };
+        let a = task("a");
+        let shown = a["output"].as_str().unwrap();
+        assert_eq!(shown.chars().count(), tail);
+        assert!(shown.ends_with("END") && long.ends_with(shown));
+        assert_eq!(a["output_chars"], tail + 13);
+        assert_eq!(a["output_truncated"], true);
+        let b = task("b");
+        assert_eq!(
+            (
+                b["output"].as_str(),
+                b["output_chars"].as_u64(),
+                b["output_truncated"].as_bool()
+            ),
+            (Some("ok"), Some(2), Some(false))
+        );
         state.pool.close().await;
         let _ = std::fs::remove_file(&path);
     }

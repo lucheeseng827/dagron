@@ -19,7 +19,7 @@ printf '%s' "$PGPASSWORD" > "$OUT_DIR/pgpassword"
 cat > "$OUT_DIR/stdin"
 case "$(cat "$OUT_DIR/stdin")" in
   *FAIL*) echo "Catalog Error: Table with name nope does not exist!" >&2; exit 1 ;;
-  *HANG*) exec sleep 30 ;;
+  *HANG*) echo $$ > "$OUT_DIR/pid"; exec sleep 30 ;;
 esac
 echo "┌───────┐"
 echo "│ Count │"
@@ -131,5 +131,40 @@ fn a_missing_cli_names_the_variable_that_finds_it() {
         .unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("SQL_DUCKDB"), "{}", String::from_utf8_lossy(&out.stderr));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// dagron cancels a run with SIGTERM. The CLI is this step's child and would
+/// otherwise go on writing, so the step kills it before it exits.
+#[test]
+fn a_stopped_step_kills_the_cli_rather_than_leave_it_running() {
+    let dir = workdir("stopped");
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_dagron-step-sql"))
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("OUT_DIR", &dir)
+        .env("SQL_DUCKDB", stand_in())
+        .env("SQL_ENGINE", "duckdb")
+        .env("SQL_DSN", ":memory:")
+        .env("SQL_MODE", "exec")
+        .env("SQL_STATEMENT", "-- HANG")
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !dir.join("pid").exists() {
+        assert!(std::time::Instant::now() < until, "the CLI never started");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let cli = read(&dir, "pid").trim().to_string();
+    let started = std::time::Instant::now();
+    assert!(std::process::Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap().success());
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(143), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "not waited out: {:?}", started.elapsed());
+    let e = String::from_utf8_lossy(&out.stderr);
+    assert!(e.contains("stopped by SIGTERM") && e.contains("the DuckDB CLI was killed"), "{e}");
+    let alive = std::process::Command::new("kill").args(["-0", &cli]).stderr(std::process::Stdio::null()).status().unwrap();
+    assert!(!alive.success(), "the CLI (pid {cli}) is gone, not orphaned");
     std::fs::remove_dir_all(&dir).ok();
 }

@@ -1,0 +1,136 @@
+# shop_daily: one day of the shop, extracted, landed raw, cleaned, landed as
+# Parquet. Extract → clean, four step tasks, with no script and no image of its
+# own:
+#
+#   extract_orders   step: sql-export     → raw/shop/orders/ds=…/orders.parquet
+#   extract_reviews  step: http-extract   → raw/shop/reviews/ds=…/reviews.ndjson
+#   clean_orders     step: csv-clean      → clean/shop/orders/ds=…/orders.parquet
+#   clean_reviews    step: csv-clean      → clean/shop/reviews/ds=…/reviews.parquet
+#
+# Each step task is configured by its `with:`, which dagron checks by the
+# step's own rules when the workflow is saved, synced or run: a misspelt key, a
+# password in the DSN or a token in the HTTP spec is refused before any task
+# exists. The step supplies the command and the image.
+#
+# `ds` is the day: a scheduled run binds it to the day it is for, and a backfill
+# is a run with another one. Every write is whole or absent, and the same day
+# extracted again writes the same objects, so a re-run is safe (e2e.sh shows
+# both, on this machine, through dagron's local executor).
+#
+# Parameters are filled into `with:` value by value, so none can add a key of
+# its own; but `ds` is spliced into a SQL statement as text, and the others
+# into URLs and a DSN, so `param_schema` holds each to its shape, checked before
+# any task exists: a value passed with a run (a backfill's `ds`) can be nothing
+# else, and none can carry a quote, a line break or a space. A shape is not
+# a place, though: whoever passed `reviews_api`, `shop_dsn` or `s3_endpoint`
+# with a run would choose where REVIEWS_API_TOKEN, SHOP_DB_PASSWORD and the
+# lake's keys are sent, and `lake` where the data is written with those keys
+# (another bucket, or a `file://` path on the runner). So those four are pinned
+# to their one value (`enum`): a run cannot change where a credential or the
+# data goes; changing it is an edit of the workflow, by whoever may edit it.
+#
+# The defaults are the compose stack's: a MinIO for the lake, the shop's Postgres
+# and the reviews API (`reviews_api.py`) as services. The credentials are dagron
+# secrets, never in the spec: SHOP_DB_PASSWORD, REVIEWS_API_TOKEN, and the
+# lake's S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY.
+name: shop_daily
+tags: [etl, extract]
+parameters:
+  ds: "2026-11-17"
+  lake: s3://etl
+  shop_dsn: postgres://etl@shop-db:5432/shop
+  reviews_api: http://reviews-api:8765/v1/reviews
+  s3_endpoint: http://minio:9000
+  s3_region: us-east-1
+  s3_allow_http: "true"
+param_schema:
+  ds:            { required: true, pattern: '\d{4}-\d{2}-\d{2}', description: "the day, YYYY-MM-DD" }
+  # Where the credentials go: one value each, so no run can move them.
+  # Required too: an empty value passes an `enum` that is not.
+  lake:          { required: true, enum: ["s3://etl"], description: "where the lake is" }
+  shop_dsn:      { required: true, enum: ["postgres://etl@shop-db:5432/shop"], description: "the shop's Postgres, without its password" }
+  reviews_api:   { required: true, enum: ["http://reviews-api:8765/v1/reviews"], description: "the reviews API's first page" }
+  s3_endpoint:   { required: true, enum: ["http://minio:9000"], description: "the lake's S3 endpoint" }
+  s3_region:     { pattern: '[a-z0-9-]+' }
+  s3_allow_http: { enum: ["true", "false"] }
+task_defaults:
+  timeout_secs: 1800
+  max_attempts: 2
+  env:
+    - { name: AWS_ENDPOINT_URL, value: "{{ s3_endpoint }}" }
+    - { name: AWS_REGION,       value: "{{ s3_region }}" }
+    - { name: AWS_ALLOW_HTTP,   value: "{{ s3_allow_http }}" }
+    - { name: AWS_ACCESS_KEY_ID,     value_from: { secret: S3_ACCESS_KEY_ID } }
+    - { name: AWS_SECRET_ACCESS_KEY, value_from: { secret: S3_SECRET_ACCESS_KEY } }
+
+tasks:
+  # One day of orders, by when they last changed, through Postgres's COPY: every
+  # value as the server writes it, the columns' types into the Parquet. The
+  # password comes from a secret, beside `with:`, which would store it.
+  - name: extract_orders
+    step: sql-export
+    env:
+      - { name: SQL_PASSWORD, value_from: { secret: SHOP_DB_PASSWORD } }
+    with:
+      engine: postgres
+      dsn: "{{ shop_dsn }}"
+      query: >-
+        SELECT id, customer_email, amount, status, updated_at FROM orders
+        WHERE updated_at >= date '{{ ds }}' AND updated_at < date '{{ ds }}' + 1
+        ORDER BY id, updated_at
+      output: "{{ lake }}/raw/shop/orders/ds={{ ds }}/orders.parquet"
+
+  # The day's reviews, paged through by cursor; each record lands as the API
+  # sent it. `auth` names the variable the token is in, from a secret.
+  - name: extract_reviews
+    step: http-extract
+    env:
+      - { name: REVIEWS_API_TOKEN, value_from: { secret: REVIEWS_API_TOKEN } }
+    with:
+      url: "{{ reviews_api }}"
+      params: { day: "{{ ds }}" }
+      auth: { bearer: REVIEWS_API_TOKEN }
+      records: data
+      paginate: { cursor: { from: next_cursor, param: cursor } }
+      max_pages: 500
+      # The compose stack's API is plain http on its own network, which the
+      # step refuses a credential over unless told it is trusted. An API
+      # anywhere else: https, and drop this.
+      allow_plain_http: true
+      output: "{{ lake }}/raw/shop/reviews/ds={{ ds }}/reviews.ndjson"
+
+  - name: clean_orders
+    depends_on: [extract_orders]
+    step: csv-clean
+    with:
+      input: "{{ lake }}/raw/shop/orders/ds={{ ds }}/orders.parquet"
+      output: "{{ lake }}/clean/shop/orders/ds={{ ds }}/orders.parquet"
+      rejects: "{{ lake }}/rejects/shop/orders/ds={{ ds }}/orders.csv"
+      recipe:
+        steps:
+          - transform: { customer_email: [trim, lower] }
+          - filter:    { status: "!= test" }
+          - cast:      { id: int, amount: decimal(2), updated_at: timestamp }
+          - dedupe:    [id]
+
+  - name: clean_reviews
+    depends_on: [extract_reviews]
+    step: csv-clean
+    with:
+      # The columns named, so a day with no reviews (an empty file) reads as no
+      # rows rather than as a file with no columns to read.
+      input:
+        url: "{{ lake }}/raw/shop/reviews/ds={{ ds }}/reviews.ndjson"
+        columns: [id, order_id, rating, text, created_at, author.email]
+        unknown: ignore
+      output: "{{ lake }}/clean/shop/reviews/ds={{ ds }}/reviews.parquet"
+      rejects: "{{ lake }}/rejects/shop/reviews/ds={{ ds }}/reviews.csv"
+      recipe:
+        steps:
+          - rename:    { author.email: reviewer_email }
+          - select:    [id, order_id, rating, text, created_at, reviewer_email]
+          - transform: { reviewer_email: [trim, lower] }
+          - cast:      { order_id: int, rating: int, created_at: timestamp }
+          - filter:    { rating: ">= 1" }
+          - filter:    { rating: "<= 5" }
+          - dedupe:    [id]

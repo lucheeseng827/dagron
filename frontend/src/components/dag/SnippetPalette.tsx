@@ -21,8 +21,13 @@ export default function SnippetPalette({
   disabled,
   disabledReason,
   error,
+  onBrowse,
 }: {
   onInsert: (s: Snippet) => void;
+  /// Open the catalogue (the example gallery, which lists whole example
+  /// workflows and these blocks together) on the rail's search text. Absent
+  /// where there is no gallery to open.
+  onBrowse?: (query: string) => void;
   /// Enable HTML5 drag on task blocks (the visual editor's canvas accepts them).
   draggable?: boolean;
   /// True when the current spec doesn't parse — inserting would clobber it.
@@ -164,6 +169,17 @@ export default function SnippetPalette({
       )}
       {error && (
         <p style={{ color: "var(--red)", fontSize: 11, padding: "0 6px", marginTop: 2 }}>{error}</p>
+      )}
+      {onBrowse && (
+        <button
+          type="button"
+          className="dy-btn"
+          onClick={() => onBrowse(query.trim())}
+          title="The catalogue: whole example workflows and these blocks, with descriptions"
+          style={{ width: "100%", fontSize: 12, margin: "4px 0 2px" }}
+        >
+          {query.trim() ? `Search examples for “${query.trim()}” →` : "Browse all examples and blocks →"}
+        </button>
       )}
       {visible.length === 0 && (
         <p style={{ color: "var(--dim)", fontSize: 12, padding: "0 6px", marginTop: 8 }}>

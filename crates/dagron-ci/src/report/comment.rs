@@ -37,6 +37,7 @@ use sha2::{Digest, Sha256};
 use super::{pipeline_name, Job, Reporter, Seen, BACKOFF, EVERY, SAID_BUDGET};
 use crate::db::{CommentWrite, DueComment, DueReport, PrRun, ReportWrite};
 use crate::forge::{Commented, StatusError};
+use crate::metrics::CommentOutcome;
 use crate::said::Said;
 
 /// What every comment of dagron-ci's begins with, unseen: what tells it
@@ -538,6 +539,7 @@ impl Reporter {
         };
         let digest = hex::encode(Sha256::digest(body.as_bytes()));
         if due.comment_id.is_some() && due.said.as_deref() == Some(digest.as_str()) {
+            self.metrics.pr_comment(CommentOutcome::Unchanged);
             return Ok(write);
         }
         let mut id = due.comment_id.clone();
@@ -557,10 +559,14 @@ impl Reporter {
                     WRITE_MAX.as_secs()
                 ));
                 write.next = Some(BACKOFF);
+                self.metrics.pr_comment(CommentOutcome::Failed);
                 return Ok(write);
             };
             match posted {
                 Ok(Commented::Written(made)) => {
+                    // Counted as GitHub took it: a failure to record it after
+                    // is the database's, and the write still happened.
+                    self.metrics.pr_comment(CommentOutcome::Written);
                     let made = made.to_string();
                     if id.as_deref() != Some(made.as_str()) {
                         self.db.comment_made(&due.repo.id, due.pr, &made).await?;
@@ -575,19 +581,23 @@ impl Reporter {
                 Ok(Commented::Gone) => {
                     write.error = Some("GitHub says a comment that was not named is gone".into());
                     write.next = Some(BACKOFF);
+                    self.metrics.pr_comment(CommentOutcome::Failed);
                 }
                 Err(StatusError::RateLimited { wait, why }) => {
                     write.error = Some(why);
                     write.next = Some(wait.max(EVERY));
+                    self.metrics.pr_comment(CommentOutcome::RateLimited);
                 }
                 Err(StatusError::Failed(why)) => {
                     write.error = Some(why);
                     write.next = Some(BACKOFF);
+                    self.metrics.pr_comment(CommentOutcome::Failed);
                 }
                 // Asking again would be refused again: it is left until a
                 // run of the pull request changes.
                 Err(StatusError::Refused(why) | StatusError::ThisStatus(why)) => {
                     write.error = Some(why);
+                    self.metrics.pr_comment(CommentOutcome::Refused);
                 }
             }
             return Ok(write);

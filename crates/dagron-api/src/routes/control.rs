@@ -20,7 +20,6 @@ use axum::Json;
 use petgraph::algo::is_cyclic_directed;
 use petgraph::graph::DiGraph;
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use dagron_artifact::ArtifactKey;
 
@@ -805,6 +804,15 @@ pub(crate) struct TaskSpecInput {
     /// never reaches the engine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) workflow_ref: Option<String>,
+    /// Run a **step dagron knows** (`csv-clean`, engine `step`): a leaf whose
+    /// command and image the step supplies, configured by [`Self::with`].
+    /// Checked by the step's own rules here and at expansion
+    /// (`dagron_core::steps`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) step: Option<String>,
+    /// A step task's configuration (engine `with`).
+    #[serde(default, rename = "with", skip_serializing_if = "Option::is_none")]
+    pub(crate) with: Option<serde_json::Value>,
     /// Call a **template** — a reusable sub-DAG declared in this spec's
     /// [`DagSpecInput::templates`] — instead of running a container (engine
     /// `template`, the DAG-of-DAGs pattern). The engine's expander inlines the
@@ -918,6 +926,8 @@ pub(crate) struct TemplateSpecInput {
 /// Mirror of engine `dag::TaskDefaults` (the DRY block): fields set here fill
 /// every task that doesn't override them, exactly like the engine-side merge.
 #[derive(Debug, Clone, Default, Deserialize)]
+// Parsed for its shape at submit, and read by the engine's parser, not here.
+#[allow(dead_code)]
 pub(crate) struct TaskDefaultsInput {
     #[serde(default)]
     pub(crate) max_attempts: Option<u32>,
@@ -948,6 +958,10 @@ impl TaskSpecInput {
     pub(crate) fn is_wait(&self) -> bool {
         self.task_type.as_deref() == Some("wait")
     }
+    /// Whether this task is a `type: agent` message to a conversation.
+    pub(crate) fn is_agent(&self) -> bool {
+        self.task_type.as_deref() == Some("agent")
+    }
 }
 
 fn default_max_attempts() -> u32 {
@@ -971,6 +985,8 @@ pub(crate) struct DagSpecInput {
     /// Template parameters: `{{ name }}` references in task commands /
     /// docker_image / env values / when conditions are substituted at submit.
     #[serde(default)]
+    // Parsed for its shape at submit, and read by the engine's parser, not here.
+    #[allow(dead_code)]
     pub(crate) parameters: std::collections::BTreeMap<String, String>,
     /// Reusable sub-DAGs (engine `templates`), each callable from a task's
     /// `template:` — the DAG-of-DAGs pattern. Validated here (names unique, each
@@ -989,10 +1005,14 @@ pub(crate) struct DagSpecInput {
     /// substitution scope as `{{ env.NAME }}`, its name is stamped on the run
     /// so the engine resolves its secrets at dispatch. Unknown = 400.
     #[serde(default)]
+    // Parsed for its shape at submit, and read by the engine's parser, not here.
+    #[allow(dead_code)]
     pub(crate) environment: Option<String>,
     /// Workflow-wide task defaults (the DRY block), merged into every task at
     /// submit — a task wins by setting its own value.
     #[serde(default)]
+    // Parsed for its shape at submit, and read by the engine's parser, not here.
+    #[allow(dead_code)]
     pub(crate) task_defaults: Option<TaskDefaultsInput>,
     /// Spec-level runner class (engine `DagSpec::runner_class`): the fallback
     /// for tasks that don't set their own, applied at run creation.
@@ -1031,6 +1051,9 @@ pub(crate) fn parse_and_validate(yaml: &str) -> Result<DagSpecInput, (StatusCode
     }
     validate_templates(&spec)?;
     validate_graph(&spec.name, &spec.tasks, &spec.templates, !spec.uses.is_empty())?;
+    // A recipe passed into a template as an argument reaches its step task's
+    // `with:` only when the call expands: expand as a run would, for that.
+    dagron_core::steps::check_by_expanding(yaml).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     Ok(spec)
 }
 
@@ -1294,33 +1317,36 @@ pub(crate) fn validate_graph(
         // Command-less task kinds are exempt from the leaf/chain rule (but must
         // not carry either): an approval gate waits for a human (#19), a
         // sub-workflow trigger runs a child workflow (#23), and a wait sensor
-        // defers on a timer / endpoint / dataset (#27). This list must track
+        // defers on a timer / endpoint / dataset (#27), and a message to an
+        // agent is sent and waited on by the engine. This list must track
         // `dag::validate`'s — it is the same rule stated twice, and when #716
         // added the last two kinds only the engine's copy learned about them, so
         // saving a workflow containing a sensor or a trigger failed here while
         // submitting the identical spec as a run succeeded.
-        if t.is_approval() || t.is_workflow() || t.is_wait() {
-            if !t.command.is_empty() || t.workflow_ref.is_some() || t.template.is_some() {
+        if t.is_approval() || t.is_workflow() || t.is_wait() || t.is_agent() {
+            if !t.command.is_empty() || t.workflow_ref.is_some() || t.template.is_some() || t.step.is_some() {
                 return Err((
                     StatusCode::BAD_REQUEST,
                     format!(
-                        "task '{}' is a command-less kind (approval / workflow / wait) and cannot set `command`, `template` or `workflow_ref`",
+                        "task '{}' is a command-less kind (approval / workflow / wait / agent) and cannot set `command`, `step`, `template` or `workflow_ref`",
                         t.name
                     ),
                 ));
             }
         } else {
-            // A task is exactly one of: a leaf (`command`), a call into a declared
-            // template (`template`), or a chain into a saved workflow
+            // A task is exactly one of: a leaf (`command`), a step dagron knows
+            // (`step`, a leaf whose command the step supplies), a call into a
+            // declared template (`template`), or a chain into a saved workflow
             // (`workflow_ref`). Catches a command-less task on the no-reference
             // path too (where the expander, which also checks this, is skipped).
-            let kinds = [!t.command.is_empty(), t.template.is_some(), t.workflow_ref.is_some()];
+            let kinds =
+                [!t.command.is_empty(), t.step.is_some(), t.template.is_some(), t.workflow_ref.is_some()];
             match kinds.iter().filter(|set| **set).count() {
                 0 => {
                     return Err((
                         StatusCode::BAD_REQUEST,
                         format!(
-                            "task '{}' needs a `command` (leaf), a `template` (sub-DAG call) or a `workflow_ref` (chain)",
+                            "task '{}' needs a `command` (leaf), a `step` (a step dagron knows), a `template` (sub-DAG call) or a `workflow_ref` (chain)",
                             t.name
                         ),
                     ));
@@ -1330,12 +1356,26 @@ pub(crate) fn validate_graph(
                     return Err((
                         StatusCode::BAD_REQUEST,
                         format!(
-                            "task '{}' sets more than one of `command` / `template` / `workflow_ref` — use exactly one",
+                            "task '{}' sets more than one of `command` / `step` / `template` / `workflow_ref` — use exactly one",
                             t.name
                         ),
                     ));
                 }
             }
+        }
+        // `with:` configures the step a task names, checked by that step's own
+        // rules (the engine's expansion checks it again with the values filled
+        // in). A `{{ … }}` still to be filled is checked then.
+        match (&t.step, &t.with) {
+            (Some(step), with) => dagron_core::steps::check(step, with.as_ref())
+                .map_err(|e| (StatusCode::BAD_REQUEST, format!("task '{}': {e}", t.name)))?,
+            (None, Some(_)) => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("task '{}' sets `with:` but no `step:` — `with:` configures the step a task names", t.name),
+                ));
+            }
+            (None, None) => {}
         }
         // Mirror `dag::from_spec`'s workflow-target rule (same rule stated
         // twice, like the command-less-kind check above): a `type: workflow`
@@ -1551,6 +1591,86 @@ tasks:
         // …and the same call without `use:` is still refused.
         let err = parse_and_validate(&spec.replace("use: [iac-library]\n", "")).unwrap_err();
         assert!(err.1.contains("unknown template 'tf_stage'"), "got: {}", err.1);
+    }
+
+    /// `step:` + `with:` is a fourth kind of task, checked on save by the
+    /// step's own rules — written in the task, or passed into a template.
+    #[test]
+    fn a_step_task_is_checked_on_save_by_the_steps_rules() {
+        let direct = "
+name: p
+tasks:
+  - name: clean
+    step: csv-clean
+    with:
+      input: a.csv
+      output: b.csv
+      recipe:
+        steps:
+          - transform: { '*': trim }
+          - dedupe: [id]
+";
+        parse_and_validate(direct).expect("a step task with a good recipe saves");
+        let err = parse_and_validate(&direct.replace("dedupe: [id]", "dedup: [id]")).unwrap_err();
+        assert_eq!(err.0, axum::http::StatusCode::BAD_REQUEST);
+        assert!(err.1.contains("task 'clean': with.recipe step 2:") && err.1.contains("dedup"), "{}", err.1);
+        let err = parse_and_validate(&direct.replace("input: a.csv", "inptu: a.csv")).unwrap_err();
+        assert!(err.1.contains("no 'inptu'"), "{}", err.1);
+        let err = parse_and_validate(&direct.replace("step: csv-clean", "command: [x]")).unwrap_err();
+        assert!(err.1.contains("`with:` but no `step:`"), "{}", err.1);
+        let err = parse_and_validate(&direct.replace("step: csv-clean", "step: csv-clean\n    command: [x]")).unwrap_err();
+        assert!(err.1.contains("more than one of `command` / `step`"), "{}", err.1);
+
+        // Passed into a template as an argument: checked once the call expands.
+        let library = "
+name: p
+templates:
+  - name: csv-clean
+    parameters: { input: '', output: '', recipe: '' }
+    tasks:
+      - name: step
+        step: csv-clean
+        with: { input: '{{ input }}', output: '{{ output }}', recipe: '{{ recipe }}' }
+tasks:
+  - name: clean
+    template: csv-clean
+    arguments:
+      input: a.csv
+      output: b.csv
+      recipe: |
+        - cast: { id: int }
+";
+        parse_and_validate(library).expect("a good recipe argument saves");
+        let err = parse_and_validate(&library.replace("id: int", "id: integer")).unwrap_err();
+        assert!(err.1.contains("task 'clean.step': with.recipe step 1:"), "{}", err.1);
+
+        // From a library (`use:`), as saving checks it: the library merged in
+        // (`validate_imports`), then the merged spec validated.
+        let etl_library = "
+name: etl-library
+tasks: []
+templates:
+  - name: csv-clean
+    parameters: { input: '', output: '', recipe: '' }
+    tasks:
+      - name: step
+        step: csv-clean
+        with: { input: '{{ input }}', output: '{{ output }}', recipe: '{{ recipe }}' }
+";
+        let pipeline = "
+name: p
+use: [etl-library]
+tasks:
+  - name: clean
+    template: csv-clean
+    arguments: { input: a.csv, output: b.csv, recipe: '- dedup: [id]' }
+";
+        parse_and_validate(pipeline).expect("unmerged, the import is not judged yet");
+        let libs = std::collections::HashMap::from([("etl-library".to_string(), serde_yaml::from_str(etl_library).unwrap())]);
+        let merged = dagron_core::uses::merge_uses(serde_yaml::from_str(pipeline).unwrap(), &libs).unwrap();
+        let err = parse_and_validate(&serde_yaml::to_string(&merged).unwrap()).unwrap_err();
+        assert_eq!(err.0, axum::http::StatusCode::BAD_REQUEST);
+        assert!(err.1.contains("task 'clean.step': with.recipe step 1: unknown step \"dedup\""), "{}", err.1);
     }
 
     #[test]
@@ -2333,7 +2453,7 @@ pub(crate) async fn submit_yaml_keyed(
             &manual
         }
     };
-    let created = match build_dag(state, yaml, caller_params, Some(trigger)).await {
+    let created = match build_admitted(state, yaml, caller_params, Some(trigger)).await {
         Ok(dag) => dagron_core::db::create_run_claimed(
             &state.write_pool,
             &dag,
@@ -2545,7 +2665,7 @@ pub(crate) async fn submit_yaml_recorded(
     triggered_by: Option<&str>,
     trigger: &dagron_core::models::RunTrigger,
 ) -> Result<String, (StatusCode, String)> {
-    let dag = build_dag(state, yaml, caller_params, Some(trigger)).await?;
+    let dag = build_admitted(state, yaml, caller_params, Some(trigger)).await?;
     let pool = &state.write_pool;
     let created = match triggered_by {
         Some(who) => {
@@ -2573,11 +2693,62 @@ pub(crate) fn caller_identity(claims: &crate::auth::SessionClaims) -> String {
 /// (`dagron_core::envpolicy`): a run that may not use one is refused here
 /// (403), before its variables are put into anything that is stored. `None`
 /// is a run with no record, which is this installation's own.
+#[cfg(test)]
 pub(crate) async fn build_dag(
     state: &AppState,
     yaml: &str,
     caller_params: &BTreeMap<String, String>,
     trigger: Option<&dagron_core::models::RunTrigger>,
+) -> Result<dagron_core::dag::DagGraph, (StatusCode, String)> {
+    build_dag_within(state, yaml, caller_params, trigger, None).await
+}
+
+/// [`build_dag`] for a run about to be made: refused, 429, where making it
+/// now would take the installation past the runs or tasks that may be in
+/// flight ([`AppState::inflight`]), as the engine's `POST /runs` refuses it
+/// ([`dagron_core::inflight`]). What is in flight is read first, so a run at
+/// the run cap, or with no task room left, is refused before it is built,
+/// and one wider than the room is refused as it is expanded, before it is
+/// built whole. Asked of the database that is written to: a replica
+/// behind would admit a run the cap was reached before. A count that could
+/// not be made is a 500, and never an admission. No `Retry-After`, as
+/// [`create_run_refusal`]'s 429 has none.
+pub(crate) async fn build_admitted(
+    state: &AppState,
+    yaml: &str,
+    caller_params: &BTreeMap<String, String>,
+    trigger: Option<&dagron_core::models::RunTrigger>,
+) -> Result<dagron_core::dag::DagGraph, (StatusCode, String)> {
+    let room = match dagron_core::inflight::room(&state.write_pool, state.inflight).await {
+        Ok(Ok(room)) => room,
+        Ok(Err(refused)) => return Err(inflight_refused(&refused)),
+        Err(e) => {
+            tracing::error!(error = ?e, "what is in flight could not be counted");
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal server error".to_string(),
+            ));
+        }
+    };
+    let dag = build_dag_within(state, yaml, caller_params, trigger, Some(&room)).await?;
+    // The run as built, counted as the datastore will hold it. Expansion
+    // within the room counted the same rows; this is the count of record.
+    if let Some(refused) = room.admit(&dag) {
+        return Err(inflight_refused(&refused));
+    }
+    // Made within its team's cap on runs in flight (SCALE_ROADMAP 1.5), which
+    // the `create_run*` write holds it to ([`create_run_refusal`]).
+    Ok(dag.within_team_caps(state.team_caps.clone()))
+}
+
+/// [`build_dag`], expanding within `room` where one is given: a run that
+/// passes it is refused, 429, as soon as it does.
+async fn build_dag_within(
+    state: &AppState,
+    yaml: &str,
+    caller_params: &BTreeMap<String, String>,
+    trigger: Option<&dagron_core::models::RunTrigger>,
+    room: Option<&dagron_core::inflight::Room>,
 ) -> Result<dagron_core::dag::DagGraph, (StatusCode, String)> {
     // One Value parse serves both the environment-key read and the
     // `workflow_ref` check (LOW_LATENCY R-3) — previously each step re-parsed
@@ -2601,7 +2772,14 @@ pub(crate) async fn build_dag(
     let expanded = crate::expand::expand_workflow_refs(state, root, &yaml).await?;
     // The engine's own parse → expand (task_defaults, parameters, templates,
     // fan-out, submit-time `when:`) → validate pipeline.
-    let dag = dagron_core::dag::DagGraph::from_yaml_with_params(&expanded, &params).map_err(|e| {
+    let rows = room.and_then(dagron_core::inflight::Room::rows);
+    let built = dagron_core::dag::DagGraph::from_yaml_with_params_within(&expanded, &params, rows);
+    let dag = built.map_err(|e| {
+        // Past the room the in-flight task cap leaves: a capacity refusal,
+        // and the same run may be taken once some of those have finished.
+        if let Some(room) = room.filter(|_| e.is::<dagron_core::expand::PastTheRoom>()) {
+            return inflight_refused(&room.past());
+        }
         // A budget refusal is not a malformed spec, and must not read as one.
         // "invalid DAG: workflow 'x' would create 900 tasks…" tells an author to
         // go looking for a syntax error that isn't there.
@@ -2691,6 +2869,12 @@ async fn admit_environment(
         .map_err(|refused| (StatusCode::FORBIDDEN, refused.to_string()))
 }
 
+/// The 429 for a run [`dagron_core::inflight`] refused ([`build_admitted`]).
+fn inflight_refused(refused: &dagron_core::inflight::Refused) -> (StatusCode, String) {
+    tracing::info!(reason = %refused, "run refused at the in-flight cap");
+    (StatusCode::TOO_MANY_REQUESTS, refused.to_string())
+}
+
 /// The answer for a failed `dagron_core::db::create_run*` write.
 pub(crate) fn create_run_refusal(e: anyhow::Error) -> (StatusCode, String) {
     // A per-workflow concurrency cap is a capacity condition, not a failure:
@@ -2712,6 +2896,11 @@ pub(crate) fn create_run_refusal(e: anyhow::Error) -> (StatusCode, String) {
                 m.name, m.active, m.max
             ),
         );
+    }
+    // A run past its team's cap on runs in flight (SCALE_ROADMAP 1.5), which
+    // the write counted: the 429 [`build_admitted`] answers for the others.
+    if let Some(refused) = e.downcast_ref::<dagron_core::inflight::Refused>() {
+        return inflight_refused(refused);
     }
     // A run that is not trusted named what such a run may not use: the
     // caller's to know, and no fault of this service.
@@ -2861,204 +3050,6 @@ fn resubmit_parameters(
         params.retain(|name, _| !name.starts_with("env."));
     }
     Ok(params)
-}
-
-/// Submit-time preparation, run after `workflow_ref` expansion and before
-/// [`create_run`]: merge `task_defaults` into every task, build the `{{ }}`
-/// substitution scope (spec `parameters` + the declared environment's
-/// variables as `env.*` keys), evaluate parameter-time `when:` conditions
-/// (false ⇒ the task is dropped and scrubbed from dependents' `depends_on`,
-/// so they proceed on their remaining deps — skip semantics), and substitute
-/// the scope into task fields. Runtime `when:` conditions (referencing
-/// `tasks.*.output`) survive verbatim for the engine.
-pub(crate) async fn prepare_spec(
-    state: &AppState,
-    mut spec: DagSpecInput,
-) -> Result<DagSpecInput, (StatusCode, String)> {
-    // task_defaults merge (same rules as engine expand::apply_task_defaults).
-    if let Some(d) = spec.task_defaults.take() {
-        for t in spec.tasks.iter_mut() {
-            if t.max_attempts == 1 {
-                if let Some(v) = d.max_attempts {
-                    t.max_attempts = v;
-                }
-            }
-            if t.retry_delay_secs == 0 {
-                if let Some(v) = d.retry_delay_secs {
-                    t.retry_delay_secs = v;
-                }
-            }
-            if t.retry_max_delay_secs.is_none() {
-                t.retry_max_delay_secs = d.retry_max_delay_secs;
-            }
-            if t.timeout_secs.is_none() {
-                t.timeout_secs = d.timeout_secs;
-            }
-            if t.docker_image.is_none() {
-                t.docker_image = d.docker_image.clone();
-            }
-            if t.runner_class.is_none() {
-                t.runner_class = d.runner_class.clone();
-            }
-            if !d.env.is_empty() {
-                let mut env = d.env.clone();
-                env.append(&mut t.env);
-                t.env = env;
-            }
-        }
-    }
-
-    // Substitution scope: parameters + `env.NAME` variables. A declared but
-    // unknown environment is a 400 — a spec pinned to prod must not silently
-    // run without prod's variables.
-    let mut ctx = spec.parameters.clone();
-    if let Some(env_name) = &spec.environment {
-        let vars: Option<String> =
-            sqlx::query_scalar("SELECT variables FROM environments WHERE name = $1")
-                .bind(env_name)
-                .fetch_optional(&state.read_pool)
-                .await
-                .map_err(internal_msg)?;
-        let Some(vars) = vars else {
-            return Err((StatusCode::BAD_REQUEST, format!("environment '{env_name}' not found")));
-        };
-        // Malformed variables fail as loudly as an unknown environment — a spec
-        // pinned to prod must not silently run without prod's variables.
-        let vars: std::collections::BTreeMap<String, String> =
-            serde_json::from_str(&vars).map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("environment '{env_name}' has malformed variables: {e}"),
-                )
-            })?;
-        for (k, v) in vars {
-            ctx.insert(format!("env.{k}"), v);
-        }
-    }
-
-    // Parameter-time `when:`: decide task fate now; keep runtime gates.
-    let mut dropped: HashSet<String> = HashSet::new();
-    for t in spec.tasks.iter_mut() {
-        let Some(cond) = &t.when else { continue };
-        let resolved = crate::tmpl::substitute(cond, &ctx);
-        if crate::tmpl::when_output_refs(&resolved).is_empty() {
-            let keep = crate::tmpl::eval_when(&resolved).map_err(|e| {
-                (StatusCode::BAD_REQUEST, format!("task '{}' when: {e}", t.name))
-            })?;
-            if !keep {
-                dropped.insert(t.name.clone());
-            }
-            t.when = None; // consumed at submit
-        } else {
-            t.when = Some(resolved); // runtime gate, engine evaluates
-        }
-    }
-    if !dropped.is_empty() {
-        spec.tasks.retain(|t| !dropped.contains(&t.name));
-        for t in spec.tasks.iter_mut() {
-            t.depends_on.retain(|d| !dropped.contains(d));
-        }
-        // Re-validate: a surviving runtime `when` may reference a task that was
-        // just dropped (its dep got scrubbed above) — that gate could never be
-        // evaluated, so reject it at submit rather than strand the run.
-        validate_graph(&spec.name, &spec.tasks, &spec.templates, !spec.uses.is_empty())?;
-    }
-
-    // Substitute the scope into task string fields (mirror of core build_leaf
-    // coverage for the fields this path models).
-    if !ctx.is_empty() {
-        for t in spec.tasks.iter_mut() {
-            t.command = t.command.iter().map(|a| crate::tmpl::substitute(a, &ctx)).collect();
-            t.docker_image = t.docker_image.as_ref().map(|s| crate::tmpl::substitute(s, &ctx));
-            t.runner_class = t.runner_class.as_ref().map(|s| crate::tmpl::substitute(s, &ctx));
-            for e in t.env.iter_mut() {
-                e.value = crate::tmpl::substitute(&e.value, &ctx);
-            }
-            if let Some(rep) = t.repeat.as_mut() {
-                rep.until = crate::tmpl::substitute(&rep.until, &ctx);
-            }
-        }
-    }
-
-    Ok(spec)
-}
-
-/// Insert definition + run + tasks + edges, mirroring engine `db::postgres::create_run`.
-pub(crate) async fn create_run(
-    state: &AppState,
-    spec: &DagSpecInput,
-    yaml: &str,
-) -> anyhow::Result<String> {
-    let def_id = Uuid::new_v4().to_string();
-    let run_id = Uuid::new_v4().to_string();
-    let created = chrono::Utc::now();
-    let now = created.to_rfc3339();
-    // Mirrors engine create_run: persist the absolute run deadline so the
-    // engine's sweep enforces `run_timeout_secs` on UI-submitted runs too.
-    let deadline_at = spec
-        .run_timeout_secs
-        .map(|secs| (created + chrono::TimeDelta::seconds(secs.min(i64::MAX as u64) as i64)).to_rfc3339());
-
-    // in-degree per task = remaining_deps seed
-    let mut indeg: HashMap<&str, i64> = spec.tasks.iter().map(|t| (t.name.as_str(), 0)).collect();
-    for t in &spec.tasks {
-        for _dep in &t.depends_on {
-            *indeg.get_mut(t.name.as_str()).unwrap() += 1;
-        }
-    }
-
-    let mut tx = state.write_pool.begin().await?;
-    sqlx::query("INSERT INTO workflow_definitions (id, name, spec, created_at) VALUES ($1,$2,$3,$4)")
-        .bind(&def_id).bind(&spec.name).bind(yaml).bind(&now)
-        .execute(&mut *tx).await?;
-    sqlx::query("INSERT INTO workflow_runs (id, definition_id, status, created_at, deadline_at, result_from, environment) VALUES ($1,$2,'running',$3,$4,$5,$6)")
-        .bind(&run_id).bind(&def_id).bind(&now).bind(&deadline_at).bind(&spec.result_from).bind(&spec.environment)
-        .execute(&mut *tx).await?;
-
-    let mut ids: HashMap<String, String> = HashMap::new();
-    for t in &spec.tasks {
-        let task_id = Uuid::new_v4().to_string();
-        let input_json = serde_json::to_string(t)?; // matches dag::TaskSpec shape
-        let trigger_rule = t.trigger_rule.as_deref().unwrap_or("all_success");
-        // Approval gate (#19): the engine's advance_ready_tasks keys off the
-        // `is_approval` COLUMN (not the input JSON) to park a ready task in
-        // `awaiting_approval` instead of dispatching it. Engine create_run sets
-        // it; this API mirror must too, or a `type: approval` task submitted via
-        // POST /api/runs lands with is_approval=0 and the executor runs it as a
-        // command-less task ("empty command" failure). Timeout knobs pair with it.
-        let is_approval = i64::from(t.is_approval());
-        let approval_timeout = t.approval_timeout_secs.map(|s| s as i64);
-        let approval_on_timeout = t.approval_on_timeout.as_deref();
-        // Task → spec-level → 'default', mirroring engine create_run: the
-        // segmented claim path filters on this COLUMN, not the input JSON.
-        let runner_class = t
-            .runner_class
-            .as_deref()
-            .or(spec.runner_class.as_deref())
-            .unwrap_or("default");
-        sqlx::query(
-            "INSERT INTO task_runs (id, run_id, name, status, remaining_deps, input, scheduled_at, trigger_rule,
-                                    is_approval, approval_timeout_secs, approval_on_timeout, runner_class)
-             VALUES ($1,$2,$3,'pending',$4,$5,$6,$7,$8,$9,$10,$11)",
-        )
-        .bind(&task_id).bind(&run_id).bind(&t.name)
-        .bind(indeg[t.name.as_str()]).bind(&input_json).bind(&now).bind(trigger_rule)
-        .bind(is_approval).bind(approval_timeout).bind(approval_on_timeout).bind(runner_class)
-        .execute(&mut *tx).await?;
-        ids.insert(t.name.clone(), task_id);
-    }
-    for t in &spec.tasks {
-        let dependent = &ids[&t.name];
-        for dep in &t.depends_on {
-            sqlx::query("INSERT INTO task_dependencies (dependent_id, dependency_id) VALUES ($1,$2)")
-                .bind(dependent).bind(&ids[dep])
-                .execute(&mut *tx).await?;
-        }
-    }
-
-    notify_tx(&mut tx, &run_id).await?;
-    tx.commit().await?;
-    Ok(run_id)
 }
 
 // ── helpers ─────────────────────────────────────────────────────────────────

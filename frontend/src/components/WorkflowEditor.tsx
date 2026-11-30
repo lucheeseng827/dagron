@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import WorkflowLifecycle from "@/components/WorkflowLifecycle";
 import type { WorkflowState } from "@/types/dagron";
 import { useRouter } from "next/navigation";
@@ -17,17 +17,24 @@ import { applyLoopBody, loopBodyModel, readWorkflowLoop } from "@/lib/workflow-l
 import RecipeImageField from "@ee/RecipeImageField";
 import { modelToYaml, parseModel } from "@/lib/spec-model";
 import { visualSupport } from "@/lib/spec-support";
-import { STARTERS } from "@/lib/starters";
+import dynamic from "next/dynamic";
 import {
   createWorkflow,
   deleteWorkflow,
   getMe,
   getWorkflow,
+  listWorkflows,
   syncWorkflowToGit,
   updateWorkflow,
   type Me,
 } from "@/lib/dagron-api";
 import { errMsg } from "@/lib/err";
+import { shouldAutoOpenGallery } from "@/lib/gallery-prefs";
+import { applySnippet } from "@/lib/palette";
+
+// Loaded only when it is shown: the edit page never shows it, and the starter
+// specs it carries need not hold up either page's first paint.
+const StarterGallery = dynamic(() => import("@/components/StarterGallery"), { ssr: false });
 
 const SAMPLE = `name: my-workflow
 tasks:
@@ -46,6 +53,50 @@ export default function WorkflowEditor({ id }: { id?: string }) {
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [spec, setSpec] = useState(isNew ? SAMPLE : "");
+  // The example gallery opens by itself on a new workflow while the workspace
+  // has no saved workflows, or when this browser asked for it
+  // (gallery-prefs.ts): a first-time user meets the examples rather than a
+  // blank editor, and a returning one is not stopped by them each time.
+  const [gallery, setGallery] = useState(false);
+  // The search the gallery opens on, when opened from the block rail.
+  const [galleryQuery, setGalleryQuery] = useState("");
+  // Whether the spec or the name has been changed here yet (see `decide`).
+  const touched = useRef(false);
+  useEffect(() => {
+    if (spec !== SAMPLE || name !== "") touched.current = true;
+  }, [spec, name]);
+  // How many workflows are saved, which sets the gallery's default.
+  const [savedCount, setSavedCount] = useState<number | null>(null);
+  useEffect(() => {
+    if (!isNew) return;
+    let live = true;
+    const decide = (n: number) => {
+      if (!live) return;
+      setSavedCount(n);
+      // Not over work already begun: a slow answer must not cover a spec or a
+      // name the person has started on.
+      if (touched.current) return;
+      if (shouldAutoOpenGallery(n)) setGallery(true);
+    };
+    listWorkflows()
+      .then((rows) => decide(rows.length))
+      // A failed list reads as an empty workspace: the gallery offering
+      // examples is the safer mistake on a New workflow page.
+      .catch(() => decide(0));
+    return () => {
+      live = false;
+    };
+  }, [isNew]);
+  // The spec as last loaded from an example (or the blank sample): anything
+  // else in the editor is the person's own, which picking an example asks
+  // before replacing.
+  const [loadedSpec, setLoadedSpec] = useState(SAMPLE);
+  const loadSpec = (next: string) => {
+    if (spec !== loadedSpec && spec !== next && !window.confirm("Replace your changes with this example?")) return;
+    setSpec(next);
+    setLoadedSpec(next);
+    setGallery(false);
+  };
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(!isNew);
@@ -177,26 +228,42 @@ export default function WorkflowEditor({ id }: { id?: string }) {
           style={{ background: "var(--bg)", color: "var(--fg)", border: "1px solid var(--border)", borderRadius: 8, padding: "7px 10px", minWidth: 240 }}
         />
         {isNew && (
-          <select
-            aria-label="Start from an example"
-            defaultValue=""
-            onChange={(e) => {
-              const s = STARTERS.find((x) => x.id === e.target.value);
-              if (s) setSpec(s.spec);
-              e.target.selectedIndex = 0; // reset so re-picking the same example works
+          <button
+            className="dy-btn"
+            onClick={() => {
+              setGalleryQuery("");
+              setGallery(true);
             }}
-            title="Load an example workflow into the editor"
-            style={{ background: "var(--bg)", color: "var(--fg)", border: "1px solid var(--border)", borderRadius: 8, padding: "7px 10px" }}
+            title="Browse example workflows to start from"
           >
-            <option value="" disabled>
-              Start from an example…
-            </option>
-            {STARTERS.map((s) => (
-              <option key={s.id} value={s.id} title={s.description}>
-                {s.label}
-              </option>
-            ))}
-          </select>
+            Examples
+          </button>
+        )}
+        {gallery && (
+          <StarterGallery
+            onPick={(s) => loadSpec(s.spec)}
+            onBlank={() => loadSpec(SAMPLE)}
+            onClose={() => setGallery(false)}
+            autoOpenDefault={(savedCount ?? 0) === 0}
+            initialQuery={galleryQuery}
+            allowWorkflows={isNew}
+            onAddBlock={(block) => {
+              // Into what the canvas is editing, as the rail's insert does:
+              // the loop's body when the workflow repeats, else the workflow.
+              const editing = wfLoop && parsed.model ? modelToYaml(loopBodyModel(parsed.model, wfLoop)) : spec;
+              const added = applySnippet(editing, block);
+              if (added.spec === undefined) return added.error;
+              if (wfLoop) {
+                const body = parseModel(added.spec).model;
+                if (!body) return "the block could not be added to the loop's body";
+                setSpec(modelToYaml(applyLoopBody(wfLoop, body)));
+              } else {
+                setSpec(added.spec);
+              }
+              setGallery(false);
+              return undefined;
+            }}
+          />
         )}
         <div className="dy-seg" style={{ display: "flex", gap: 4, background: "var(--panel)", border: "1px solid var(--border)", borderRadius: 8, padding: 3 }}>
           {(["visual", "yaml"] as const).map((v) => {
@@ -293,6 +360,10 @@ export default function WorkflowEditor({ id }: { id?: string }) {
             model={wfLoop ? loopBodyModel(parsed.model, wfLoop) : parsed.model}
             onChange={(m) => setSpec(modelToYaml(wfLoop ? applyLoopBody(wfLoop, m) : m))}
             imageField={(ctx) => <RecipeImageField {...ctx} />}
+            onBrowse={(q) => {
+              setGalleryQuery(q);
+              setGallery(true);
+            }}
           />
         ) : (
           <div style={{ padding: 16, color: "var(--red)" }}>

@@ -1075,7 +1075,7 @@ async fn a_minted_credential_has_a_row_and_its_revoke_marks_it() {
         permissions: None,
         forge_token_id: None,
     };
-    assert_eq!(rows().await, [row.clone()]);
+    assert_eq!(rows().await, std::slice::from_ref(&row));
     assert!(!format!("{row:?}").contains(MINTED), "never the credential");
 
     // A refusal mints nothing, and writes no row.

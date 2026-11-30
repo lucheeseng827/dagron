@@ -121,9 +121,9 @@ fn with_gates(
         gates.push(gate);
     }
     spec.tasks.extend(gates);
-    let mut graph = DagGraph::from_spec(spec)?;
-    graph.parameters = dag.parameters.clone();
-    Ok(graph)
+    // The same run's graph: its parameters, and the team caps it is made
+    // within, are carried over.
+    dag.rebuilt(spec)
 }
 
 #[cfg(test)]
@@ -184,5 +184,25 @@ mod tests {
             .as_deref()
             .unwrap()
             .starts_with("A run, which is agent"));
+    }
+
+    /// A gated graph is the same run's: made within the team caps, and with
+    /// the parameters, that the graph it was made from was given.
+    #[test]
+    fn a_gated_graph_keeps_what_its_run_was_given() {
+        let caps = std::sync::Arc::new(crate::inflight::TeamCaps::parse("*:2").unwrap());
+        let overrides = [("stage".to_string(), "prod".to_string())].into();
+        let graph = DagGraph::from_yaml_with_params(
+            "name: ci\nparameters: { stage: dev }\ntasks:\n  \
+             - { name: deploy, command: [\"true\"], environment: prod }\n",
+            &overrides,
+        )
+        .unwrap()
+        .within_team_caps(caps);
+        let asked = vec![(0, "prod".to_string(), vec!["group:release".to_string()])];
+        let gated = with_gates(&graph, &asked, "untrusted", None).unwrap();
+        assert_eq!(gated.team_cap(), Some(2));
+        assert_eq!(gated.parameters, graph.parameters);
+        assert_eq!(gated.parameters["stage"], "prod");
     }
 }

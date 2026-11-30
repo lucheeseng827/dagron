@@ -180,7 +180,7 @@ mod tests {
         write(&tmp, "notes.txt", "not yaml");
 
         // Directory walk finds exactly the two visible YAML files.
-        let files = collect_yaml_files(&[tmp.clone()]).unwrap();
+        let files = collect_yaml_files(std::slice::from_ref(&tmp)).unwrap();
         assert_eq!(files, {
             let mut v = vec![good.clone(), bad.clone()];
             v.sort();

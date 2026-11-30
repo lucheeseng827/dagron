@@ -628,6 +628,9 @@ pub async fn build(kind: &str, file_path: &str) -> Result<Box<dyn WorkflowSource
 }
 
 #[cfg(test)]
+// `mqtt::test_support::env_lock` is held across awaits on purpose: no other
+// test sets the MQTT_* variables while one of these reads them.
+#[allow(clippy::await_holding_lock)]
 mod tests {
     use super::*;
     use std::time::Duration;

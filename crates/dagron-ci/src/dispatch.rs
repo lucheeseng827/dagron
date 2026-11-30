@@ -6775,7 +6775,11 @@ pub(crate) mod tests {
     /// A limit of one run at once for each caller, which keeps what it was
     /// asked with.
     #[derive(Default)]
-    struct OnePerCaller(std::sync::Mutex<Vec<(u64, u64, Option<String>, String)>>);
+    struct OnePerCaller(std::sync::Mutex<Vec<Asked>>);
+
+    /// What one admission was asked with: the runs active, the caller's own,
+    /// the caller, and its trust.
+    type Asked = (u64, u64, Option<String>, String);
 
     impl Admission for OnePerCaller {
         fn admit(&self, _active: u64) -> Result<(), String> {

@@ -39,6 +39,16 @@ pub struct TaskSpec {
     ///     trigger unable to tell one conversation from another.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub arguments: BTreeMap<String, String>,
+    /// A step dagron knows (`csv-clean`, or `csv-clean@1` to pin what `with:`
+    /// means) that this leaf runs: the step supplies the command and the
+    /// image, and [`TaskSpec::with`] configures it. See [`crate::steps`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
+    /// A step task's configuration, as structure: checked by the step's own
+    /// rules at expansion and handed to its process as JSON in
+    /// [`crate::steps::WITH_ENV`]. Never on a stored leaf.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with: Option<serde_json::Value>,
     /// Fan-out: expand the call once per item. `{{ item }}` (and `{{ item.key }}`
     /// for object items) substitutes within the expansion — the map/`withItems`
     /// pattern.
@@ -127,6 +137,13 @@ pub struct TaskSpec {
     /// [`WaitSpec`]. Required for (and only valid on) a `type: wait` task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<WaitSpec>,
+    /// For a `type: agent` task: the conversation to message and wait on
+    /// ([`AgentCall`]). The engine appends the message to the agent's
+    /// conversation and parks the task, with no worker slot held, until the
+    /// agent's handler answers that message's turn; its answer is the task's
+    /// output. Required for (and only valid on) a `type: agent` task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentCall>,
     /// For a `type: approval` task: seconds to wait before the timeout default is
     /// applied. `None` = wait indefinitely for a human.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -740,6 +757,40 @@ pub struct WaitSpec {
     pub dataset: Option<String>,
 }
 
+/// `agent:` — what a `type: agent` task asks of an agent: a message to the
+/// conversation `key` names, made for it where the agent has none of that key
+/// (`dagron_core::conversation`). The message is the payload the handler is
+/// given, as written, with `{{ params.* }}` and `{{ item }}` resolved in its
+/// strings; the handler's return value for its turn is the task's output, and
+/// a handler that raised fails the task with why.
+///
+/// A conversation is served by a worker over the runner protocol, which the
+/// Postgres build has: an engine on SQLite fails the task, saying so.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentCall {
+    /// The agent: `[a-z0-9_-]`, at most 58.
+    pub name: String,
+    /// The conversation's key: the same key, the same conversation, so a
+    /// workflow run after run can keep talking to one. Without one, each
+    /// attempt of the task starts a conversation of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// The message: any JSON, at most the inbox's 64 KiB.
+    pub message: serde_json::Value,
+}
+
+impl AgentCall {
+    /// `{{ … }}` resolved in the key and in every string of the message.
+    pub fn substituted(&self, ctx: &BTreeMap<String, String>) -> AgentCall {
+        AgentCall {
+            name: self.name.clone(),
+            key: self.key.as_deref().map(|k| crate::expand::substitute(k, ctx)),
+            message: crate::expand::substitute_json(&self.message, ctx),
+        }
+    }
+}
+
 /// `cache:` — result memoization for a task (fast-win #22). A successful run
 /// records its output under `(workflow, task, key)`; a later task with the same
 /// resolved `key` reuses that output and does not execute. `key` is a template
@@ -1019,7 +1070,7 @@ pub const HOOK_KINDS: &[&str] = &["on_exit", "on_failure"];
 /// `approval` is a human approval gate (#19); `workflow` triggers a registered
 /// sub-workflow and waits for it (#23); `wait` is a deferrable time sensor that
 /// parks with no worker until a deadline (#27).
-pub const TASK_KINDS: &[&str] = &["task", "approval", "workflow", "wait"];
+pub const TASK_KINDS: &[&str] = &["task", "approval", "workflow", "wait", "agent"];
 
 /// Valid `approval_on_timeout:` values.
 pub const APPROVAL_TIMEOUT_ACTIONS: &[&str] = &["approve", "reject"];
@@ -1115,6 +1166,16 @@ impl TaskSpec {
     /// Whether this task is a `type: wait` deferrable time sensor (#27).
     pub fn is_wait(&self) -> bool {
         self.task_type.as_deref() == Some("wait")
+    }
+    /// Whether this task is a `type: agent` message to a conversation.
+    pub fn is_agent(&self) -> bool {
+        self.task_type.as_deref() == Some("agent")
+    }
+    /// Whether the engine itself does this task, with no command and no
+    /// container: an approval, a sub-workflow trigger, a wait sensor, a
+    /// message to an agent.
+    pub fn runs_no_command(&self) -> bool {
+        self.is_approval() || self.is_workflow() || self.is_wait() || self.is_agent()
     }
 }
 
@@ -1511,6 +1572,14 @@ pub struct DagSpec {
     /// `[A-Za-z0-9_.-]`, ≤64 chars.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    /// The team a run of this workflow is counted against where the
+    /// installation caps each team's runs in flight
+    /// (`MAX_INFLIGHT_RUNS_PER_TEAM`, SCALE_ROADMAP 1.5): a label for fairness
+    /// between teams that share one installation, not a permission, as any
+    /// workflow may name any team. A tag's charset and length; `{{ param }}`
+    /// templates are filled as the run is made. Unset is [`DEFAULT_TEAM`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<String>,
     /// Run-level wall-clock budget in seconds. When the run has been `running` longer than
     /// this, the engine's deadline sweep marks it `failed` and cancels its
     /// remaining tasks. `None` = no run-level deadline (per-task `timeout_secs`
@@ -1742,7 +1811,16 @@ pub struct GitNotify {
     pub description: Option<String>,
 }
 
+/// The team of a run whose workflow names none ([`DagSpec::team`]).
+pub const DEFAULT_TEAM: &str = "default";
+
 impl DagSpec {
+    /// The team a run of this spec is counted against: the one it names, or
+    /// [`DEFAULT_TEAM`].
+    pub fn team(&self) -> &str {
+        self.team.as_deref().unwrap_or(DEFAULT_TEAM)
+    }
+
     /// Check `param_schema` against the current `parameters`. A malformed rule is
     /// an ordinary error; a value that breaks a rule is a typed
     /// [`crate::models::ParameterInvalid`]. `enforce_required` is true only when
@@ -1790,6 +1868,13 @@ pub struct DagGraph {
     /// `notify.git`'s `sha: "{{ commit_sha }}"` is read when the run ends.
     /// Empty for a graph built by [`Self::from_spec`].
     pub parameters: BTreeMap<String, String>,
+    /// The caps on each team's runs in flight the run is made within
+    /// (`MAX_INFLIGHT_RUNS_PER_TEAM`, SCALE_ROADMAP 1.5), where the door that
+    /// admits it gave them ([`Self::within_team_caps`]). Asked in the
+    /// transaction that writes the run, of the team it is written with, as
+    /// `max_active_runs` is: concurrent submits of one team cannot then each
+    /// count a place free and all take it. `None` for no team's cap.
+    team_caps: Option<std::sync::Arc<crate::inflight::TeamCaps>>,
     graph: DiGraph<String, ()>,
     node_index: HashMap<String, petgraph::graph::NodeIndex>,
 }
@@ -1800,13 +1885,23 @@ impl DagGraph {
     /// and validate the graph. This is the single entry point every submit path
     /// uses, so sub-workflow support is uniform across the API, cron, and ingest.
     pub fn from_yaml(yaml: &str) -> Result<Self> {
-        let spec: DagSpec = serde_yaml::from_str(yaml.strip_prefix('\u{FEFF}').unwrap_or(yaml))?;
+        Self::from_yaml_within(yaml, None)
+    }
+
+    /// [`from_yaml`](Self::from_yaml), its expansion stopped with
+    /// [`crate::expand::PastTheRoom`] as soon as its task rows pass `room`,
+    /// where one is given: the room `MAX_INFLIGHT_TASKS` leaves
+    /// ([`crate::inflight::Room::rows`]).
+    pub fn from_yaml_within(yaml: &str, room: Option<usize>) -> Result<Self> {
+        // A UTF-8 byte-order mark (a Windows editor's) is not part of the first key.
+        let yaml = yaml.strip_prefix('\u{FEFF}').unwrap_or(yaml);
+        let spec: DagSpec = serde_yaml::from_str(yaml)?;
         // Authoring path: no run is being triggered, so `required` is not
         // enforced, but a rule that is malformed or contradicts its own default
         // is still an error.
         spec.check_params(false)?;
         let parameters = spec.parameters.clone();
-        let spec = crate::expand::expand(spec)?;
+        let spec = crate::expand::expand_within(spec, room)?;
         Ok(Self {
             parameters,
             ..Self::from_spec(spec)?
@@ -1824,7 +1919,18 @@ impl DagGraph {
         yaml: &str,
         overrides: &BTreeMap<String, String>,
     ) -> Result<Self> {
-        let mut spec: DagSpec = serde_yaml::from_str(yaml.strip_prefix('\u{FEFF}').unwrap_or(yaml))?;
+        Self::from_yaml_with_params_within(yaml, overrides, None)
+    }
+
+    /// [`from_yaml_with_params`](Self::from_yaml_with_params) within `room`,
+    /// as [`from_yaml_within`](Self::from_yaml_within) is.
+    pub fn from_yaml_with_params_within(
+        yaml: &str,
+        overrides: &BTreeMap<String, String>,
+        room: Option<usize>,
+    ) -> Result<Self> {
+        let yaml = yaml.strip_prefix('\u{FEFF}').unwrap_or(yaml);
+        let mut spec: DagSpec = serde_yaml::from_str(yaml)?;
         for (k, v) in overrides {
             spec.parameters.insert(k.clone(), v.clone());
         }
@@ -1832,7 +1938,7 @@ impl DagGraph {
         // into task fields, so a refused value never reaches a command line.
         spec.check_params(true)?;
         let parameters = spec.parameters.clone();
-        let spec = crate::expand::expand(spec)?;
+        let spec = crate::expand::expand_within(spec, room)?;
         Ok(Self {
             parameters,
             ..Self::from_spec(spec)?
@@ -2087,6 +2193,20 @@ impl DagGraph {
             validate_tag(tag)
                 .map_err(|e| anyhow::anyhow!("invalid tag in DAG '{}': {e}", spec.name))?;
         }
+        if let Some(team) = &spec.team {
+            if team.contains("{{") {
+                bail!(
+                    "team '{team}' in DAG '{}' references a parameter that has no value",
+                    spec.name
+                );
+            }
+            validate_tag(team).map_err(|_| {
+                anyhow::anyhow!(
+                    "invalid team '{team}' in DAG '{}': 1-64 characters of [A-Za-z0-9_.-]",
+                    spec.name
+                )
+            })?;
+        }
 
         // Dataset triggers (`on_datasets:`): valid, deduplicated URIs, and a
         // well-formed `datasets_mode` when one is given.
@@ -2305,6 +2425,58 @@ impl DagGraph {
                     task.name, spec.name
                 );
             }
+            // A message to an agent: needs its `agent:` call, has no command,
+            // can't double as a hook, and is answered once (no `repeat:`).
+            // `agent:` is only for a type: agent task.
+            if task.is_agent() {
+                let Some(call) = &task.agent else {
+                    bail!("task '{}' is type: agent but has no `agent:` block in DAG '{}'", task.name, spec.name);
+                };
+                crate::conversation::check_agent(&call.name)
+                    .map_err(|e| anyhow::anyhow!("task '{}' in DAG '{}': agent.name: {e}", task.name, spec.name))?;
+                if let Some(key) = &call.key {
+                    // Checked after expansion, which has substituted every
+                    // template it could: one left names a parameter with no
+                    // value, and taken as written it would send every run's
+                    // message to one conversation of that literal key. As
+                    // `concurrency_key` and `team` are refused.
+                    if key.contains("{{") {
+                        bail!(
+                            "task '{}' in DAG '{}': agent.key '{key}' references a parameter that has no value",
+                            task.name,
+                            spec.name
+                        );
+                    }
+                    crate::conversation::check_key("agent.key", key)
+                        .map_err(|e| anyhow::anyhow!("task '{}' in DAG '{}': {e}", task.name, spec.name))?;
+                }
+                if serde_json::to_string(&call.message).map(|m| m.len()).unwrap_or(usize::MAX)
+                    > crate::conversation::PAYLOAD_MAX_BYTES
+                {
+                    bail!(
+                        "task '{}' in DAG '{}': agent.message is over the inbox's {} bytes",
+                        task.name,
+                        spec.name,
+                        crate::conversation::PAYLOAD_MAX_BYTES
+                    );
+                }
+                if !task.command.is_empty() {
+                    bail!("task '{}' (type: agent) must not set a command in DAG '{}'", task.name, spec.name);
+                }
+                if task.hook.is_some() {
+                    bail!("task '{}' cannot be both a message to an agent and a hook in DAG '{}'", task.name, spec.name);
+                }
+                if task.repeat.is_some() {
+                    bail!(
+                        "task '{}' (type: agent) cannot `repeat:` in DAG '{}': a message is answered once; \
+                         a loop over a conversation is the handler's",
+                        task.name,
+                        spec.name
+                    );
+                }
+            } else if task.agent.is_some() {
+                bail!("task '{}' sets `agent:` but is not `type: agent` in DAG '{}'", task.name, spec.name);
+            }
             // Deferrable wait sensor (#27): needs exactly one of wait.for /
             // wait.until / wait.url / wait.dataset, no command, no hook.
             // `wait:` is only for a type: wait task.
@@ -2367,7 +2539,7 @@ impl DagGraph {
             // sub-workflow trigger and a wait sensor run none, so one there
             // would be a volume nobody ever mounts.
             if let Some(ws) = &task.workspace {
-                if task.is_approval() || task.is_workflow() || task.is_wait() {
+                if task.runs_no_command() {
                     bail!(
                         "task '{}' (type: {}) cannot have a `workspace:` in DAG '{}' — only command tasks run in one",
                         task.name,
@@ -2381,7 +2553,7 @@ impl DagGraph {
             // What a task may spend of a token budget is a command's: the
             // turns of a `type: workflow` reserve their own.
             if let Some(tokens) = task.tokens {
-                if task.is_approval() || task.is_workflow() || task.is_wait() {
+                if task.runs_no_command() {
                     bail!(
                         "task '{}' (type: {}) cannot have `tokens:` in DAG '{}' — only command tasks spend them",
                         task.name,
@@ -2406,7 +2578,7 @@ impl DagGraph {
                 }
             }
             // The artifact API is a command's to use, likewise.
-            if task.artifact_api && (task.is_approval() || task.is_workflow() || task.is_wait()) {
+            if task.artifact_api && (task.runs_no_command()) {
                 bail!(
                     "task '{}' (type: {}) cannot have `artifact_api:` in DAG '{}' — only command tasks are given it",
                     task.name,
@@ -2416,7 +2588,7 @@ impl DagGraph {
             }
             // An identity is a command's to use, likewise.
             if let Some(identity) = &task.identity {
-                if task.is_approval() || task.is_workflow() || task.is_wait() {
+                if task.runs_no_command() {
                     bail!(
                         "task '{}' (type: {}) cannot have an `identity:` in DAG '{}' — only command tasks are given one",
                         task.name,
@@ -2431,7 +2603,7 @@ impl DagGraph {
             // A forge token is for the repository of the task's checkout:
             // a command's, with one.
             if let Some(token) = &task.forge_token {
-                if task.is_approval() || task.is_workflow() || task.is_wait() {
+                if task.runs_no_command() {
                     bail!(
                         "task '{}' (type: {}) cannot have a `forge_token:` in DAG '{}' — only command tasks are given one",
                         task.name,
@@ -2457,7 +2629,7 @@ impl DagGraph {
             }
             // A service is beside a command while it runs, likewise.
             if !task.services.is_empty() {
-                if task.is_approval() || task.is_workflow() || task.is_wait() {
+                if task.runs_no_command() {
                     bail!(
                         "task '{}' (type: {}) cannot have `services:` in DAG '{}' — only command tasks run beside one",
                         task.name,
@@ -2472,7 +2644,7 @@ impl DagGraph {
             // The daemon is a service of the task's, likewise, and the
             // engine adds it to those the task names.
             if task.docker_daemon {
-                if task.is_approval() || task.is_workflow() || task.is_wait() {
+                if task.runs_no_command() {
                     bail!(
                         "task '{}' (type: {}) cannot have `docker_daemon:` in DAG '{}' — only command tasks run beside one",
                         task.name,
@@ -2499,7 +2671,7 @@ impl DagGraph {
                 }
             }
             // Privilege is a container's, and a command task's alone.
-            if task.privileged && (task.is_approval() || task.is_workflow() || task.is_wait()) {
+            if task.privileged && (task.runs_no_command()) {
                 bail!(
                     "task '{}' (type: {}) cannot have `privileged:` in DAG '{}' — only command tasks run in a container of their own",
                     task.name,
@@ -2510,7 +2682,7 @@ impl DagGraph {
             // A variable is a command's, likewise, and what it reads is a
             // task this one waits for.
             if !task.env_from.is_empty() {
-                if task.is_approval() || task.is_workflow() || task.is_wait() {
+                if task.runs_no_command() {
                     bail!(
                         "task '{}' (type: {}) cannot have `env_from:` in DAG '{}' — only command tasks have variables",
                         task.name,
@@ -2527,7 +2699,7 @@ impl DagGraph {
                 }
             }
             if !task.produces.is_empty() {
-                if task.is_approval() || task.is_workflow() || task.is_wait() {
+                if task.runs_no_command() {
                     bail!(
                         "task '{}' (type: {}) cannot declare `produces:` in DAG '{}' — only command tasks record dataset updates",
                         task.name,
@@ -2617,9 +2789,9 @@ impl DagGraph {
                 // commandless kinds (sub-workflow trigger, wait sensor) resolve
                 // through reconcile sweeps instead and have no meaning per-rank.
                 // They are exempt from the command check, so reject them here.
-                if task.is_workflow() || task.is_wait() {
+                if task.is_workflow() || task.is_wait() || task.is_agent() {
                     bail!(
-                        "task '{}' cannot combine `gang` with a sub-workflow trigger or wait sensor in DAG '{}'",
+                        "task '{}' cannot combine `gang` with a sub-workflow trigger, wait sensor or agent message in DAG '{}'",
                         task.name,
                         spec.name
                     );
@@ -2893,7 +3065,7 @@ impl DagGraph {
             // A command is required for an ordinary task; an approval gate (waits
             // for a human), a sub-workflow trigger (runs a child workflow, #23),
             // and a wait sensor (defers on a timer, #27) have none, so they are exempt.
-            if task.command.is_empty() && !task.is_approval() && !task.is_workflow() && !task.is_wait() {
+            if task.command.is_empty() && !task.runs_no_command() {
                 bail!(
                     "task '{}' has no command in DAG '{}' (a leaf task needs a command)",
                     task.name,
@@ -3016,9 +3188,34 @@ impl DagGraph {
         Ok(Self {
             spec,
             parameters: BTreeMap::new(),
+            team_caps: None,
             graph,
             node_index,
         })
+    }
+
+    /// This graph's run made of `spec` instead: built and checked anew
+    /// ([`Self::from_spec`]), with the parameters and the team caps this one
+    /// carries, which a graph built from a spec alone has none of.
+    pub fn rebuilt(&self, spec: DagSpec) -> Result<Self> {
+        Ok(Self {
+            parameters: self.parameters.clone(),
+            team_caps: self.team_caps.clone(),
+            ..Self::from_spec(spec)?
+        })
+    }
+
+    /// This graph, to be made within `caps`, which the transaction that
+    /// writes its run holds it to (see the field).
+    pub fn within_team_caps(mut self, caps: std::sync::Arc<crate::inflight::TeamCaps>) -> Self {
+        self.team_caps = Some(caps);
+        self
+    }
+
+    /// How many runs of its team may be in flight for its run to be made:
+    /// `None` where no cap it was given names the team.
+    pub fn team_cap(&self) -> Option<i64> {
+        self.team_caps.as_ref()?.cap(self.spec.team())
     }
 
     /// Number of incoming edges (direct dependencies) for a task.
@@ -3114,12 +3311,24 @@ mod tests {
         let plain = serde_json::to_value(g.task_spec("plain").unwrap()).unwrap();
         assert!(plain.get("services").is_none());
 
+        // A service's variable may be a secret, kept by its name as a task's
+        // is, and resolved at dispatch.
+        let secret = DagGraph::from_yaml(&y(
+            "  - name: t\n    command: [\"x\"]\n    services: [{ name: pg, image: x, env: [{ name: POSTGRES_PASSWORD, value_from: { secret: db-pw } }] }]\n",
+        ))
+        .unwrap();
+        let var = &secret.task_spec("t").unwrap().services[0].env[0];
+        assert_eq!(
+            var.value_from.as_ref().map(|s| s.secret.as_str()),
+            Some("db-pw")
+        );
+        assert!(var.value.is_empty(), "the value is never in the spec");
+
         for (task, why) in [
             ("    command: [\"x\"]\n    services: [{ name: Pg, image: x }]\n", "not a service's name"),
             ("    command: [\"x\"]\n    services: [{ name: pg, image: \"{{ nope }}\" }]\n", "a parameter the run does not have"),
             ("    command: [\"x\"]\n    services: [{ name: pg, image: x }, { name: pg, image: y }]\n", "two are named 'pg'"),
             ("    command: [\"x\"]\n    services: [{ name: pg, image: x, ports: [5432] }]\n", "unknown field `ports`"),
-            ("    command: [\"x\"]\n    services: [{ name: pg, image: x, env: [{ name: P, value_from: { secret: S } }] }]\n", "no secret is given to a service"),
             ("    type: approval\n    services: [{ name: pg, image: x }]\n", "only command tasks"),
             ("    type: wait\n    wait: { for: 10s }\n    services: [{ name: pg, image: x }]\n", "only command tasks"),
         ] {
@@ -3196,17 +3405,33 @@ mod tests {
     /// of the first key.
     #[test]
     fn a_bom_prefixed_workflow_parses() {
-        let g = DagGraph::from_yaml(
-            "\u{FEFF}name: w\ntasks:\n  - { name: a, command: [\"x\"] }\n",
-        )
-        .expect("a BOM-prefixed workflow parses");
+        let g = DagGraph::from_yaml("\u{FEFF}name: w\ntasks:\n  - { name: a, command: [\"x\"] }\n")
+            .expect("a BOM-prefixed workflow parses");
         assert_eq!(g.spec.name, "w");
     }
 
+    /// A fan-out counted at run time inside a template reads its sibling by
+    /// the sibling's expanded name, as `depends_on`, `when` and `env_from` do:
+    /// left as authored, the fan-out named a task the run does not have.
     #[test]
+    fn a_template_s_runtime_fan_out_follows_its_renamed_producer() {
+        let g = DagGraph::from_yaml(
+            "name: w\ntemplates:\n  - name: stage\n    tasks:\n      - { name: list, command: [\"ls\"] }\n      \
+             - name: each\n        command: [\"echo\", \"{{ item }}\"]\n        depends_on: [list]\n        \
+             with_output_of: list\n\
+             tasks:\n  - { name: dev, template: stage }\n",
+        )
+        .expect("a template's runtime fan-out expands and passes the submit check");
+        assert_eq!(
+            g.task_spec("dev.each").unwrap().with_output_of.as_deref(),
+            Some("dev.list")
+        );
+    }
+
     /// `env_from:` is kept on a command task as it is written, names a task
     /// the task depends on, follows that task where a template renames it,
     /// and is refused where it could not be given.
+    #[test]
     fn a_task_s_env_from_names_what_it_reads_of_a_task_it_depends_on() {
         let g = DagGraph::from_yaml(
             "name: w\ntasks:\n  - { name: build, command: [\"x\"] }\n  - name: use\n    command: [\"y\"]\n    \
@@ -3488,6 +3713,27 @@ tasks:
         assert!(err.contains("reserved"), "spec-level 'other' rejected: {err}");
     }
 
+    /// A run's team is the one its workflow names, filled from its
+    /// parameters, or `default`; a name that is not a team's is refused.
+    #[test]
+    fn a_run_s_team_is_its_workflow_s() {
+        let y = |head: &str| format!("name: w\n{head}tasks:\n  - {{ name: a, command: [\"true\"] }}\n");
+        assert_eq!(DagGraph::from_yaml(&y("")).unwrap().spec.team(), DEFAULT_TEAM);
+        assert_eq!(DagGraph::from_yaml(&y("team: data\n")).unwrap().spec.team(), "data");
+        let shared = y("parameters: { owner: data }\nteam: \"{{ owner }}\"\n");
+        assert_eq!(DagGraph::from_yaml(&shared).unwrap().spec.team(), "data");
+        let ml = BTreeMap::from([("owner".to_string(), "ml".to_string())]);
+        assert_eq!(
+            DagGraph::from_yaml_with_params(&shared, &ml).unwrap().spec.team(),
+            "ml",
+            "the run's own parameters"
+        );
+        for bad in ["team: \"a b\"\n", "team: \"\"\n", "team: \"{{ nobody }}\"\n"] {
+            let err = DagGraph::from_yaml(&y(bad)).err().unwrap().to_string();
+            assert!(err.contains("team"), "{bad}: {err}");
+        }
+    }
+
     #[test]
     fn workflow_tags_parse_and_validate() {
         // Valid tags round-trip onto the spec.
@@ -3550,6 +3796,52 @@ tasks:
         .expect("a trigger with a command must be rejected")
         .to_string();
         assert!(err.contains("command"), "trigger command rejected: {err}");
+    }
+
+    #[test]
+    fn a_message_to_an_agent_is_validated_and_templated() {
+        let yaml = "name: p\nparameters: { ticket: T-1 }\ntasks:\n  - name: ask\n    type: agent\n    \
+                    agent: { name: triage, key: \"t-{{ ticket }}\", message: { ticket: \"{{ ticket }}\", n: 2, tags: [\"{{ ticket }}\"] } }\n";
+        let dag = DagGraph::from_yaml(yaml).unwrap();
+        let task = &dag.spec.tasks[0];
+        assert!(task.is_agent() && task.runs_no_command());
+        let call = task.agent.as_ref().unwrap();
+        assert_eq!(call.key.as_deref(), Some("t-T-1"), "the key is templated");
+        assert_eq!(call.message, serde_json::json!({"ticket": "T-1", "n": 2, "tags": ["T-1"]}), "and every string of the message");
+
+        let refused = |yaml: &str| DagGraph::from_yaml(yaml).err().expect("refused").to_string();
+        let err = refused("name: p\ntasks:\n  - { name: a, type: agent }\n");
+        assert!(err.contains("no `agent:` block"), "{err}");
+        let err = refused("name: p\ntasks:\n  - { name: a, command: [\"true\"], agent: { name: t, message: hi } }\n");
+        assert!(err.contains("is not `type: agent`"), "{err}");
+        let err = refused("name: p\ntasks:\n  - { name: a, type: agent, command: [\"true\"], agent: { name: t, message: hi } }\n");
+        assert!(err.contains("cannot set a `command`"), "{err}");
+        let err = refused("name: p\ntasks:\n  - { name: a, type: agent, agent: { name: Triage, message: hi } }\n");
+        assert!(err.contains("agent.name"), "{err}");
+        let err = refused(
+            "name: p\ntasks:\n  - { name: a, type: agent, agent: { name: t, message: hi }, repeat: { until: \"{{ output }} == x\", max_iterations: 2 } }\n",
+        );
+        assert!(err.contains("cannot `repeat:`"), "{err}");
+        let err = refused("name: p\ntasks:\n  - { name: a, type: agent, agent: { name: t, message: hi, model: x } }\n");
+        assert!(err.contains("unknown field `model`"), "{err}");
+        let err = refused("name: p\ntasks:\n  - { name: a, type: agent, agent: { name: t } }\n");
+        assert!(err.contains("message"), "a message is required: {err}");
+
+        // A key whose template names no value is refused, not taken as
+        // written: every run would share the conversation of that literal key.
+        let err = refused(
+            "name: p\nparameters: { ticket: T-1 }\ntasks:\n  - { name: a, type: agent, agent: { name: t, key: \"t-{{ tiket }}\", message: hi } }\n",
+        );
+        assert!(err.contains("agent.key 't-{{ tiket }}' references a parameter that has no value"), "{err}");
+        let err = refused("name: p\ntasks:\n  - { name: a, type: agent, agent: { name: t, key: \"{{ item }}\", message: hi } }\n");
+        assert!(err.contains("agent.key"), "no fan-out, no item: {err}");
+        // A fan-out's item is a value: each instance has its own key.
+        let dag = DagGraph::from_yaml(
+            "name: p\ntasks:\n  - { name: a, type: agent, with_items: [x, y], agent: { name: t, key: \"k-{{ item }}\", message: hi } }\n",
+        )
+        .unwrap();
+        let keys: Vec<_> = dag.spec.tasks.iter().filter_map(|t| t.agent.as_ref()?.key.clone()).collect();
+        assert_eq!(keys, ["k-x", "k-y"]);
     }
 
     #[test]
@@ -4386,14 +4678,14 @@ tasks:
         let g = DagGraph::from_yaml(yaml).expect("example must validate");
         let review = g.task_spec("review").unwrap();
         assert!(review.is_approval());
-        assert_eq!(review.approval_show, vec!["plan/plan.txt".to_string()]);
+        assert_eq!(review.approval_show, vec!["plan/tfgraph.json".to_string()]);
         assert!(
             review.approval_message.as_deref().unwrap().contains("staging"),
             "workflow parameters are substituted into the message: {:?}",
             review.approval_message
         );
         assert_eq!(review.approval_on_timeout.as_deref(), Some("reject"));
-        assert_eq!(review.binds, vec!["plan/tfplan".to_string(), "plan/plan.txt".to_string()]);
+        assert_eq!(review.binds, vec!["plan/tfplan.sha256".to_string(), "plan/tfgraph.json".to_string()]);
         assert_eq!(g.spec.concurrency_key.as_deref(), Some("./infra:staging"));
         // `plan`'s stdout is the full log, so the gate keys on the marker task.
         assert_eq!(review.depends_on, vec!["plan_result".to_string()]);
@@ -4417,7 +4709,7 @@ tasks:
         let review = g.task_spec("review").unwrap();
         assert!(review.is_approval());
         assert_eq!(review.depends_on, vec!["plan_result".to_string()]);
-        assert_eq!(review.binds, vec!["plan/tfplan".to_string(), "plan/plan.txt".to_string()]);
+        assert_eq!(review.binds, vec!["plan/tfplan.sha256".to_string(), "plan/tfgraph.json".to_string()]);
         assert!(review.approval_message.as_deref().unwrap().starts_with("DESTROY"));
         assert!(trigger(yaml, &[("environment", "prd")]).is_err());
     }
@@ -4463,6 +4755,85 @@ tasks:
                 }
             }
         }
+    }
+
+    /// A Terraform run's values reach no log and no artifact. A saved plan holds every
+    /// value in the clear, and so does its text and a preview's JSON; an artifact is read
+    /// by anyone signed in, and a run's log by anyone who can see the run. So no example
+    /// writes a saved plan (`-out=`), its text (`show -no-color`) or a preview's JSON
+    /// under `$A` (`$DAGRON_ARTIFACTS`), and every `plan` sends its text to /dev/null. The
+    /// private plan's path is absolute, so `terraform -chdir` and the shell agree on it.
+    #[test]
+    fn examples_keep_a_terraform_runs_values_out_of_logs_and_artifacts() {
+        let mut found = Vec::new();
+        for (file, yaml) in [
+            ("plan_review_apply", include_str!("../../../examples/terraform/plan_review_apply.yaml")),
+            ("plan_destroy_review", include_str!("../../../examples/terraform/plan_destroy_review.yaml")),
+            ("promote_environments", include_str!("../../../examples/terraform/promote_environments.yaml")),
+            ("lifecycle", include_str!("../../../examples/terraform/lifecycle.yaml")),
+            ("pr_check", include_str!("../../../examples/terraform/pr_check.yaml")),
+            ("drift_check", include_str!("../../../examples/terraform/drift_check.yaml")),
+            ("iac-library", include_str!("../../../examples/iac/iac-library.yaml")),
+        ] {
+            for (i, line) in yaml.lines().enumerate() {
+                let code = line.trim_start();
+                if code.starts_with('#') {
+                    continue;
+                }
+                let at = format!("{file}:{}", i + 1);
+                if code.contains("-out=\"$A") || code.contains("show -no-color") {
+                    found.push(format!("{at}: a saved plan or its text under $A"));
+                }
+                if code.contains("preview") && code.contains("--json > \"$A") {
+                    found.push(format!("{at}: a preview's JSON under $A"));
+                }
+                let plans = [" plan ", " plan -"].iter().any(|p| code.contains(p))
+                    && (code.contains("terraform -chdir") || code.contains("{{ tool }} -chdir"));
+                if plans && !code.ends_with("> /dev/null") {
+                    found.push(format!("{at}: a plan whose text reaches the log"));
+                }
+                if code.contains(" apply ") && code.contains("-chdir") && !code.contains("awk '/^Outputs:/") {
+                    found.push(format!("{at}: an apply whose Outputs reach the log"));
+                }
+                // `-chdir` makes terraform read `-out` and the plan file from the
+                // stack directory, the shell from its own: the two must agree.
+                if code.contains("/.terraform/dagron-plans") && !code.contains("pwd -P)/.terraform/dagron-plans") {
+                    found.push(format!("{at}: a private plan path not made absolute"));
+                }
+                if code.starts_with("pulumi up") && !code.contains("--suppress-outputs") {
+                    found.push(format!("{at}: a pulumi up whose outputs reach the log"));
+                }
+            }
+        }
+        assert!(found.is_empty(), "\n{}", found.join("\n"));
+    }
+
+    /// The same, for the GitOps example's scripts (examples/ci/terraform/infra/ci),
+    /// which its pipelines run: a plan's text to /dev/null, the saved plan in a
+    /// private temporary and only encrypted as an artifact, apply's outputs cut.
+    #[test]
+    fn the_gitops_example_keeps_a_terraform_runs_values_out_of_logs_and_artifacts() {
+        let plan = include_str!("../../../examples/ci/terraform/infra/ci/plan.sh");
+        let apply = include_str!("../../../examples/ci/terraform/infra/ci/apply.sh");
+        let lib = include_str!("../../../examples/ci/terraform/infra/ci/lib.sh");
+        let code = |s: &'static str| s.lines().map(str::trim_start).filter(|l| !l.starts_with('#')).collect::<Vec<_>>();
+        let plans: Vec<_> = code(plan).into_iter().filter(|l| l.contains(" plan -")).collect();
+        assert_eq!(plans.len(), 1, "{plans:?}");
+        // tf_run OUT ERR ARGS: the plan's text goes to OUT.
+        assert!(plans[0].starts_with("tf_run /dev/null "), "the plan's text reaches the log: {}", plans[0]);
+        assert!(code(plan).iter().all(|l| !l.contains("show -no-color")), "a plan's text is written");
+        // Only the graph, and the encrypted plan, become artifacts.
+        let puts: Vec<_> = code(plan).into_iter().filter(|l| l.starts_with("artifact_put")).collect();
+        assert_eq!(puts, ["artifact_put tfgraph.json \"$P/tfgraph.json\"", "artifact_put tfplan.enc \"$P/tfplan.enc\""]);
+        assert!(code(plan).iter().any(|l| l.starts_with("encrypt \"$P/tfplan\" \"$P/tfplan.enc\"")));
+        // apply: checked against the approval, then its outputs cut as it streams.
+        let a = code(apply).join("
+");
+        assert!(a.contains("sha256sum -c \"review_$stack/approved.sha256\""));
+        assert!(a.contains(" apply -input=false") && a.contains("awk '/^Outputs:/ { cut = 1 } !cut { print; fflush() }'"));
+        // A cancel stops terraform, it does not kill it: the script waits for it.
+        assert!(code(lib).iter().any(|l| *l == "trap '' TERM INT"), "a cancel would end the script under terraform");
+        assert!(code(lib).iter().any(|l| l.starts_with("encrypt()") && l.contains("TF_PLAN_KEY")));
     }
 
     /// Two bugs the Terraform examples have each shipped, in several files: `checkov
@@ -4525,8 +4896,8 @@ tasks:
             assert!(review.is_approval());
             assert_eq!(review.depends_on, vec![format!("{env}.changed")]);
             assert_eq!(review.when, Some(format!("{{{{ tasks.{env}.changed.output }}}} == changes")));
-            assert_eq!(review.binds, vec![format!("plan_{env}/tfplan"), format!("plan_{env}/plan.txt")]);
-            assert_eq!(review.approval_show, vec![format!("plan_{env}/plan.txt")]);
+            assert_eq!(review.binds, vec![format!("plan_{env}/tfplan.sha256"), format!("plan_{env}/tfgraph.json")]);
+            assert_eq!(review.approval_show, vec![format!("plan_{env}/tfgraph.json")]);
             assert_eq!(review.approval_on_timeout.as_deref(), Some("reject"));
             assert!(!review.approval_message.as_deref().unwrap_or("").is_empty());
             // The approval is published under the gate's own name; apply must read that.
@@ -4560,7 +4931,7 @@ tasks:
             assert!(review.is_approval());
             assert_eq!(
                 review.binds,
-                vec![format!("plan_{key}/tfplan"), format!("plan_{key}/plan.txt")]
+                vec![format!("plan_{key}/tfplan.sha256"), format!("plan_{key}/tfgraph.json")]
             );
             assert_eq!(review.approval_on_timeout.as_deref(), Some("reject"));
             let execute = g.task_spec(&format!("{key}.execute")).unwrap();

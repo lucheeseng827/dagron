@@ -10,7 +10,7 @@ use std::io::Read;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use dagron_step_mcp::{parse_timeout_secs, run_step, StepConfig};
+use dagron_step_mcp::{run_step, step_deadline, StepConfig};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -18,15 +18,23 @@ async fn main() -> Result<()> {
     if dagron_logging::version_requested("dagron-step-mcp") {
         return Ok(());
     }
-    dagron_logging::init("dagron-step-mcp");
+    dagron_logging::init_step("dagron-step-mcp");
 
     // Establish the deadline *before* the first blocking read. Arguments can
     // arrive on stdin or a FIFO (`DAGRON_MCP_STEP_ARGS_FILE=-`), which can block
     // indefinitely, and a timeout that only started at the tool call would never
     // bound that. The whole step — argument read included — shares one deadline.
-    let timeout = Duration::from_secs(parse_timeout_secs(
+    // Where the task's own clock is the shorter, the engine's kill comes first,
+    // and is a timeout to `retry_on_timeout`: said here, as the step starts,
+    // since the kill leaves the step no time to say it.
+    let (secs, bound) = step_deadline(
         std::env::var("DAGRON_MCP_STEP_TIMEOUT_SECS").ok(),
-    )?);
+        std::env::var("DAGRON_TASK_TIMEOUT_SECS").ok(),
+    )?;
+    if let Some(why) = bound.explain() {
+        tracing::warn!("{why}");
+    }
+    let timeout = Duration::from_secs(secs);
     let deadline = tokio::time::Instant::now() + timeout;
 
     // The read is blocking, so it runs on a blocking thread and is bounded by the

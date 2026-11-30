@@ -3,7 +3,7 @@
 //! This is the **single source of truth** for how every internal dagron process
 //! turns `tracing` events into output: the workflow controller / reconcile loop
 //! and its worker pool (`dagron`) and the management API (`dagron-api`) all call
-//! [`init`]. Configuring
+//! [`init`], and the workflow steps (`dagron-step-*`) call [`init_step`]. Configuring
 //! verbosity and format in one place keeps logs consistent — important down the
 //! line when shipping them to a central aggregator (Loki,
 //! CloudWatch, Datadog, …) that needs them machine-parseable and per-service
@@ -15,17 +15,33 @@
 //! | Env var            | Values                                              | Default | Purpose |
 //! |--------------------|-----------------------------------------------------|---------|---------|
 //! | `RUST_LOG`         | full [`EnvFilter`] directive                         | —       | Precise per-target verbosity, e.g. `info,dagron::worker=debug,sqlx=warn`. Wins over `LOG_LEVEL`. |
-//! | `LOG_LEVEL`        | `trace`/`debug`/`info`/`warn`/`error`               | `info`  | Simple global verbosity knob when you don't need per-target control. |
+//! | `LOG_LEVEL`        | `trace`/`debug`/`info`/`warn`/`error`               | `info`  | Simple global verbosity knob when you don't need per-target control. A step's default is `warn` ([`init_step`]). |
 //! | `LOG_FORMAT`       | `full`/`compact`/`pretty`/`json`                     | `full`  | `json` for centralized log ingestion; `pretty` for local dev readability. |
 //! | `LOG_TARGET`       | `1`/`0`                                              | `1`     | Include the emitting module path on each line. |
 //! | `LOG_THREAD_IDS`   | `1`/`0`                                              | `0`     | Include the OS thread id (useful when debugging the worker pool). |
 //! | `LOG_THREAD_NAMES` | `1`/`0`                                              | `0`     | Include the thread name. |
 //! | `LOG_LINE`         | `1`/`0`                                              | `0`     | Include source file + line number. |
 //! | `LOG_SPAN_EVENTS`  | `none`/`new`/`enter`/`exit`/`close`/`active`/`full` | `none`  | Emit span lifecycle events (e.g. `close` to time spans). |
-//! | `LOG_ANSI`         | `1`/`0`                                              | auto    | Force ANSI colors on/off. Unset, lines are coloured only when stdout is a terminal and `NO_COLOR` is not set. Never for `json`. |
+//! | `LOG_ANSI`         | `1`/`0`                                              | auto    | Force ANSI colors on/off. Unset, lines are coloured only when the stream they go to (stdout; a step's stderr) is a terminal and `NO_COLOR` is not set. Never for `json`. |
 //! | `NO_COLOR`         | any value but empty                                 | —       | No colour, as <https://no-color.org> has it: set and not empty. `LOG_ANSI` wins over it. |
 //!
-//! Verbosity precedence: `RUST_LOG` (if set and parseable) → `LOG_LEVEL` → `info`.
+//! Verbosity precedence: `RUST_LOG` (if set and parseable) → `LOG_LEVEL` → `info`
+//! (`warn` for a step).
+//!
+//! ## A step's logs
+//!
+//! A workflow step is a binary the engine runs as a task, and its stdout is
+//! the task's output: what `{{ tasks.X.output }}`, `when:` and `repeat.until`
+//! read. [`init_step`] writes its lines to stderr instead, and by default only
+//! warnings and errors: the local executor keeps a successful task's stderr
+//! out of its output, but the Docker and Kubernetes executors keep it in, so a
+//! step that logged its progress at `info` would put those lines beside its
+//! value there, as a warning still does. `LOG_LEVEL=info` has the progress
+//! back, where nothing reads the output; `LOG_LEVEL=error` keeps a warning out
+//! of a value that a `when:` reads on those executors. A `RUST_LOG` or
+//! `LOG_LEVEL` that cannot be read is passed over by both; a step says so on
+//! stderr only where that is a terminal, and otherwise at `info`, where a
+//! level it can read asks for that.
 //!
 //! ## What release a binary is
 //!
@@ -92,7 +108,7 @@ where
 /// Answer `--version`: print [`version_line`] and return `true`, where that
 /// is what this process was asked. The caller then returns, having started
 /// nothing. Call it first in `main`, before [`init`]: logging writes a line
-/// of its own to the same stream.
+/// of its own to the same stream (or before [`init_step`], all the same).
 pub fn version_requested(binary: &str) -> bool {
     if !asks_version(std::env::args_os().skip(1)) {
         return false;
@@ -102,11 +118,46 @@ pub fn version_requested(binary: &str) -> bool {
 }
 
 /// Whether log lines carry ANSI colour. `LOG_ANSI` decides where it is set.
-/// Otherwise colour is for a person at a terminal: on when stdout is one and
-/// `NO_COLOR` is not set, and off into a file, a pipe or a container's log,
+/// Otherwise colour is for a person at a terminal: on when the stream the
+/// lines go to is one and `NO_COLOR` is not set, and off into a file, a pipe or a container's log,
 /// where the escape codes are noise to whatever reads them.
 fn ansi(log_ansi: Option<bool>, no_color: bool, terminal: bool) -> bool {
     log_ansi.unwrap_or(terminal && !no_color)
+}
+
+/// Where a process's log lines go, and how many of them unless it is told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Output {
+    /// A service's or a command's: stdout, from `info`.
+    Process,
+    /// A workflow step's, whose stdout is its task's output: stderr, from
+    /// `warn`.
+    Step,
+}
+
+impl Output {
+    /// The verbosity when neither `RUST_LOG` nor `LOG_LEVEL` is set.
+    fn default_level(self) -> &'static str {
+        match self {
+            Output::Process => "info",
+            Output::Step => "warn",
+        }
+    }
+
+    fn writer(self) -> tracing_subscriber::fmt::writer::BoxMakeWriter {
+        use tracing_subscriber::fmt::writer::BoxMakeWriter;
+        match self {
+            Output::Process => BoxMakeWriter::new(std::io::stdout),
+            Output::Step => BoxMakeWriter::new(std::io::stderr),
+        }
+    }
+
+    fn is_terminal(self) -> bool {
+        match self {
+            Output::Process => std::io::stdout().is_terminal(),
+            Output::Step => std::io::stderr().is_terminal(),
+        }
+    }
 }
 
 /// Read a boolean-ish env var (`1`/`true`/`yes`/`on` → true, anything else →
@@ -121,22 +172,77 @@ fn env_bool(key: &str, default: bool) -> bool {
     }
 }
 
-/// Build the verbosity filter. `RUST_LOG` (full `target=level` syntax) wins; else
-/// fall back to a simple global `LOG_LEVEL`; else `info`. A malformed `RUST_LOG`
-/// is reported (to stderr, before the subscriber exists) and ignored rather than
-/// silently swallowing all logs.
-fn build_filter() -> EnvFilter {
-    if let Ok(raw) = std::env::var("RUST_LOG") {
-        match EnvFilter::try_new(&raw) {
-            Ok(filter) => return filter,
-            Err(e) => eprintln!("dagron: ignoring invalid RUST_LOG ({raw:?}): {e}"),
+/// A verbosity setting that cannot be read: `RUST_LOG` or `LOG_LEVEL`, as it
+/// was set, and why. It is passed over for the next setting, or the default.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BadSetting {
+    /// `RUST_LOG` or `LOG_LEVEL`.
+    var: &'static str,
+    /// What it was set to.
+    value: String,
+    /// Why it cannot be read.
+    why: String,
+}
+
+impl std::fmt::Display for BadSetting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "invalid {} ({:?}): {}", self.var, self.value, self.why)
+    }
+}
+
+/// `RUST_LOG` (full `target=level` syntax), where it is set. Set but empty, as
+/// a compose file's `${RUST_LOG:-}` sets it, is unset: EnvFilter would read it
+/// as no directive at all, and let no line through.
+fn rust_log() -> Option<Result<EnvFilter, BadSetting>> {
+    let raw = std::env::var("RUST_LOG").ok().filter(|r| !r.trim().is_empty())?;
+    Some(EnvFilter::try_new(&raw).map_err(|e| BadSetting {
+        var: "RUST_LOG",
+        value: raw.clone(),
+        why: e.to_string(),
+    }))
+}
+
+/// `LOG_LEVEL`, or `default` (`info`, or a step's `warn`) where it is not set.
+fn log_level(default: &str) -> Result<EnvFilter, BadSetting> {
+    // Set but empty, as a compose file's `${LOG_LEVEL:-}` sets it, is unset.
+    let Some(level) = std::env::var("LOG_LEVEL").ok().filter(|l| !l.trim().is_empty()) else {
+        return Ok(EnvFilter::new(default));
+    };
+    // One word is a level or nothing. EnvFilter reads a word that is no level
+    // (`WARNING`, `verbose`) as a target's name, and lets that target's lines
+    // through alone, which is none of them: every line, errors too, would be
+    // lost and nothing would say why. A directive (`info,sqlx=warn`) is
+    // EnvFilter's to read.
+    let word = !level.contains(['=', ',', '[']);
+    let why = match level.trim().parse::<tracing_subscriber::filter::LevelFilter>() {
+        Err(_) if word => "not a level: trace, debug, info, warn, error or off".to_string(),
+        _ => match EnvFilter::try_new(level.trim()) {
+            Ok(filter) => return Ok(filter),
+            Err(e) => e.to_string(),
+        },
+    };
+    Err(BadSetting { var: "LOG_LEVEL", value: level, why })
+}
+
+/// The verbosity filter. `RUST_LOG` wins; else `LOG_LEVEL`; else `default`.
+/// A setting that cannot be read is passed over, rather than silently
+/// swallowing all logs or stopping the process over its logs, and returned
+/// for the caller to say.
+fn build_filter(default: &str) -> (EnvFilter, Vec<BadSetting>) {
+    let mut bad = Vec::new();
+    if let Some(rust_log) = rust_log() {
+        match rust_log {
+            Ok(filter) => return (filter, bad),
+            Err(b) => bad.push(b),
         }
     }
-    let level = std::env::var("LOG_LEVEL").unwrap_or_else(|_| "info".to_string());
-    EnvFilter::try_new(&level).unwrap_or_else(|e| {
-        eprintln!("dagron: ignoring invalid LOG_LEVEL ({level:?}): {e}");
-        EnvFilter::new("info")
-    })
+    match log_level(default) {
+        Ok(filter) => (filter, bad),
+        Err(b) => {
+            bad.push(b);
+            (EnvFilter::new(default), bad)
+        }
+    }
 }
 
 /// Translate `LOG_SPAN_EVENTS` into the corresponding [`FmtSpan`] mask.
@@ -162,7 +268,8 @@ fn span_events() -> FmtSpan {
 /// distinct type, so each arm boxes its own. Behavior matches the previous
 /// `fmt()`-builder path exactly; the verbosity [`EnvFilter`] is applied once at
 /// the registry level so every layer (fmt and OTLP) honors `RUST_LOG`/`LOG_LEVEL`.
-fn fmt_layer<S>() -> Box<dyn Layer<S> + Send + Sync>
+/// The lines go where `output` says.
+fn fmt_layer<S>(output: Output) -> Box<dyn Layer<S> + Send + Sync>
 where
     S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a> + Send + Sync,
 {
@@ -172,21 +279,22 @@ where
     let json = format == "json";
 
     let base = tracing_subscriber::fmt::layer()
+        .with_writer(output.writer())
         .with_target(env_bool("LOG_TARGET", true))
         .with_thread_ids(env_bool("LOG_THREAD_IDS", false))
         .with_thread_names(env_bool("LOG_THREAD_NAMES", false))
         .with_line_number(env_bool("LOG_LINE", false))
         .with_span_events(span_events())
         // JSON output never carries ANSI escapes. Otherwise LOG_ANSI decides,
-        // and unset, a terminal does. The fmt layer does not look for one
-        // itself, and an explicit `with_ansi` overrides its reading of
-        // NO_COLOR, so both are read here.
+        // and unset, a terminal does: the one the lines are written to. The
+        // fmt layer does not look for one itself, and an explicit `with_ansi`
+        // overrides its reading of NO_COLOR, so both are read here.
         .with_ansi(
             !json
                 && ansi(
                     std::env::var_os("LOG_ANSI").map(|_| env_bool("LOG_ANSI", true)),
                     std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()),
-                    std::io::stdout().is_terminal(),
+                    output.is_terminal(),
                 ),
         );
 
@@ -295,12 +403,50 @@ fn otlp_signal(signal: &str) -> Option<String> {
 /// Idempotent-ish: uses `try_init` so a double-call (e.g. in tests) is a no-op
 /// rather than a panic.
 pub fn init(service: &str) {
+    start(service, Output::Process);
+}
+
+/// [`init`] for a workflow step: a binary the engine runs as a task, whose
+/// stdout is the task's output (`{{ tasks.X.output }}`, `when:`,
+/// `repeat.until`), and so is the step's to print and nothing else's.
+///
+/// Its lines go to stderr, and only warnings and errors unless `RUST_LOG` or
+/// `LOG_LEVEL` asks for more. Stderr alone would not keep them out of the
+/// output everywhere: the local executor keeps a successful task's output to
+/// its stdout, but the Docker executor and the Kubernetes one keep both
+/// streams in it, so a step that logged at `info` would still put its
+/// progress beside its value there, and a `when:` comparing that value would
+/// read the lines too. Everything else is as [`init`] has it.
+///
+/// A `RUST_LOG` or `LOG_LEVEL` it cannot read is passed over, as a service
+/// passes over one (a bad `RUST_LOG` for `LOG_LEVEL`, a bad `LOG_LEVEL` for
+/// the default, which is what a `LOG_LEVEL=WARNING` meant), but said on
+/// stderr only where that is a terminal: a line on a task's stderr would sit
+/// beside its value. Otherwise it is said at `info`, which a level the step
+/// can read has to ask for, so in a task a bad `LOG_LEVEL` goes unsaid.
+/// Failing the step would fail every step a local engine runs over a setting
+/// the engine passed over, as those inherit the engine's environment.
+pub fn init_step(service: &str) {
+    start(service, Output::Step);
+}
+
+fn start(service: &str, output: Output) {
     let _ = SERVICE.set(service.to_string());
     let format = std::env::var("LOG_FORMAT").unwrap_or_else(|_| "full".to_string());
 
+    // A service says what it passed over before the subscriber exists, and a
+    // step only to a terminal; [`init_step`] says why.
+    let (filter, bad) = build_filter(output.default_level());
+    let said = output == Output::Process || output.is_terminal();
+    if said {
+        for b in &bad {
+            eprintln!("dagron: ignoring {b}");
+        }
+    }
+
     let subscriber = tracing_subscriber::registry()
-        .with(build_filter())
-        .with(fmt_layer());
+        .with(filter)
+        .with(fmt_layer(output));
 
     #[cfg(feature = "otel")]
     subscriber
@@ -312,6 +458,11 @@ pub fn init(service: &str) {
     subscriber.try_init().ok();
 
     tracing::info!(service, format = %format.to_ascii_lowercase(), "logging initialized");
+    if !said {
+        for b in &bad {
+            tracing::info!(setting = %b, "ignoring a logging setting that cannot be read");
+        }
+    }
 }
 
 /// Build the OpenTelemetry OTLP span-export layer (#28 follow-on), or `None` when
@@ -388,7 +539,7 @@ where
 
 /// Targets whose events never become OTLP log records: the exporter's own
 /// HTTP stack logs as it sends, and a record of sending a record would be
-/// sent in turn, without end. They still reach stdout.
+/// sent in turn, without end. They still reach the fmt layer's stream.
 #[cfg(feature = "otel")]
 fn exporter_internal(target: &str) -> bool {
     ["opentelemetry", "hyper", "h2", "reqwest", "tower", "rustls", "tonic"]
@@ -516,13 +667,71 @@ mod tests {
         std::env::remove_var("LOG_SPAN_EVENTS");
     }
 
+    /// The filter `default` has, as read, and what was passed over.
+    fn read(default: &str) -> (String, Vec<&'static str>) {
+        let (filter, bad) = build_filter(default);
+        (filter.to_string(), bad.iter().map(|b| b.var).collect())
+    }
+
     #[test]
     fn build_filter_falls_back_to_info() {
         let _guard = env_lock().lock().expect("env lock poisoned");
         std::env::remove_var("RUST_LOG");
         std::env::remove_var("LOG_LEVEL");
-        // Just assert it constructs without panicking and renders a directive.
-        let _ = build_filter().to_string();
+        assert_eq!(read(Output::Process.default_level()), ("info".to_string(), vec![]));
+    }
+
+    /// A step is quiet unless told: its default is `warn`, and `LOG_LEVEL` or
+    /// `RUST_LOG`, where set, decide for it as for any process. Empty or blank
+    /// is unset, for either.
+    #[test]
+    fn a_step_logs_warnings_unless_told_otherwise() {
+        let _guard = env_lock().lock().expect("env lock poisoned");
+        let step = || read(Output::Step.default_level());
+        std::env::remove_var("RUST_LOG");
+        std::env::remove_var("LOG_LEVEL");
+        assert_eq!(step(), ("warn".to_string(), vec![]));
+        for (level, read) in [("info", "info"), ("ERROR", "error"), ("", "warn"), (" ", "warn")] {
+            std::env::set_var("LOG_LEVEL", level);
+            assert_eq!(step(), (read.to_string(), vec![]), "{level:?}");
+        }
+        // A directive is still read as one.
+        std::env::set_var("LOG_LEVEL", "info,sqlx=warn");
+        assert_eq!(step(), ("sqlx=warn,info".to_string(), vec![]));
+        std::env::set_var("RUST_LOG", "debug");
+        assert_eq!(step(), ("debug".to_string(), vec![]));
+        for blank in ["", " "] {
+            std::env::set_var("RUST_LOG", blank);
+            assert_eq!(step(), ("sqlx=warn,info".to_string(), vec![]), "RUST_LOG={blank:?}");
+        }
+        std::env::remove_var("RUST_LOG");
+        std::env::remove_var("LOG_LEVEL");
+    }
+
+    /// A setting that cannot be read is passed over, for the next one or the
+    /// default, and returned to be said. A word that is no level is one
+    /// (EnvFilter would read it as a target's name, and let no line through),
+    /// as is a directive EnvFilter refuses. A step falls to its own default:
+    /// `LOG_LEVEL=WARNING` is a step at `warn`.
+    #[test]
+    fn a_setting_that_cannot_be_read_is_passed_over() {
+        let _guard = env_lock().lock().expect("env lock poisoned");
+        std::env::remove_var("RUST_LOG");
+        for level in ["WARNING", "verbose", "dagron=loud"] {
+            std::env::set_var("LOG_LEVEL", level);
+            assert_eq!(read(Output::Step.default_level()), ("warn".to_string(), vec!["LOG_LEVEL"]), "{level:?}");
+            assert_eq!(read(Output::Process.default_level()), ("info".to_string(), vec!["LOG_LEVEL"]), "{level:?}");
+            let (_, bad) = build_filter("warn");
+            assert_eq!(bad[0].to_string(), format!("invalid LOG_LEVEL ({level:?}): {}", bad[0].why));
+        }
+        // A RUST_LOG that cannot be read is passed over for LOG_LEVEL.
+        std::env::set_var("RUST_LOG", "x=loud");
+        std::env::set_var("LOG_LEVEL", "debug");
+        assert_eq!(read(Output::Step.default_level()), ("debug".to_string(), vec!["RUST_LOG"]));
+        std::env::set_var("LOG_LEVEL", "WARNING");
+        assert_eq!(read(Output::Step.default_level()), ("warn".to_string(), vec!["RUST_LOG", "LOG_LEVEL"]));
+        std::env::remove_var("RUST_LOG");
+        std::env::remove_var("LOG_LEVEL");
     }
 
     #[test]

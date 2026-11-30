@@ -7,6 +7,10 @@ import { listRepoRefs } from "@/lib/dagron-api";
 import { runColor, runReads } from "@/lib/adapter";
 import { useLiveUpdates } from "@/lib/live";
 import { absTime, timeAgo } from "@/lib/time";
+import { ForgeKindPicker, ForgeLink } from "@/components/ForgeLink";
+import RunPipelineDialog from "@/components/ci/RunPipelineDialog";
+import { commitUrl, forgeRepoOf, refUrl, repoUrl, type ForgeKind, type ForgeRepo } from "@/lib/forge";
+import { useForgeKind } from "@/lib/forge-prefs";
 import type { RefRuns } from "@/types/dagron";
 
 const TERMINAL = new Set(["succeeded", "failed", "cancelled"]);
@@ -52,14 +56,22 @@ function shortRef(r: RefRuns): string {
 /// a push started it or someone asked for it by hand.
 ///
 /// It is read from the runs' own records, so a branch is here once CI has
-/// run for it, and reads as its last run did. What is named (a branch, an
-/// author, a commit) is the submitting service's word about another system:
-/// text, and no link to it.
+/// run for it, and reads as its last run did. A pull request, a branch, a tag
+/// and a commit open on the forge the record names. What is named is the
+/// submitting service's word about another system, so each link is built in
+/// src/lib/forge.ts from parts that pass a strict shape, only ever to
+/// `https://` on the repository's own host; the author stays text.
 function RepoPageInner() {
   const repo = useSearchParams().get("repo") ?? "";
   const [refs, setRefs] = useState<RefRuns[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [live] = useLiveUpdates();
+  const [running, setRunning] = useState(false);
+  // Where the repository is: its forge's host and path, and which kind of
+  // forge that is — by the host's name, or as chosen here for one it does
+  // not say.
+  const forge = useMemo(() => forgeRepoOf(repo), [repo]);
+  const { kind: forgeKind, choose } = useForgeKind(forge?.host ?? null);
   // The repository on screen. An answer for another one is dropped: going
   // from one repository to the next, the first's answer may come last, and
   // would put its refs under the second's name.
@@ -118,11 +130,14 @@ function RepoPageInner() {
       <div className="dy-pagehead">
         <div style={{ minWidth: 0 }}>
           <h1 className="dy-h1 mono" style={{ marginBottom: 0, overflow: "hidden", textOverflow: "ellipsis" }}>
-            {repo}
+            <ForgeLink href={forge ? repoUrl(forge) : null} style={{ color: "inherit" }}>
+              {repo}
+            </ForgeLink>
           </h1>
           <p className="dy-subtitle">
             <Link href="/repos">Repositories</Link> · each branch and pull request, with the runs for its latest commit.
           </p>
+          {forge && !forgeKind && <ForgeKindPicker host={forge.host} onChoose={choose} />}
         </div>
         <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
           <Link href={`/runs/?trigger=ci&repo=${encodeURIComponent(repo)}`} className="dy-btn" title="Every run for this repository, newest first">
@@ -131,8 +146,18 @@ function RepoPageInner() {
           <button onClick={load} className="dy-btn">
             Refresh
           </button>
+          <button onClick={() => setRunning(true)} className="dy-btn dy-btn-primary" title="Run a pipeline that takes a dispatch, at a branch or tag">
+            ▶ Run pipeline
+          </button>
         </div>
       </div>
+      {running && (
+        <RunPipelineDialog
+          repo={repo}
+          refs={[...groups.branches, ...groups.tags].map((r) => r.ref)}
+          onClose={() => setRunning(false)}
+        />
+      )}
 
       {error && <p style={{ color: "var(--red)" }}>{error}</p>}
 
@@ -168,7 +193,7 @@ function RepoPageInner() {
                 <div>Runs</div>
               </div>
               {groups[kind].map((r) => (
-                <RefRow key={r.ref} r={r} />
+                <RefRow key={r.ref} r={r} forge={forge} kind={forgeKind} />
               ))}
             </div>
           </section>
@@ -178,7 +203,8 @@ function RepoPageInner() {
   );
 }
 
-function RefRow({ r }: { r: RefRuns }) {
+function RefRow({ r, forge, kind }: { r: RefRuns; forge: ForgeRepo | null; kind: ForgeKind | null }) {
+  const at = forge && kind ? { forge, kind } : null;
   return (
     <div
       style={{
@@ -191,12 +217,22 @@ function RefRow({ r }: { r: RefRuns }) {
         fontSize: 13.5,
       }}
     >
-      <span className="mono" style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={r.ref}>
+      <ForgeLink
+        href={at && refUrl(at.forge, at.kind, r.ref, r.pr)}
+        className="mono"
+        style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+        title={r.ref}
+      >
         {shortRef(r)}
-      </span>
-      <span className="mono" style={{ color: "var(--muted)" }} title={r.sha ?? undefined}>
+      </ForgeLink>
+      <ForgeLink
+        href={at && r.sha ? commitUrl(at.forge, at.kind, r.sha) : null}
+        className="mono"
+        style={{ color: "var(--muted)" }}
+        title={r.sha ?? undefined}
+      >
         {r.sha ? r.sha.slice(0, 10) : "—"}
-      </span>
+      </ForgeLink>
       <span style={{ color: "var(--muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
         {r.actor ?? "—"}
       </span>

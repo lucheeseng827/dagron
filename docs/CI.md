@@ -110,7 +110,7 @@ waiting will see it. A refusal on a commit is a status that never passes.
 | **A log followed for an event of several runs** (`follow=true`) | A stream is one run's, as its cell streams it: each run is followed by its own id | 400, which names them |
 | **A redirect from a server a token is sent to** | The token is for the server that was named | The command, or the engine, says the answer it got |
 
-## What 0.11.2 does not do
+## What 0.12.0 does not do
 
 Said here so that nobody finds out by trying.
 
@@ -148,10 +148,14 @@ Said here so that nobody finds out by trying.
 - **GitHub's buttons rerun a run's failed jobs.** "Re-run" and "Re-run all
   checks" leave a run that succeeded as it is. A run that succeeded is run
   again whole with `?failed=false` or `dagron-ci rerun ID --all`.
-- **A log is followed from a terminal and the API, not in the console**
-  (`dagron-ci logs --follow`, the logs door's `follow=true`), and it is kept
-  up to a cap for each job: in the scheduling database, unless the engine is
-  given a store for logs (`DAGRON_LOG_STORE`).
+- **A log is kept up to a cap for each job**, in the scheduling database
+  unless the engine is given a store for logs (`DAGRON_LOG_STORE`). It is
+  followed from a terminal (`dagron-ci logs --follow`), the API (the logs
+  door's `follow=true`) and a job's full log page in the console; the task
+  drawer in a run's page polls.
+- **A job's services take plain values.** A workflow's service can read a
+  dagron secret into its environment; a pipeline's `services:` cannot yet,
+  and the importers write plain values too.
 - **`validate` checks dagron-ci's own keys.** dagron's are checked by dagron
   when the run is submitted. `dagron-ci run` finds a mistake in one on your
   machine.
@@ -160,4 +164,7 @@ Said here so that nobody finds out by trying.
   Given a Deployment of its own (`ci.placement=deployment`), the engine is
   not told to ask it for the credential.
   [`CI_QUICKSTART.md`](CI_QUICKSTART.md) says why.
+- **Not verified against github.com from a hosted stack.** It has been run
+  against github.com only from a stack on a workstation, with a real GitHub
+  App.
 - **No figure for capacity or timing** is claimed for it.

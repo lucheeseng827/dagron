@@ -507,6 +507,9 @@ impl From<StatusCode> for ApiErr {
 ///
 /// Creating and updating stay open as well: those are an operator's job, and a bad edit is
 /// recoverable from `/versions`. This gates the one action that is not.
+// `ApiErr` is the `Response` every handler here refuses with; boxing it for this
+// one helper would only add a conversion at its single `?`.
+#[allow(clippy::result_large_err)]
 fn require_admin(claims: &crate::auth::SessionClaims) -> Result<(), ApiErr> {
     if crate::auth::is_admin(claims) {
         return Ok(());
@@ -867,10 +870,18 @@ pub async fn run_workflow(
 pub struct WorkflowRunsParams {
     pub limit: Option<i64>,
     pub offset: Option<i64>,
+    /// Runs made at or after this instant (RFC 3339, or a date).
+    pub since: Option<String>,
+    /// Runs made before this instant.
+    pub until: Option<String>,
+    /// The `X-Next-Cursor` of the page before.
+    pub cursor: Option<String>,
 }
 
-/// `GET /api/workflows/:id/runs?limit=&offset=` — this workflow's run history,
-/// newest first. Runs are matched by definition **name** — the only linkage
+/// `GET /api/workflows/:id/runs?since=&until=&limit=&cursor=` — this
+/// workflow's run history, newest first, a page at a time as `GET /api/runs`
+/// pages (`X-Next-Cursor`; `offset` still pages). Runs are matched by
+/// definition **name** — the only linkage
 /// that exists: each run snapshots its own `workflow_definitions` row (a fresh
 /// id per run), so there is no FK from runs to the `workflows` table, and the
 /// list digest in `list_workflows` uses the same name rule. Consequence: a
@@ -881,7 +892,13 @@ pub async fn workflow_runs(
     State(state): State<AppState>,
     Path(id): Path<String>,
     axum::extract::Query(params): axum::extract::Query<WorkflowRunsParams>,
-) -> Result<Json<Vec<crate::routes::runs::RunSummary>>, (StatusCode, String)> {
+) -> Result<
+    (
+        axum::http::HeaderMap,
+        Json<Vec<crate::routes::runs::RunSummary>>,
+    ),
+    (StatusCode, String),
+> {
     let name: Option<String> = sqlx::query_scalar("SELECT name FROM workflows WHERE id = $1")
         .bind(&id)
         .fetch_optional(&state.read_pool)
@@ -891,23 +908,43 @@ pub async fn workflow_runs(
 
     let limit = params.limit.unwrap_or(50).clamp(1, 500);
     let offset = params.offset.unwrap_or(0).max(0);
-    let rows = sqlx::query_as::<_, crate::routes::runs::RunSummary>(&format!(
+    let window = crate::routes::runs::run_window(
+        params.since.as_deref(),
+        params.until.as_deref(),
+        params.cursor.as_deref(),
+        offset,
+        None,
+    )?;
+    let mut n = 3;
+    let (bounds, values) = window.predicates(|| {
+        n += 1;
+        format!("${n}")
+    });
+    let bounds: String = bounds.iter().map(|b| format!(" AND {b}")).collect();
+    let sql = format!(
         "{}
-         WHERE d.name = $1
-         ORDER BY wr.created_at DESC
+         WHERE d.name = $1{bounds}
+         {}
          LIMIT $2 OFFSET $3",
-        crate::routes::runs::SUMMARY_SELECT
-    ))
-    .bind(&name)
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(&state.read_pool)
-    .await
-    .map_err(|e| {
+        crate::routes::runs::SUMMARY_SELECT,
+        dagron_core::runlist::ORDER
+    );
+    let mut read = sqlx::query_as::<_, crate::routes::runs::RunSummary>(&sql)
+        .bind(&name)
+        .bind(limit)
+        .bind(offset);
+    for value in values {
+        read = read.bind(value);
+    }
+    // As `GET /api/runs` reads a page: from the read replica where it can
+    // hold only runs made before the horizon.
+    let pool = state.reads.made_by(window.newest(), chrono::Utc::now());
+    let rows = read.fetch_all(pool).await.map_err(|e| {
         tracing::error!(error = ?e, "workflow runs query failed");
         (StatusCode::INTERNAL_SERVER_ERROR, "internal error".to_string())
     })?;
-    Ok(Json(rows))
+    let headers = crate::routes::runs::next_cursor_header(limit, &rows);
+    Ok((headers, Json(rows)))
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────────

@@ -70,6 +70,10 @@ export interface RunSummary {
   /// nothing. Absent from an API older than the queue.
   queued_at?: string | null;
   admitted_at?: string | null;
+  /// The team the run is counted against where `MAX_INFLIGHT_RUNS_PER_TEAM`
+  /// caps each team's runs: its workflow's `team:`, or `default`. What
+  /// `?team=` narrows the list to. Absent from an API older than the cap.
+  team?: string;
   created_at: string;
   finished_at: string | null;
   /// Workflow/DAG name (from the run's definition); may be null for legacy rows.
@@ -149,7 +153,13 @@ export interface TaskRow {
   name: string;
   status: TaskStatus;
   attempt: number;
+  /// The end of the task's output (its stdout): its last 16384 characters.
+  /// The whole is `GET …/tasks/{tid}/output`, a window at a time.
   output: string | null;
+  /// The whole output's length in characters; absent from an older API.
+  output_chars?: number | null;
+  /// `output` is the end of a longer text; absent from an older API.
+  output_truncated?: boolean;
   scheduled_at: string | null;
   finished_at: string | null;
   /// When a `running` task was asked to stop (its run was cancelled or
@@ -233,6 +243,8 @@ export interface RunDetail {
   /// than the queue.
   queued_at?: string | null;
   admitted_at?: string | null;
+  /// The run's team — see RunSummary.team.
+  team?: string;
   trigger_kind: TriggerKind;
   /// What the run was started for, when its submitter said; absent from an
   /// API older than the record.
@@ -354,9 +366,12 @@ export interface TaskLogs {
   output: string | null;
   /// Char offset this response starts at (tail metadata, see routes/logs.rs).
   offset: number;
-  /// Resume point for the next tail poll — the full output's char length.
-  /// Always counted on the *raw* text, so a filter can't desync tailing.
+  /// Resume point for the next tail poll — the full output's char length,
+  /// or with `?window=`, where the window ended. Always counted on the *raw*
+  /// text, so a filter can't desync tailing.
   next_offset: number;
+  /// The whole output's length in characters; absent from an older API.
+  size?: number;
   /// True once the task is terminal: no more output will arrive.
   eof: boolean;
   /// Filtered lines; absent when no filter was requested.
@@ -845,6 +860,19 @@ export interface StateExplainRow {
   via_columns: string[];
   unit: string;
   depends_on: string[];
+  /// What the rebuild does to the relation, e.g. "insert_overwrite over 2
+  /// partitions on `dt`". Absent when the plan declares nothing (contract v3).
+  writes?: string;
+  /// Why the planner widened the declared write, when it did — a warning: two
+  /// partitions became the whole table.
+  widened?: string;
+  /// The dialect the planner rendered this model's SQL for, and how many
+  /// statements that is (contract v4).
+  sql_dialect?: string;
+  sql_statements?: number;
+  /// The statements are not all-or-nothing: a run that fails part-way leaves
+  /// the relation half-written until it is rerun. Absent means atomic.
+  non_atomic?: boolean;
 }
 
 /// The rendered explanation of a state plan. `markdown` and `mermaid` are for
@@ -854,6 +882,17 @@ export interface StateExplanation {
   markdown: string;
   mermaid: string;
   rows: StateExplainRow[];
+  /// Where the plan came from, as its envelope said (`dagron-state envelope`).
+  provenance?: {
+    kind: "plan" | "restate";
+    target?: string;
+    repo?: string;
+    commit?: string;
+    ci_run?: string;
+  };
+  /// The planner made the plan with no committed state to diff against, so every
+  /// model rebuilds (contract `planner-embed/6`). Absent on a warm plan.
+  cold?: boolean;
 }
 
 /// A compiled-but-unsubmitted state plan.

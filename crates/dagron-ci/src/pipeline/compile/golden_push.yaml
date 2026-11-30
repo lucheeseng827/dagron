@@ -59,8 +59,15 @@ tasks:
     done
     ci_run() {
       if [ "$1" -gt 0 ]; then
-        if command -v timeout >/dev/null 2>&1; then
-          timeout -k 10 "$1" sh -ec "$2"
+        if [ -n "${ci_timeout:-}" ]; then
+          # The job's grace to stop, as dagron-ci-exec gives it (10 s
+          # unset); 0 is none: `-k 0` would mean never kill.
+          ci_grace="${CI_STEP_GRACE_SECS:-10}"
+          if [ "$ci_grace" -eq 0 ]; then
+            "$ci_timeout" -s KILL "$1" sh -ec "$2"
+          else
+            "$ci_timeout" -k "$ci_grace" "$1" sh -ec "$2"
+          fi
           return $?
         fi
         printf '%s\n' "::dagron-ci::warning::no timeout(1) in this image; the step runs without its $1 s limit" >&2
@@ -111,8 +118,15 @@ tasks:
     done
     ci_run() {
       if [ "$1" -gt 0 ]; then
-        if command -v timeout >/dev/null 2>&1; then
-          timeout -k 10 "$1" sh -ec "$2"
+        if [ -n "${ci_timeout:-}" ]; then
+          # The job's grace to stop, as dagron-ci-exec gives it (10 s
+          # unset); 0 is none: `-k 0` would mean never kill.
+          ci_grace="${CI_STEP_GRACE_SECS:-10}"
+          if [ "$ci_grace" -eq 0 ]; then
+            "$ci_timeout" -s KILL "$1" sh -ec "$2"
+          else
+            "$ci_timeout" -k "$ci_grace" "$1" sh -ec "$2"
+          fi
           return $?
         fi
         printf '%s\n' "::dagron-ci::warning::no timeout(1) in this image; the step runs without its $1 s limit" >&2
@@ -129,6 +143,15 @@ tasks:
       [ "$3" = 1 ] || exit "$2"
       printf '%s\n' "::dagron-ci::step::$1::continued" >&2
     }
+    # GNU timeout(1) stops a step and what it started; uutils' (the
+    # `timeout` of Ubuntu 25.10 on) stops only the step's shell, so
+    # GNU's is taken where an image has both (`gnutimeout` there).
+    ci_timeout="$(command -v gnutimeout 2>/dev/null || command -v timeout 2>/dev/null || :)"
+    if [ -n "$ci_timeout" ]; then
+      case "$("$ci_timeout" --version 2>/dev/null)" in
+        *uutils*) printf '%s\n' "::dagron-ci::warning::this image's timeout(1) is uutils', which stops a step past its limit but not what the step started; give the image GNU coreutils or dagron-ci-exec" >&2 ;;
+      esac
+    fi
     ci_start 1 "$CI_STEP_1_NAME"; ( export REF="$CI_STEP_1_ENV_REF"; export RUST_BACKTRACE="$CI_STEP_1_ENV_RUST_BACKTRACE"; ci_run 900 "$CI_STEP_1_RUN" ); ci_end 1 $? 0
     ci_start 2 "$CI_STEP_2_NAME"; ( ci_run 0 "$CI_STEP_2_RUN" ); ci_end 2 $? 1
     exit 0

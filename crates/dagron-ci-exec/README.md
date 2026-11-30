@@ -327,9 +327,11 @@ and say so.
 ```
 dagron-ci-exec              run the steps this environment describes
 dagron-ci-exec --speaks N   exit 0 if this binary speaks step protocol N
-dagron-ci-exec install DIR [--with node]
+dagron-ci-exec install DIR [--with node] [--with connector]
                             copy this binary to DIR/dagron-ci-exec, and the
-                            Node.js beside it to DIR/node where asked
+                            Node.js beside it to DIR/node, and
+                            dagron-step-connector (a `step: connector`
+                            task's adapter) to DIR, where asked
 dagron-ci-exec wait-no-network SECS
                             exit 0 once this pod's network is seen to be gone,
                             and 125 if it still has one after SECS seconds

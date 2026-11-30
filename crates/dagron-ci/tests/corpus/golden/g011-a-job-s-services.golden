@@ -61,6 +61,8 @@ tasks:
     image: postgres:16-alpine
     name: postgres
     ready: pg_isready
+    ready_interval_secs: 10
+    ready_timeout_secs: 60
   command:
   - sh
   - -c

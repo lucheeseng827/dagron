@@ -59,9 +59,41 @@ pub trait RunSink: Send + Sync {
 /// bool — reporting one as a failure would spend quota a tenant never used.
 /// A quota keyed on this hook therefore bounds work that *ran*, not work that
 /// was called off.
+///
+/// **Each end has a key** ([`TaskEnd::key`]): the same however often that end
+/// is told, and never the same for two ends. An end the engine marks itself is
+/// told once, after its write commits. An end written outside an engine's own
+/// completion (an approval resolved, an agent's answer, a job dagron-api
+/// refused a remote runner) is queued, and told again after a crash until an
+/// engine has counted it. A meter that keeps a ledger keeps each key once, and
+/// so counts each end once, whichever engine tells it and however often.
 #[async_trait]
 pub trait Meter: Send + Sync {
-    async fn on_task_completed(&self, _success: bool) {}
+    async fn on_task_completed(&self, _end: &TaskEnd) {}
+}
+
+/// One task's end, as [`Meter::on_task_completed`] is told of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskEnd {
+    /// This end's identity: `end:<uuid>` for an end the engine marked and
+    /// tells once, `finish:<id>` for a queued end, the same on every telling.
+    pub key: String,
+    pub task_id: String,
+    /// `succeeded`, or `failed`.
+    pub success: bool,
+}
+
+impl TaskEnd {
+    /// An end the engine marked itself, told once: a key of its own.
+    pub fn once(task_id: &str, success: bool) -> TaskEnd {
+        TaskEnd { key: format!("end:{}", uuid::Uuid::new_v4()), task_id: task_id.to_string(), success }
+    }
+
+    /// An end queued to be counted ([`dagron_core::db::claim_finishes`]): keyed
+    /// by its queue row, so a second telling is the same end.
+    pub fn queued(finish_id: i64, task_id: &str, success: bool) -> TaskEnd {
+        TaskEnd { key: format!("finish:{finish_id}"), task_id: task_id.to_string(), success }
+    }
 }
 
 /// What one poll of a deferred task's remote job found.

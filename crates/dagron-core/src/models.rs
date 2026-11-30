@@ -109,6 +109,10 @@ pub mod trigger_kind {
     pub const SOURCE: &str = "source";
     /// A CI service, for an event of a repository.
     pub const CI: &str = "ci";
+    /// A conversation's step (`ctx.workflow`, `ctx.task`): the source is
+    /// `conversation:<id>/<step key>`, one run each, and the principal
+    /// `agent:<name>`.
+    pub const CONVERSATION: &str = "conversation";
 }
 
 /// What started a run, as whatever started it recorded it: one row of
@@ -392,6 +396,7 @@ impl std::error::Error for DatastoreLowOnDisk {}
 pub fn is_capacity_refusal(e: &anyhow::Error) -> bool {
     e.downcast_ref::<MaxActiveRunsReached>().is_some()
         || e.downcast_ref::<DatastoreLowOnDisk>().is_some()
+        || e.downcast_ref::<crate::inflight::Refused>().is_some()
 }
 
 /// Whether the engine's wall clock was trustworthy when a record was written
@@ -712,6 +717,43 @@ impl std::str::FromStr for RunStatus {
     }
 }
 
+/// How much of each task's `output` a run's detail carries: its last 16 Ki
+/// characters. A task keeps up to `DAGRON_LOG_TASK_CAP_BYTES` (64 MiB by
+/// default), and a run's detail is read on every poll of its page, by every
+/// SDK `get_run` and by an agent's `dagron_get_run`. A result is short, and a
+/// failure is explained by its end, so the end is kept; the whole of it is
+/// `GET …/tasks/{tid}/output`, a window at a time (not the task's log, which
+/// is stdout and stderr together).
+pub const TASK_OUTPUT_TAIL_CHARS: usize = 16384;
+
+/// The last `n` characters of `text`, and whether anything before them was
+/// left out. Cuts on a character boundary.
+pub fn tail_chars(text: &str, n: usize) -> (&str, bool) {
+    match text.char_indices().rev().nth(n.saturating_sub(1)) {
+        Some((at, _)) if n > 0 => (&text[at..], at > 0),
+        _ if n == 0 => ("", !text.is_empty()),
+        _ => (text, false),
+    }
+}
+
+/// The characters an output's end is trimmed of before its tail is taken:
+/// space, tab, CR and LF. dagron-api's query trims the same set (`rtrim`), so
+/// the engine's run detail and dagron-api's agree.
+pub const TASK_OUTPUT_TRAILING: [char; 4] = [' ', '\t', '\r', '\n'];
+
+/// A task's `output` as a run's detail carries it: whole when it is at most
+/// [`TASK_OUTPUT_TAIL_CHARS`] characters; otherwise the last of them once its
+/// trailing whitespace ([`TASK_OUTPUT_TRAILING`]) is left out, so a failure's
+/// message followed by a page of blanks is not lost to them. The flag says the
+/// output was cut, whitespace alone included.
+pub fn output_tail(text: &str) -> (&str, bool) {
+    if !tail_chars(text, TASK_OUTPUT_TAIL_CHARS).1 {
+        return (text, false);
+    }
+    let trimmed = text.trim_end_matches(TASK_OUTPUT_TRAILING);
+    (tail_chars(trimmed, TASK_OUTPUT_TAIL_CHARS).0, true)
+}
+
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct TaskRun {
     pub id: String,
@@ -974,6 +1016,11 @@ pub struct WorkflowRun {
     pub queued_at: Option<String>,
     #[sqlx(default)]
     pub admitted_at: Option<String>,
+    /// The team the run is counted against (SCALE_ROADMAP 1.5, migration
+    /// 082/109): its workflow's `team:`, or `default`. `None` only from a
+    /// projection that does not select it.
+    #[sqlx(default)]
+    pub team: Option<String>,
 }
 
 impl WorkflowRun {
@@ -1003,6 +1050,8 @@ pub struct RunSummary {
     pub queued_at: Option<String>,
     #[sqlx(default)]
     pub admitted_at: Option<String>,
+    /// The team the run is counted against ([`WorkflowRun::team`]).
+    pub team: String,
 }
 
 /// Snapshot of run/task counts grouped by status, read fresh from the datastore
@@ -1682,10 +1731,111 @@ pub struct RunnerResult {
     pub outcome: String,
     pub exit_code: Option<i32>,
     pub output: Option<String>,
+    /// Whether a failure may be tried again ([`crate::runner::Report::retryable`]):
+    /// `false` where the runner could not see the task's process go.
+    pub retryable: bool,
     /// The task's row, as it is now: `None` for a task that is gone.
     pub run_id: Option<String>,
     /// The attempt before the claim (the claim counted one more).
     pub attempt: i64,
     /// The task's stored spec.
     pub input: Option<String>,
+}
+
+/// What a run's attestation is built from, read when its end is attested
+/// (`db::attestation_material`): the run, the spec it was made from (its own
+/// definition row, written at its creation and never updated), and its tasks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunMaterial {
+    pub workflow: String,
+    /// The exact spec text the run was created from.
+    pub spec: String,
+    pub status: String,
+    pub created_at: String,
+    pub finished_at: Option<String>,
+    /// By name.
+    pub tasks: Vec<TaskMaterial>,
+}
+
+/// One task of a [`RunMaterial`].
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct TaskMaterial {
+    pub name: String,
+    pub status: String,
+    pub attempt: i64,
+    /// Its stored spec, as expanded and dispatched (`TaskSpec` JSON).
+    pub input: Option<String>,
+    pub output: Option<String>,
+    pub finished_at: Option<String>,
+    /// The envelope its last claim went out under, canonical; `None` where
+    /// that claim went out with none (`db::dispatched_isolation`).
+    pub dispatched_isolation: Option<String>,
+}
+
+/// A record signed for appending to its key's chain
+/// (`db::append_attestation`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedAttestation {
+    /// Hex SHA-256 of `bytes`: the record's identity, and the next one's `prev`.
+    pub digest: String,
+    /// The exact bytes signed (`Attestation::to_bytes`), as text.
+    pub bytes: String,
+    /// The signature over `bytes`, standard base64.
+    pub signature: String,
+}
+
+/// What an append did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttestationAppended {
+    /// Appended as `seq` of its key's chain.
+    New { seq: i64, digest: String },
+    /// The end was attested already, by this engine or another.
+    Already,
+}
+
+/// A record as the ledger keeps it (`db::run_attestations`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+pub struct StoredAttestation {
+    pub key_id: String,
+    pub seq: i64,
+    pub run_id: String,
+    pub end_id: String,
+    pub digest: String,
+    pub prev: Option<String>,
+    pub bytes: String,
+    pub signature: String,
+    pub created_at: String,
+}
+
+#[cfg(test)]
+mod tail_chars_tests {
+    use super::tail_chars;
+
+    #[test]
+    fn the_tail_is_whole_characters_and_says_when_it_cut() {
+        assert_eq!(tail_chars("héllo", 3), ("llo", true));
+        assert_eq!(tail_chars("héllo", 4), ("éllo", true));
+        assert_eq!(tail_chars("héllo", 5), ("héllo", false));
+        assert_eq!(tail_chars("héllo", 50), ("héllo", false));
+        assert_eq!(tail_chars("", 3), ("", false));
+        assert_eq!(tail_chars("ab", 0), ("", true));
+    }
+
+    /// A failure's message followed by more blanks than the tail holds is
+    /// still what the run detail shows.
+    #[test]
+    fn an_output_is_cut_after_its_trailing_whitespace() {
+        use super::{output_tail, TASK_OUTPUT_TAIL_CHARS as N};
+        let padded = format!("ERROR\n{}", " ".repeat(N));
+        assert_eq!(output_tail(&padded), ("ERROR", true));
+        let long = format!("{}ERROR\r\n\t{}", "x".repeat(N), " \n".repeat(N));
+        let (tail, cut) = output_tail(&long);
+        assert!(cut);
+        assert_eq!(tail.chars().count(), N);
+        assert!(tail.ends_with("xERROR"));
+        // Short enough: whole, its whitespace kept.
+        assert_eq!(output_tail("ok \n"), ("ok \n", false));
+        let exact = "y".repeat(N);
+        assert_eq!(output_tail(&exact), (exact.as_str(), false));
+    }
 }

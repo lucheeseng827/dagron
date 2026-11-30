@@ -370,6 +370,9 @@ lines of dagron-ci's log that begin `fleet:`.
   wrong webhook secret, `unknown_repo` a repository nobody connected.
 - `dagron_ci_commit_statuses_total{outcome}`: `refused` is a status GitHub
   will not take, `rate_limited` one waiting on GitHub's limit.
+- `dagron_ci_pr_comments_total{outcome}`, with `CI_GITHUB_PR_COMMENT=on`:
+  `refused` is usually the App lacking `pull requests: write`, and
+  `failed` or `rate_limited` comments that are behind their runs.
 - `dagron_ci_checkout_tokens_total{outcome}`: `refused` and `failed` are
   checkouts that will fail.
 - `/readyz` answers when the database does.
@@ -597,8 +600,25 @@ DAGRON_DOCKER_DAEMON=dind
 Each job of a trusted run is then given a daemon of its own: a privileged
 container of that image beside it (unprivileged on Sysbox, below), which it
 reaches as `DOCKER_HOST`, with
-the job's workspace at the job's own path, removed when the job ends with
-whatever it built.
+the job's workspace and the job's `/tmp` at the job's own paths, removed
+when the job ends with whatever it built.
+
+- **What the daemon sees of the job** is what a hosted runner's daemon
+  sees that matters to a `docker run -v`: the workspace, `/tmp` (a volume
+  the job and its daemon share, made for the job and removed with it), and
+  the operator's own mounts (`DAGRON_DOCKER_MOUNTS`). A step that bind-mounts
+  a `mktemp -d` directory, as the image smokes and kits do, finds its files.
+  Nothing else of the job's filesystem is shared: a path under `$HOME` or
+  the image's directories, named to the daemon, is an empty directory it
+  makes. Sharing `/tmp` moves no line of isolation: the job drives a
+  privileged daemon already, and the daemon reads only what the job wrote.
+  It needs the step runner's image of this version or later
+  (`DAGRON_CI_EXEC_IMAGE`), whose `/tmp` the volume starts as, sticky and
+  writable by anyone; an older one gives a `/tmp` only root may write.
+  The volume is the init container's, which runs for a task with a
+  workspace: every workflow job, and every `.dagron/ci` job with steps. A
+  task that asks for a daemon and no workspace (`workspace: ~`, or a bare
+  command) shares neither: it and its daemon each have their own `/tmp`.
 
 - **A daemon's container is root on the engine's host**, and can read what
   the host's other containers hold. List only the repositories whose

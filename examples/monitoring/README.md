@@ -1,7 +1,8 @@
 # Monitoring dagron with Prometheus + Grafana
 
 A ready-to-run monitoring stack: **Prometheus** scrapes the dagron engine's
-built-in metrics and **Grafana** renders eight bundled dashboards.
+built-in metrics, and dagron-ci's, and **Grafana** renders nine bundled
+dashboards.
 
 Every metric, what it means, how to query it and what to alert on is in the
 [metrics guide](../../docs/METRICS.md).
@@ -20,6 +21,7 @@ Every metric, what it means, how to query it and what to alert on is in the
 | dagron — dead letter queue | What could not become a run? |
 | dagron — instance metrics | Is each engine process healthy as a process? |
 | dagron — health and latency | Is dagron itself up and fast? |
+| dagron — CI | Is dagron-ci taking webhooks, running what they ask for and telling the forge? |
 
 Screenshots of each are in the [metrics guide](../../docs/METRICS.md#dashboards).
 They are tested on Grafana 13.2.3, use only built-in panels, and need no plugins.
@@ -62,9 +64,42 @@ docker compose -f examples/monitoring/compose.yaml up -d
 Generate some traffic (see the [how-to guide](../../docs/HOWTO.md)) and the
 panels fill in within a scrape interval (15s).
 
+## dagron-ci
+
+The CI dashboard reads dagron-ci's own `GET /metrics` (on its `CI_LISTEN`
+port, 8090, unauthenticated like the engine's), the `dagron-ci` job in
+[`prometheus/prometheus.yml`](prometheus/prometheus.yml), beside the engine's
+series for the runs and jobs it starts. In `compose.ci.yaml`, dagron-ci is
+`pod:8090`, and the engine keeps its API on the pod's loopback, where no
+Prometheus reaches it. [`compose.ci-engine.yaml`](compose.ci-engine.yaml) is
+an overlay that puts the pod on a network of its own, `dagron-ci-metrics`,
+and binds the engine's API there alone (`pod:8787`, the `dagron-ci-engine`
+job), beside dagron-ci's `pod:8090`. It publishes nothing more to the host,
+and the stack's own network does not reach the engine's API. Join only this
+stack to that network: the engine's API takes no credential. Start that stack
+with it, and this one on its network:
+
+```sh
+# in the module directory
+docker compose -f compose.ci.yaml -f examples/monitoring/compose.ci-engine.yaml up -d
+DAGRON_NETWORK=dagron-ci-metrics \
+  docker compose -f examples/monitoring/compose.yaml up -d
+```
+
+The network is `172.31.250.0/24`, with the pod at `172.31.250.10`. Where that
+subnet is taken on the host, set `DAGRON_METRICS_SUBNET` and
+`DAGRON_METRICS_ADDR` (an address inside it) for the first command.
+
+Prometheus finds each target by its
+name in DNS, so the stack this one is not on has no targets, rather than
+targets that are down: *Engines up* and the `Job` filter count the engines
+that are there. Each target's `instance` is its address, one for each
+replica, and its `target` label the name it was found by. Under the Helm
+chart, point the job at the `<release>-ci` Service.
+
 ## Pointing at an engine elsewhere
 
-Edit [`prometheus/prometheus.yml`](prometheus/prometheus.yml) `targets`:
+Edit [`prometheus/prometheus.yml`](prometheus/prometheus.yml): the `names` and `port` of a job, or a `static_configs` target in its place:
 
 - Engine on the host (not in the compose network): `host.docker.internal:8787`
   and drop the `dagron` external network from `compose.yaml`.
@@ -76,7 +111,8 @@ Edit [`prometheus/prometheus.yml`](prometheus/prometheus.yml) `targets`:
 | File | Purpose |
 | --- | --- |
 | `compose.yaml` | Prometheus + Grafana, wired to the dagron network |
-| `prometheus/prometheus.yml` | scrape config (engine `:8787/metrics`) |
+| `prometheus/prometheus.yml` | scrape config (engine `:8787/metrics`, dagron-ci `:8090/metrics`) |
+| `compose.ci-engine.yaml` | overlay for `compose.ci.yaml`: its engine's `/metrics` on that stack's network |
 | `grafana/provisioning/` | datasource + dashboard auto-provisioning |
 | `grafana/dashboards/*.json` | the dashboard models |
 | `grafana/generate-dashboards.mjs` | writes every dashboard except the overview; edit it and re-run `node generate-dashboards.mjs` rather than editing that JSON |

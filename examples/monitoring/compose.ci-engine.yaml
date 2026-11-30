@@ -1,0 +1,59 @@
+# An overlay for the module's compose.ci.yaml, for monitoring it with this
+# directory's stack.
+#
+# compose.ci.yaml keeps the engine's API on the pod's loopback. Here the pod
+# also joins a network of its own, `dagron-ci-metrics`, at a fixed address,
+# and the engine's API (and its /metrics) is bound to that
+# address alone, in place of loopback. What is exposed, and to whom:
+#   - on `dagron-ci-metrics`: the engine's API (`pod:8787`) and dagron-ci's
+#     port (`pod:8090`), to what joins that network. Join only Prometheus to
+#     it (README.md): the engine's API takes no credential, so whatever is
+#     there can call every route of it, not only /metrics. Never name it as a
+#     job network (DAGRON_DOCKER_NETWORK).
+#   - on the stack's own network, where Postgres is: dagron-ci's port, as
+#     without this overlay, and not the engine's API.
+#   - on the host: nothing more; the pod publishes the same two ports.
+#
+# Its subnet is DAGRON_METRICS_SUBNET (172.31.250.0/24) and the pod's address
+# on it DAGRON_METRICS_ADDR (172.31.250.10): set both where that subnet is
+# taken on the host (`docker network inspect` says), the address inside it.
+#
+#   docker compose -f compose.ci.yaml -f examples/monitoring/compose.ci-engine.yaml up -d
+#   DAGRON_NETWORK=dagron-ci-metrics docker compose -f examples/monitoring/compose.yaml up -d
+services:
+  pod:
+    networks:
+      default: {}
+      metrics:
+        ipv4_address: ${DAGRON_METRICS_ADDR:-172.31.250.10}
+
+  engine:
+    environment:
+      API_ADDR: ${DAGRON_METRICS_ADDR:-172.31.250.10}:8787
+
+  # The engine's API is no longer on loopback: the gate waits for it at the
+  # address it is now on.
+  schema-gate:
+    command:
+      - sh
+      - -c
+      - |
+        i=0
+        until nc -z ${DAGRON_METRICS_ADDR:-172.31.250.10} 8787 2>/dev/null; do
+          i=$$((i+1))
+          if [ $$i -ge 120 ]; then
+            echo "schema-gate: the engine did not open :8787 within 60s; starting dagron-api anyway" >&2
+            exit 0
+          fi
+          sleep 0.5
+        done
+        echo "schema-gate: the engine's migrations are in; releasing dagron-api"
+
+networks:
+  metrics:
+    # Named, so that the monitoring stack joins it by this name whatever the
+    # project's is.
+    name: dagron-ci-metrics
+    ipam:
+      config:
+        - subnet: ${DAGRON_METRICS_SUBNET:-172.31.250.0/24}

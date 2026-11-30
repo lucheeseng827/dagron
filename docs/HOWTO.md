@@ -905,9 +905,11 @@ attempt has services of its own.
 | `name` | required: lowercase letters, digits and `-`, beginning with a letter. The task reaches the service by it |
 | `image` | required. May name the run's parameters. Fetched as the task's `image_pull_policy` says |
 | `args` | what the image's entrypoint is given, in place of the image's own command |
-| `env` | a list of names and values, as a task's. Plain values: a `value_from` is refused, and no secret is given to a service |
+| `env` | a list of names and values, as a task's, and a secret as a task's is written: `value_from: { secret: NAME }` (below) |
 | `ready` | a command run in the service's own container until it exits 0: one line for `sh -c`, or a list of a program and its arguments for an image with no shell. Left out, a service is ready once it has started |
 | `ready_timeout_secs` | how long `ready` has to succeed: 60 unless set, at most 600 |
+| `ready_interval_secs` | how long to wait before each run of `ready`, the first among them, as a health check's interval: unset, it is run at once and every half second. Set it for an image that answers while it sets itself up and then starts again (`postgres` does) |
+| `ready_probe_timeout_secs` | how long one run of `ready` may take: 10 unless set, at most 600 |
 | `resources` | `requests` and `limits`, as a task's. Kubernetes only |
 
 - **Where the task finds one.** At its name, on the port the image listens
@@ -924,6 +926,24 @@ attempt has services of its own.
   starts as root and then changes user does not start: Postgres's own does
   that, unless it is given a uid to run as.
 - **A task has at most eight**, and only a task that runs a command has any.
+- **A secret in a service's environment** is written as a task's is, and
+  read from the same stores when the task is dispatched: the run's
+  environment's, then the engine's own (`DAGRON_SECRET_<NAME>`, the secrets
+  directory), or a remote runner's where its secrets stay home. One that
+  cannot be read fails the attempt before anything starts. On Kubernetes the
+  task's Secret holds it, under `svc.<service>.<VAR>`, and the service's
+  container reads it by reference, so it is not in the pod's spec (unless
+  `DAGRON_TASK_SECRET_ENV=inline`, as for the task's own). It is masked in
+  the task's log and in what a service that is not ready said. dagron-ci's
+  pipelines and the importers still give a service plain values.
+
+  ```yaml
+      services:
+        - name: db
+          image: postgres:16-alpine
+          env:
+            - { name: POSTGRES_PASSWORD, value_from: { secret: db-password } }
+  ```
 
 | Executor | A service |
 | --- | --- |

@@ -190,6 +190,24 @@ pub enum StatusOutcome {
 
 const STATUSES: [&str; 4] = ["posted", "refused", "failed", "rate_limited"];
 
+/// What became of each write of a pull request's summary comment that fell
+/// due (CI_GITHUB_PR_COMMENT): `dagron_ci_pr_comments_total{outcome}`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommentOutcome {
+    /// Made, or edited in place.
+    Written = 0,
+    /// It already says what there is to say: no call to the forge.
+    Unchanged = 1,
+    /// The forge refused it, and would again: left until a run changes.
+    Refused = 2,
+    /// Failed or timed out: retried after a pause.
+    Failed = 3,
+    /// Retried once the forge allows.
+    RateLimited = 4,
+}
+
+const COMMENTS: [&str; 5] = ["written", "unchanged", "refused", "failed", "rate_limited"];
+
 /// What became of each request for a checkout's credential:
 /// `dagron_ci_checkout_tokens_total{outcome}`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -240,6 +258,7 @@ pub struct Metrics {
     polled_events: AtomicU64,
     api: [AtomicU64; 10],
     statuses: [AtomicU64; 4],
+    comments: [AtomicU64; 5],
     checkouts: [AtomicU64; 5],
     reopened: [AtomicU64; 4],
     /// Changes the reporter was told of through its cells' outboxes, and
@@ -306,6 +325,11 @@ impl Metrics {
     /// A commit status ended as `outcome` says.
     pub fn commit_status(&self, outcome: StatusOutcome) {
         self.statuses[outcome as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A pull request's summary comment that fell due ended as `outcome` says.
+    pub fn pr_comment(&self, outcome: CommentOutcome) {
+        self.comments[outcome as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     /// A request for a checkout's credential ended as `outcome` says.
@@ -461,6 +485,19 @@ impl Metrics {
                 out,
                 "dagron_ci_commit_statuses_total{{outcome=\"{outcome}\"}} {}",
                 self.statuses[i].load(Ordering::Relaxed)
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP dagron_ci_pr_comments_total Writes of a pull request's summary comment that fell due (CI_GITHUB_PR_COMMENT=on), by outcome: written (made or edited), unchanged (it already said so; no call), refused (not retried until a run changes), failed (retried), rate_limited (retried once the forge allows)."
+        );
+        let _ = writeln!(out, "# TYPE dagron_ci_pr_comments_total counter");
+        for (i, outcome) in COMMENTS.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "dagron_ci_pr_comments_total{{outcome=\"{outcome}\"}} {}",
+                self.comments[i].load(Ordering::Relaxed)
             );
         }
 
@@ -654,6 +691,58 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn each_comment_outcome_counts_under_its_own_label() {
+        use CommentOutcome::*;
+        for (outcome, label) in [
+            (Written, "written"),
+            (Unchanged, "unchanged"),
+            (Refused, "refused"),
+            (Failed, "failed"),
+            (RateLimited, "rate_limited"),
+        ] {
+            let m = Metrics::default();
+            m.pr_comment(outcome);
+            let text = m.render(None, &[]);
+            assert!(
+                text.contains(&format!(
+                    "dagron_ci_pr_comments_total{{outcome=\"{label}\"}} 1\n"
+                )),
+                "{outcome:?} counted elsewhere: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn pr_comments_are_counted_by_outcome_from_zero() {
+        let m = Metrics::default();
+        let text = m.render(None, &[]);
+        for outcome in COMMENTS {
+            assert!(
+                text.contains(&format!(
+                    "dagron_ci_pr_comments_total{{outcome=\"{outcome}\"}} 0\n"
+                )),
+                "{text}"
+            );
+        }
+        m.pr_comment(CommentOutcome::Written);
+        m.pr_comment(CommentOutcome::Written);
+        m.pr_comment(CommentOutcome::RateLimited);
+        let text = m.render(None, &[]);
+        assert!(
+            text.contains("dagron_ci_pr_comments_total{outcome=\"written\"} 2\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("dagron_ci_pr_comments_total{outcome=\"rate_limited\"} 1\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("dagron_ci_pr_comments_total{outcome=\"failed\"} 0\n"),
+            "{text}"
+        );
     }
 
     #[test]

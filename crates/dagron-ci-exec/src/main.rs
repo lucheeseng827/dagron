@@ -8,9 +8,11 @@ use dagron_ci_exec::PROTOCOLS;
 const USAGE: &str = "\
 usage: dagron-ci-exec              run the steps this environment describes (step protocol 1 or 2)
        dagron-ci-exec --speaks N    exit 0 if this binary speaks step protocol N
-       dagron-ci-exec install DIR [--with node]
-                                    copy this binary to DIR/dagron-ci-exec, and the
-                                    Node.js beside it to DIR/node where asked
+       dagron-ci-exec install DIR [--with node] [--with connector]
+                                    copy this binary to DIR/dagron-ci-exec, and where
+                                    asked the Node.js beside it to DIR/node and the
+                                    connector adapter beside it to
+                                    DIR/dagron-step-connector
        dagron-ci-exec container SPEC
                                     run a step in an image of its own, as SPEC (which the
                                     step runner writes) says, in a container the engine
@@ -51,20 +53,22 @@ fn main() -> ExitCode {
         }
         [Some("matrix")] => matrix(),
         [Some("install"), _, rest @ ..] => {
-            // What is installed with it: `--with node`, and nothing else.
-            let mut with_node = false;
+            // What is installed with it: `--with node`, `--with connector`,
+            // and nothing else.
+            let (mut with_node, mut with_connector) = (false, false);
             for pair in rest.chunks(2) {
                 match pair {
                     [Some("--with"), Some("node")] => with_node = true,
+                    [Some("--with"), Some("connector")] => with_connector = true,
                     _ => {
                         eprintln!(
-                            "dagron-ci-exec: install takes --with node, and no other\n{USAGE}"
+                            "dagron-ci-exec: install takes --with node and --with connector, and no other\n{USAGE}"
                         );
                         return ExitCode::from(FAILED);
                     }
                 }
             }
-            install(std::path::Path::new(&args[1]), with_node)
+            install(std::path::Path::new(&args[1]), with_node, with_connector)
         }
         [Some("container"), Some(_)] => {
             let code = dagron_ci_exec::container::run(std::path::Path::new(&args[1]));
@@ -454,9 +458,11 @@ fn write_result(path: &std::path::Path, json: &str) -> std::io::Result<()> {
 /// task's workspace, from an image with nothing else in it. `dagron-ci-cache`
 /// goes with it where the image has it beside this one, and, `with_node`,
 /// the Node.js a JavaScript action runs on (`node` beside this binary, a
-/// directory), which an image that holds none fails to install.
+/// directory), which an image that holds none fails to install; and,
+/// `with_connector`, `dagron-step-connector`, the adapter a `step: connector`
+/// task runs in a connector's own image, likewise.
 #[cfg(unix)]
-fn install(dir: &std::path::Path, with_node: bool) -> ExitCode {
+fn install(dir: &std::path::Path, with_node: bool, with_connector: bool) -> ExitCode {
     use std::os::unix::fs::PermissionsExt;
 
     let put = |from: &std::path::Path, name: &str| -> std::io::Result<std::path::PathBuf> {
@@ -477,6 +483,19 @@ fn install(dir: &std::path::Path, with_node: bool) -> ExitCode {
             .filter(|p| p.is_file())
         {
             put(&cache, "dagron-ci-cache")?;
+        }
+        if with_connector {
+            let adapter = me
+                .parent()
+                .map(|d| d.join("dagron-step-connector"))
+                .filter(|p| p.is_file())
+                .ok_or_else(|| {
+                    std::io::Error::other(
+                        "this image holds no dagron-step-connector to install (beside \
+                         dagron-ci-exec)",
+                    )
+                })?;
+            put(&adapter, "dagron-step-connector")?;
         }
         if with_node {
             let node = me
@@ -542,6 +561,6 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()
 }
 
 #[cfg(not(unix))]
-fn install(_: &std::path::Path, _: bool) -> ExitCode {
+fn install(_: &std::path::Path, _: bool, _: bool) -> ExitCode {
     run()
 }

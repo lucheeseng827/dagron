@@ -67,3 +67,9 @@ regex = "1"
 # Decrypting an environment's stored secrets (`secrets`), for the engine and
 # for dagron-api alike. Free of sqlx and of this crate, so no cycle.
 dagron-crypto = { path = "../dagron-crypto" }
+# The recipe language `step: csv-clean` runs, so expansion refuses a malformed
+# `with:` by the step's own rules (`steps`). Parsing only, no I/O.
+dagron-recipe = { path = "../dagron-recipe" }
+# The extract steps' configuration (`step: sql-export`, `step: http-extract`),
+# for the same check of their `with:`. Parsing only: no client, no driver.
+dagron-extract = { path = "../dagron-extract" }

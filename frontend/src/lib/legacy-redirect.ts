@@ -28,9 +28,9 @@ export const LEGACY_REDIRECT = `(function(){
     if (seg[0] === "runs" && seg[1] === "archive" && seg[2]) {
       return go("/runs/archive/", seg[2]);
     }
-    // /runs/<id>  ->  /runs/detail/?id=<id>   ("detail" and "archive" are pages)
+    // /runs/<id>  ->  /runs/detail/?id=<id>   ("detail", "archive", "job" are pages)
     if (seg[0] === "runs" && seg.length === 2 &&
-        seg[1] !== "detail" && seg[1] !== "archive") {
+        seg[1] !== "detail" && seg[1] !== "archive" && seg[1] !== "job") {
       return go("/runs/detail/", seg[1]);
     }
     // /workflows/<id>/history  ->  /workflows/history/?id=<id>

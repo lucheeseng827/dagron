@@ -11,11 +11,12 @@ The dead-letter queue holds **submissions that never became runs**. A payload
 arrived from a source, could not be turned into a workflow, and was parked so
 ingestion could carry on instead of nack-looping on it forever.
 
-Two ways a submission gets there:
+Three ways a submission gets there:
 
 | failure | behaviour |
 |---|---|
 | It does not parse into a DAG | Parked **immediately** — redelivering the same bytes can never succeed. |
+| It expands to more tasks than `MAX_INFLIGHT_TASKS` lets be in flight at once | Parked **immediately** — it could never be admitted, however much finishes. Redrive it once the cap allows it. A run that fits the cap but not the room left right now is not parked: it is nacked and taken once there is room. |
 | `create_run` fails (a DB blip, say) | Nacked and retried, then parked once it has failed the configured number of times. |
 
 **A run that failed is not a dead letter.** It parsed, it started, tasks ran.
@@ -121,8 +122,8 @@ configuration.
   of a poison payload occupying the ingestion path longer before it parks.
 - **Lower** parks faster and keeps the queue moving, at the cost of parking
   submissions that a moment's patience would have admitted.
-- It does **not** apply to parse failures. Those are deterministic and park on
-  the first attempt whatever this is set to.
+- It does **not** apply to parse failures, or to a run past the whole task cap.
+  Those are deterministic and park on the first attempt whatever this is set to.
 
 ## Watching it
 

@@ -53,7 +53,14 @@ schedules and backfill fire exactly once across N replicas.
   an implementation enforcing a quota: a parked task holds no worker and never
   traverses the worker-result path, so a hook wired only there would not see it.
   Cancellation is *not* reported here — a cancelled task neither succeeded nor
-  failed, and the hook takes a `bool`.
+  failed. The hook is told a `TaskEnd { key, task_id, success }`.
+  - `key` names that one end, the same however often it is told.
+  - An end the engine marks itself is told once.
+  - An end written outside the engine (an approval resolved, an agent's
+    answer, a job dagron-api refused a remote runner) is queued. It is told
+    again, under the same key, if the engine that claimed it died before it
+    was counted.
+  - So a meter that keeps a ledger keyed by `key` counts each end once.
 - **Ops surface (feature `ops`)** — the axum management API plus the leadership-gated
   `cron`, `gc`, DB-`schedule` and paced-backfill loops, coordinated by a
   `leadership` lease so time-sources fire on exactly one node.

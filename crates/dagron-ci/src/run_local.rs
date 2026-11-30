@@ -1137,9 +1137,10 @@ fn engine_command(plan: &Plan<'_>, dir: &Path) -> Result<Command, String> {
     for name in plan.settings {
         cmd.env_remove(name);
     }
-    // And every DAGRON_ variable, listed or not: the namespace is dagron's.
+    // And every variable in dagron's namespace or the step protocol's,
+    // listed or not ([`not_inherited`]).
     for (name, _) in std::env::vars_os() {
-        if name.to_str().is_some_and(|n| n.starts_with("DAGRON_")) {
+        if name.to_str().is_some_and(not_inherited) {
             cmd.env_remove(&name);
         }
     }
@@ -1192,6 +1193,33 @@ fn engine_command(plan: &Plan<'_>, dir: &Path) -> Result<Command, String> {
         cmd.process_group(0);
     }
     Ok(cmd)
+}
+
+/// Whether a variable of this environment is kept from the engine, and so
+/// from the local tasks, which inherit the engine's.
+///
+/// `DAGRON_` is dagron's namespace. `CI_STEP_` is the step protocol's: a run
+/// started inside a job, as dagron-ci's own tests are in a job dagron-ci
+/// runs, would otherwise hand the job's steps to its tasks. A task of one
+/// step would see the job's `CI_STEP_2_RUN`, which dagron-ci-exec refuses,
+/// and its step 1 the variables of the job's step 1.
+///
+/// On Windows a variable's name is matched as Windows reads it, whatever
+/// its case: there `ci_step_count` is `CI_STEP_COUNT`.
+fn not_inherited(name: &str) -> bool {
+    not_inherited_on(name, cfg!(windows))
+}
+
+fn not_inherited_on(name: &str, any_case: bool) -> bool {
+    ["DAGRON_", "CI_STEP_"].iter().any(|prefix| {
+        name.get(..prefix.len()).is_some_and(|head| {
+            if any_case {
+                head.eq_ignore_ascii_case(prefix)
+            } else {
+                head == *prefix
+            }
+        })
+    })
 }
 
 /// A directory for one run, this user's alone.

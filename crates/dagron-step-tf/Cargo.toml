@@ -1,0 +1,24 @@
+[package]
+name = "dagron-step-tf"
+version = "0.1.0"
+edition = "2021"
+# MSRV — see the root Cargo.toml for how 1.88 was measured.
+rust-version = "1.88"
+description = "dagron Terraform/OpenTofu step — a saved plan's `show -json` reduced to the graph of what it changes, for the console to draw at the approval gate."
+
+[[bin]]
+name = "dagron-step-tf"
+path = "src/main.rs"
+
+[lib]
+name = "dagron_step_tf"
+path = "src/lib.rs"
+
+[dependencies]
+# No async runtime and no HTTP: it reads one document from stdin and writes one
+# to stdout. Terraform or OpenTofu is the task's own binary, never this crate's.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+# Only for `--version`, answered the way every other dagron binary answers it.
+dagron-logging = { path = "../dagron-logging" }

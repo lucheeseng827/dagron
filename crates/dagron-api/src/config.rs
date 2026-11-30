@@ -20,6 +20,9 @@ use std::sync::OnceLock;
 /// whether the value is a secret. Keep sorted; docs/CONFIG.md mirrors it.
 pub struct Knob {
     pub name: &'static str,
+    // Written down beside the name for the reader (docs/CONFIG.md mirrors
+    // it); nothing in the binary prints it.
+    #[allow(dead_code)]
     pub default: &'static str,
     pub redact: bool,
 }
@@ -53,6 +56,10 @@ pub fn knobs() -> &'static [Knob] {
                 "DAGRON_CACHE_URL",
                 "— (workflow artifacts listed, not downloaded)",
             ),
+            // Where the console's run requests are relayed (POST /api/ci/runs),
+            // and whether the caller's credential may go there over http://.
+            K("DAGRON_CI_ALLOW_PLAINTEXT_CREDENTIAL", "false"),
+            KR("DAGRON_CI_URL", "— (CI run relay off)"),
             K("DAGRON_COOKIE_SECURE", "true"),
             K("DAGRON_DB_ACQUIRE_TIMEOUT_MS", "10000"),
             K("DAGRON_DB_MAX_CONNECTIONS", "8"),
@@ -125,10 +132,13 @@ pub fn knobs() -> &'static [Knob] {
             K("DAGRON_PW_HASH_CONCURRENCY", "2"),
             K("DAGRON_READY_REQUIRE_LISTENER", "false"),
             K("DAGRON_READY_TIMEOUT_MS", "500 (floor 50)"),
+            // A read replica's horizon (SCALE_ROADMAP 1.2).
+            K("DAGRON_REPLICA_HORIZON_SECS", "300"),
             // The remote runner protocol (`routes::runner`).
             K("DAGRON_RUNNER_BODY_LIMIT", "16777216 (16 MiB)"),
             K("DAGRON_RUNNER_CLAIM_RECHECK_MS", "1000 (floor 100)"),
             K("DAGRON_RUNNER_MIN_VERSION", "— (any release)"),
+            K("DAGRON_RUN_LIST_MAX_DAYS", "0 (off)"),
             K("DAGRON_SESSION_LEASE_SECS", "90 (floor 15)"),
             K("DAGRON_SESSION_TTL_SECS", "604800 (7 days)"),
             K("DAGRON_SHUTDOWN_DRAIN_MS", "15000"),
@@ -136,6 +146,7 @@ pub fn knobs() -> &'static [Knob] {
             K("DAGRON_SQLITE_POLL_MS", "500 (floor 50; the sqlite build)"),
             K("DAGRON_TRUST_PROXY_HEADERS", "false"),
             KR("DATABASE_LISTEN_URL", "— (share the pool DSN)"),
+            KR("DATABASE_REPLICA_URL", "— (history read from the primary)"),
             KR("DATABASE_URL", "(required)"),
             K("GC_ARCHIVE_DIR", "— (archive reads off)"),
             K("GC_ARCHIVE_URL", "— (archive reads off)"),
@@ -147,6 +158,11 @@ pub fn knobs() -> &'static [Knob] {
             K("LOG_FORMAT", "full"),
             K("LOG_LEVEL", "info"),
             K("LOG_SPAN_EVENTS", "— (off)"),
+            // A submit's in-flight valve, as the engine's POST /runs holds it;
+            // off here unless set, where the engine's runs default to 64.
+            K("MAX_INFLIGHT_RUNS", "0 (off)"),
+            K("MAX_INFLIGHT_RUNS_PER_TEAM", "— (no team capped)"),
+            K("MAX_INFLIGHT_TASKS", "0 (off)"),
             // The engine's pools, which a remote runner's claims count
             // against as an engine's do: set them the same on both.
             K("POOLS", "— (no pools)"),

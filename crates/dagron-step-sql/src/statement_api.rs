@@ -540,7 +540,7 @@ impl Ask {
             Mode::Scalar => Some(2),
             // One past the budget, so a result over it is refused, not trimmed to fit.
             Mode::Rows => Some(max_rows.saturating_add(1)),
-            Mode::Exec | Mode::Script => None,
+            Mode::Exec | Mode::Script | Mode::Export => None,
         };
         Ask { mode, row_limit, timeout_secs }
     }

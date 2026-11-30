@@ -20,11 +20,13 @@ const PRE: React.CSSProperties = {
   wordBreak: "break-word",
 };
 
-const TONE: Record<string, string> = {
+/// A step's colour, by how it reads (`stepReads`).
+export const TONE: Record<string, string> = {
   ok: "var(--green)",
   failed: "var(--red)",
   running: "var(--blue)",
   unknown: "var(--dim)",
+  skipped: "var(--dim)",
 };
 
 const LEVEL: Record<CiAnnotation["level"], string> = {
@@ -67,7 +69,8 @@ export default function CiLogView({
             );
           }
           const reads = stepReads(segment.step, running);
-          const open = chosen[i] ?? reads.tone !== "ok";
+          // A step that never ran has nothing to show but that.
+          const open = chosen[i] ?? (reads.tone !== "ok" && reads.tone !== "skipped");
           return (
             <StepRows
               key={i}
@@ -126,7 +129,9 @@ function StepRows({
         </span>
         <span style={{ marginLeft: "auto", color, whiteSpace: "nowrap", fontSize: 11.5 }}>{label}</span>
       </button>
-      {open && <pre style={PRE}>{step.lines.length ? step.lines.join("\n") : "(no output)"}</pre>}
+      {open && (
+        <pre style={PRE}>{step.lines.length ? step.lines.join("\n") : step.skipped ? "(did not run)" : "(no output)"}</pre>
+      )}
     </div>
   );
 }

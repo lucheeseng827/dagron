@@ -190,8 +190,7 @@ async fn the_engine_s_credential_goes_with_a_trusted_run_s_pull_alone() {
     let err = without
         .execute(&from("r-none"))
         .await
-        .err()
-        .expect("a pull as no one is refused");
+        .expect_err("a pull as no one is refused");
     assert!(
         format!("{err:#}").contains("could not be pulled"),
         "{err:#}"
@@ -206,8 +205,7 @@ async fn the_engine_s_credential_goes_with_a_trusted_run_s_pull_alone() {
     let err = with
         .execute(&confined)
         .await
-        .err()
-        .expect("a run that is not trusted pulls as no one");
+        .expect_err("a run that is not trusted pulls as no one");
     assert!(
         format!("{err:#}").contains("could not be pulled"),
         "{err:#}"

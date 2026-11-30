@@ -124,13 +124,15 @@ const MAX_BATCHES_PER_SWEEP: usize = 50;
 /// Run the GC sweep loop until the process exits. `retention_secs` is the age
 /// past `finished_at` after which a terminal run is eligible for deletion;
 /// `interval_secs` is how often to sweep. With an [`ArchiveSink`], runs are
-/// exported there before being purged (and kept if the export fails).
+/// exported there before being purged (and kept if the export fails). Each
+/// run purged is counted (`scheduler_gc_runs_purged_total`).
 pub async fn run(
     pool: db::Pool,
     retention_secs: i64,
     interval_secs: u64,
     is_leader: Arc<AtomicBool>,
     archive: Option<ArchiveSink>,
+    metrics: Arc<dagron_core::metrics::Metrics>,
 ) {
     // A non-positive retention would make the cutoff `now` or a *future* time,
     // deleting all (or recent) terminal runs. Refuse to run rather than risk
@@ -147,33 +149,80 @@ pub async fn run(
             continue;
         }
         let cutoff = (chrono::Utc::now() - chrono::TimeDelta::seconds(retention_secs)).to_rfc3339();
-        match &archive {
-            Some(sink) => match sweep_archive(&pool, &cutoff, sink).await {
-                Ok((0, _)) => {}
-                Ok((archived, purged)) => {
-                    info!(archived, purged, %cutoff, "retention GC archived + purged old runs")
-                }
-                Err(e) => warn!(error = %e, "retention GC archive sweep failed"),
-            },
-            None => match db::gc_old_runs(&pool, &cutoff).await {
-                Ok(0) => {}
-                Ok(n) => info!(deleted = n, %cutoff, "retention GC purged old runs"),
-                Err(e) => warn!(error = %e, "retention GC sweep failed"),
-            },
-        }
+        sweep(&pool, &cutoff, archive.as_ref(), &metrics).await;
     }
 }
 
+/// One sweep of the runs that finished before `cutoff`: archived first where
+/// there is a sink, and purged, by the one deleter either way
+/// ([`db::gc_old_runs`], [`db::purge_runs_by_id`]). What it purged is
+/// counted in `metrics`, table by table, and a sweep that failed is logged,
+/// to be tried again next interval. Returns how many runs it purged.
+pub async fn sweep(
+    pool: &db::Pool,
+    cutoff: &str,
+    archive: Option<&ArchiveSink>,
+    metrics: &dagron_core::metrics::Metrics,
+) -> u64 {
+    let purged = match archive {
+        Some(sink) => {
+            // What its batches purged before one failed is counted too:
+            // those runs are gone, and no later sweep finds them to count.
+            let mut purged = db::Purged::default();
+            match sweep_archive(pool, cutoff, sink, &mut purged).await {
+                Ok(0) => {}
+                Ok(archived) => info!(
+                    archived,
+                    purged = purged.runs,
+                    tasks = purged.tasks,
+                    dependencies = purged.dependencies,
+                    definitions = purged.definitions,
+                    %cutoff,
+                    "retention GC archived + purged old runs"
+                ),
+                Err(e) => warn!(
+                    error = %e,
+                    purged = purged.runs,
+                    "retention GC archive sweep failed"
+                ),
+            }
+            purged
+        }
+        None => match db::gc_old_runs(pool, cutoff).await {
+            Ok(purged) if purged.runs == 0 => purged,
+            Ok(purged) => {
+                info!(
+                    deleted = purged.runs,
+                    tasks = purged.tasks,
+                    dependencies = purged.dependencies,
+                    definitions = purged.definitions,
+                    %cutoff,
+                    "retention GC purged old runs"
+                );
+                purged
+            }
+            Err(e) => {
+                warn!(error = %e, "retention GC sweep failed");
+                db::Purged::default()
+            }
+        },
+    };
+    metrics.add_gc_purged(&purged);
+    purged.runs
+}
+
 /// One archive-then-purge sweep: batches of eligible runs are exported to the
-/// sink and exactly the successfully-exported ids are purged. Returns
-/// `(archived, purged)` totals. Bounded by [`MAX_BATCHES_PER_SWEEP`].
+/// sink and exactly the successfully-exported ids are purged. Returns how
+/// many were archived, and adds what each batch purged to `purged` as it
+/// commits, so an error from a later batch leaves the earlier ones counted.
+/// Bounded by [`MAX_BATCHES_PER_SWEEP`].
 pub async fn sweep_archive(
     pool: &db::Pool,
     cutoff: &str,
     sink: &ArchiveSink,
-) -> anyhow::Result<(usize, u64)> {
+    purged: &mut db::Purged,
+) -> anyhow::Result<usize> {
     let mut total_archived = 0usize;
-    let mut total_purged = 0u64;
     for _ in 0..MAX_BATCHES_PER_SWEEP {
         let batch = db::archivable_runs(pool, cutoff, ARCHIVE_BATCH).await?;
         if batch.is_empty() {
@@ -216,12 +265,12 @@ pub async fn sweep_archive(
             }
         }
         total_archived += archived_ids.len();
-        total_purged += db::purge_runs_by_id(pool, &archived_ids).await?;
+        *purged += db::purge_runs_by_id(pool, &archived_ids).await?;
         if write_failed || archived_ids.len() < batch.len() {
             break;
         }
     }
-    Ok((total_archived, total_purged))
+    Ok(total_archived)
 }
 
 /// Atomically write one run's archive document. The fsync chain moved to
@@ -263,8 +312,9 @@ mod tests {
 
         let cutoff = chrono::Utc::now().to_rfc3339();
         let sink = ArchiveSink::Dir(dir.clone());
-        let (archived, purged) = sweep_archive(&pool, &cutoff, &sink).await.unwrap();
-        assert_eq!((archived, purged), (1, 1));
+        let mut purged = db::Purged::default();
+        let archived = sweep_archive(&pool, &cutoff, &sink, &mut purged).await.unwrap();
+        assert_eq!((archived, purged.runs, purged.tasks), (1, 1, 2), "{purged:?}");
 
         // The archive document is complete: run + both tasks (with their
         // runner_class) + definition spec.
@@ -305,8 +355,114 @@ mod tests {
         assert_eq!(orphan_tasks, 0);
 
         // Idempotent: nothing left to archive.
-        let again = sweep_archive(&pool, &cutoff, &sink).await.unwrap();
-        assert_eq!(again, (0, 0));
+        let mut again = db::Purged::default();
+        let archived = sweep_archive(&pool, &cutoff, &sink, &mut again).await.unwrap();
+        assert_eq!((archived, again), (0, db::Purged::default()));
+
+        pool.close().await;
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Each run a sweep purges is counted, and each table's rows, archived
+    /// first or not, and a sweep that finds nothing counts nothing
+    /// (SCALE_ROADMAP 0.5).
+    #[tokio::test]
+    async fn a_sweep_counts_the_runs_it_purges() {
+        let db_path =
+            std::env::temp_dir().join(format!("module54_gc_count_{}.db", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("module54_gc_count_{}", uuid::Uuid::new_v4()));
+        let pool = db::init_pool(db_path.to_str().unwrap()).await.unwrap();
+        let yaml = "name: t\ntasks:\n  - name: a\n    command: [\"true\"]\n";
+        let dag = DagGraph::from_yaml(yaml).unwrap();
+        let finished = || async {
+            let run = db::create_run(&pool, &dag, yaml).await.unwrap();
+            sqlx::query(
+                "UPDATE workflow_runs SET status='succeeded', finished_at='2020-01-01T00:00:00+00:00' WHERE id = ?",
+            )
+            .bind(&run)
+            .execute(&pool)
+            .await
+            .unwrap();
+        };
+        let metrics = dagron_core::metrics::Metrics::new();
+        let counted = || metrics.gc_runs_purged.load(Ordering::Relaxed);
+        let cutoff = chrono::Utc::now().to_rfc3339();
+
+        finished().await;
+        finished().await;
+        assert_eq!(sweep(&pool, &cutoff, None, &metrics).await, 2);
+        assert_eq!(counted(), 2);
+        finished().await;
+        let sink = ArchiveSink::Dir(dir.clone());
+        assert_eq!(sweep(&pool, &cutoff, Some(&sink), &metrics).await, 1);
+        assert_eq!(counted(), 3, "archived first, and counted the same");
+        assert_eq!(sweep(&pool, &cutoff, Some(&sink), &metrics).await, 0);
+        assert_eq!(sweep(&pool, &cutoff, None, &metrics).await, 0);
+        assert_eq!(counted(), 3);
+        // Each table's rows, by either path: three runs of one task each,
+        // and every definition, as no run refers to one any more.
+        let rows: Vec<u64> = metrics
+            .gc_rows_purged
+            .iter()
+            .map(|n| n.load(Ordering::Relaxed))
+            .collect();
+        assert_eq!(rows, [3, 3, 0, 3], "runs, tasks, edges, definitions");
+        let text = metrics.render(&dagron_core::models::MetricsSnapshot::default(), None);
+        assert!(
+            text.contains("scheduler_gc_rows_purged_total{table=\"task_runs\"} 3"),
+            "{text}"
+        );
+        assert!(text.contains("scheduler_gc_rows_purged_total{table=\"task_dependencies\"} 0"));
+
+        pool.close().await;
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What the batches before a failed one purged is counted: those runs are
+    /// gone, and no later sweep finds them to count. Here the second batch's
+    /// purge fails on a run a trigger will not let go.
+    #[tokio::test]
+    async fn a_failed_batch_leaves_the_batches_before_it_counted() {
+        let db_path =
+            std::env::temp_dir().join(format!("module54_gc_partial_{}.db", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("module54_gc_partial_{}", uuid::Uuid::new_v4()));
+        let pool = db::init_pool(db_path.to_str().unwrap()).await.unwrap();
+        let yaml = "name: t\ntasks:\n  - name: a\n    command: [\"true\"]\n";
+        let dag = DagGraph::from_yaml(yaml).unwrap();
+        let mut last = String::new();
+        // One batch whole, and one run after it, finished last.
+        for i in 0..=ARCHIVE_BATCH {
+            last = db::create_run(&pool, &dag, yaml).await.unwrap();
+            sqlx::query("UPDATE workflow_runs SET status = 'succeeded', finished_at = ? WHERE id = ?")
+                .bind(format!("2020-01-01T00:{:02}:{:02}+00:00", i / 60, i % 60))
+                .bind(&last)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query(&format!(
+            "CREATE TRIGGER held BEFORE DELETE ON workflow_runs WHEN OLD.id = '{last}'
+             BEGIN SELECT RAISE(ABORT, 'held'); END"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let metrics = dagron_core::metrics::Metrics::new();
+        let cutoff = chrono::Utc::now().to_rfc3339();
+        let sink = ArchiveSink::Dir(dir.clone());
+        let purged = sweep(&pool, &cutoff, Some(&sink), &metrics).await;
+        assert_eq!(purged, ARCHIVE_BATCH as u64, "the first batch, and not the held run");
+        assert_eq!(
+            metrics.gc_runs_purged.load(Ordering::Relaxed),
+            ARCHIVE_BATCH as u64
+        );
+        assert_eq!(
+            metrics.gc_rows_purged[1].load(Ordering::Relaxed),
+            ARCHIVE_BATCH as u64,
+            "and their tasks"
+        );
 
         pool.close().await;
         let _ = std::fs::remove_file(&db_path);
@@ -341,8 +497,9 @@ mod tests {
             prefix: object_store::path::Path::from("cells/ws_x"),
         };
         let cutoff = chrono::Utc::now().to_rfc3339();
-        let (archived, purged) = sweep_archive(&pool, &cutoff, &sink).await.unwrap();
-        assert_eq!((archived, purged), (1, 1));
+        let mut purged = db::Purged::default();
+        let archived = sweep_archive(&pool, &cutoff, &sink, &mut purged).await.unwrap();
+        assert_eq!((archived, purged.runs), (1, 1));
 
         let obj = store
             .get(&object_store::path::Path::from(format!("cells/ws_x/run-{run_id}.json")))

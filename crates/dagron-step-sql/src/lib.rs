@@ -189,10 +189,10 @@ impl Engine {
 pub enum Mode {
     /// A statement that returns nothing worth keeping (INSERT, MERGE, DDL).
     ///
-    /// Writes **nothing to stdout** — the outcome goes to the log, and what the
-    /// log carries differs by transport (the wire path has `rows_affected`, the
-    /// HTTP path does not), so it is not a contract to gate on. A downstream
-    /// `when:` that needs a value wants `scalar`.
+    /// Writes **nothing to stdout** — the outcome goes to the log at `info`,
+    /// and what the log carries differs by transport (the wire path has
+    /// `rows_affected`, the HTTP path does not), so it is not a contract to
+    /// gate on. A downstream `when:` that needs a value wants `scalar`.
     Exec,
     /// Exactly one row, one column, to stdout — so a downstream `when:` can
     /// gate on it. Bounded to [`MAX_SCALAR_BYTES`], because this is the one
@@ -220,6 +220,13 @@ pub enum Mode {
     /// takes one statement per request, so a script there is refused rather than
     /// cut down to its first statement.
     Script,
+    /// A query's rows, streamed into `SQL_OUTPUT` (a path or an object-store
+    /// URL) as CSV, JSON lines or Parquet: the extract half of `extract →
+    /// clean`. Never stdout, never whole in memory, and no row budget: the
+    /// output is a file, not the task's `output` column. Postgres, through
+    /// `COPY … TO STDOUT`; other stores unload through their own statement,
+    /// run as `exec`. Built with the `export` feature, as the image is.
+    Export,
 }
 
 impl Mode {
@@ -229,11 +236,13 @@ impl Mode {
             Some("scalar") => Ok(Mode::Scalar),
             Some("rows") => Ok(Mode::Rows),
             Some("script") => Ok(Mode::Script),
+            Some("export") => Ok(Mode::Export),
             Some(other) => bail!(
                 "unknown SQL_MODE '{other}'. Expected 'exec' (no rows kept), 'scalar' (one \
                  value to stdout, for a `when:` gate), 'rows' (NDJSON into \
-                 $DAGRON_ARTIFACTS), or 'script' (several statements in order; not on \
-                 ClickHouse)."
+                 $DAGRON_ARTIFACTS), 'script' (several statements in order; not on \
+                 ClickHouse), or 'export' (a query's rows into SQL_OUTPUT, a file or an \
+                 object, as CSV, JSON lines or Parquet)."
             ),
         }
     }
@@ -361,10 +370,11 @@ pub const PASSWORD_VAR: &str = "SQL_PASSWORD";
 /// credential in a log the operator did not know was there, and a warning is
 /// read after the fact if at all.
 pub fn reject_inline_credential(dsn: &str) -> Result<()> {
-    // `scheme://user:pass@host` — the colon inside the userinfo is the tell.
-    let Some(after) = dsn.split_once("://").map(|(_, r)| r) else { return Ok(()) };
-    let Some((userinfo, _)) = after.split_once('@') else { return Ok(()) };
-    if userinfo.contains(':') {
+    // `scheme://user:pass@host` — the colon inside the userinfo is the tell —
+    // or `?password=…`, which the Postgres driver reads as well, its key
+    // decoded as the driver decodes it (`%70assword`). The rule dagron checks
+    // a `step: sql-export` task's `dsn` by, when the workflow is saved.
+    if dagron_extract::sql::inline_credential(dsn) {
         bail!(
             "SQL_DSN carries an inline password. Nothing masks it: the redactor matches task \
              env vars by NAME (SECRET/TOKEN/PASSWORD/…), and 'SQL_DSN' matches none of them, so \
@@ -521,6 +531,17 @@ mod tests {
         reject_inline_credential("clickhouse://user@host:8123").unwrap();
         reject_inline_credential("clickhouse://host:8123/db").unwrap();
         reject_inline_credential("not a url").unwrap();
+
+        // In the query, where the Postgres driver reads one too.
+        assert!(reject_inline_credential("postgres://etl@db/shop?password=hunter2").is_err());
+        assert!(reject_inline_credential("postgresql:///shop?host=/run/pg&user=etl&PASSWORD=x").is_err());
+        for encoded in ["%70assword", "pass%77ord", "%50%41%53%53%57%4F%52%44"] {
+            assert!(reject_inline_credential(&format!("postgres://etl@db/shop?{encoded}=hunter2")).is_err(), "{encoded}");
+        }
+        reject_inline_credential("postgresql://etl@/shop?host=/var/run/postgresql").unwrap();
+        reject_inline_credential("postgresql:///shop?user=etl&passwordless=1&sslmode=require").unwrap();
+        // An `@` in the query is no userinfo, and a `:` after it no password.
+        reject_inline_credential("https://ch:8443/?comment=a@b:c").unwrap();
     }
 
     #[test]

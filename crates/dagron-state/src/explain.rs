@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
-use crate::compile::PlanEnvelope;
+use crate::compile::{PlanEnvelope, PlanKind, Provenance};
 use crate::spec::DagSpec;
 use crate::wire::{PlanModel, Reason, Replace, ReplaceTarget, Unit, Widening};
 
@@ -38,6 +38,14 @@ pub struct Explanation {
     pub mermaid: String,
     /// Per-model rows, for a client that would rather lay this out itself.
     pub rows: Vec<ExplainRow>,
+    /// Where the plan came from, as its envelope said: carried through so a client
+    /// can show it beside the rows without reading the envelope again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<Provenance>,
+    /// The planner said this is a cold plan: made with no committed state, so every
+    /// model rebuilds (contract v6). A client shows it before anything else.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cold: bool,
 }
 
 /// One model's line in the explanation.
@@ -106,18 +114,53 @@ pub fn explain(envelope: &PlanEnvelope, spec: &DagSpec) -> Explanation {
             unit: unit_words(model),
             depends_on: task.depends_on.clone(),
             writes: model.replace.as_ref().map(writes_words),
-            widened: model.replace.as_ref().and_then(|r| r.widened.as_ref()).map(Widening::explain),
+            widened: widened(model),
             sql_dialect: model.sql.as_ref().map(|s| s.dialect.clone()),
             sql_statements: model.sql.as_ref().map(|s| s.statements.len()),
-            non_atomic: model.sql.as_ref().is_some_and(|s| !s.atomic),
+            non_atomic: non_atomic(model),
         })
         .collect();
 
     let summary = summarize(envelope, rows.len());
     let mermaid = mermaid(&rows);
-    let markdown = markdown(&summary, &rows, &mermaid);
+    let cold = envelope.plan.cold;
+    let markdown = markdown(&summary, envelope.provenance.as_ref(), cold, &rows, &mermaid);
 
-    Explanation { summary, markdown, mermaid, rows }
+    Explanation { summary, markdown, mermaid, rows, provenance: envelope.provenance.clone(), cold }
+}
+
+/// What the explanation says of a cold plan, before the table.
+pub const COLD_WARNING: &str = "> [!WARNING]\n> **A cold plan: made with no committed state, so \
+     every model rebuilds.** Nothing says any of them was built before. Check that the target's \
+     state was not lost before approving it; once it has run and been committed, later plans \
+     rebuild only what changed.\n";
+
+/// Why the planner widened this model's declared write, when it did.
+fn widened(model: &PlanModel) -> Option<String> {
+    model.replace.as_ref().and_then(|r| r.widened.as_ref()).map(Widening::explain)
+}
+
+/// Whether this model's statements are not all-or-nothing.
+fn non_atomic(model: &PlanModel) -> bool {
+    model.sql.as_ref().is_some_and(|s| !s.atomic)
+}
+
+/// What the explanation warns a reviewer about for one model, as sentences: a
+/// widened write, and statements that are not atomic. The same two facts the
+/// rows carry as `widened` and `non_atomic`, read the same way, so a plan the
+/// explanation would flag is one [`crate::verdict`] keeps in front of a person.
+pub fn warnings(model: &PlanModel) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(why) = widened(model) {
+        out.push(format!("`{}`'s write was widened: {why}", model.name));
+    }
+    if non_atomic(model) {
+        out.push(format!(
+            "`{}`'s statements are not atomic: a failure part-way can leave it half-written",
+            model.name
+        ));
+    }
+    out
 }
 
 /// One model's write, in words. Names the declaration, never a statement — the
@@ -253,8 +296,55 @@ fn mermaid(rows: &[ExplainRow]) -> String {
 }
 
 /// The PR comment: summary, table, graph.
-fn markdown(summary: &str, rows: &[ExplainRow], mermaid: &str) -> String {
+/// One line saying what the plan is and where it came from, e.g. "A plan for
+/// `prod`, at `30b92cd61e4b` in `github.com/acme/app` · CI run `0190…`". Names,
+/// never links: a link needs the kind of forge, which a PR comment's renderer
+/// cannot be told.
+fn provenance_line(p: &Provenance) -> String {
+    let mut line = match p.kind {
+        PlanKind::Plan => "A plan".to_string(),
+        PlanKind::Restate => "A **restatement**".to_string(),
+    };
+    if let Some(target) = &p.target {
+        line.push_str(&format!(" for `{target}`"));
+    }
+    if let Some(commit) = &p.commit {
+        line.push_str(&format!(", at `{}`", commit.chars().take(12).collect::<String>()));
+        if let Some(repo) = &p.repo {
+            line.push_str(&format!(" in `{repo}`"));
+        }
+    } else if let Some(repo) = &p.repo {
+        line.push_str(&format!(", in `{repo}`"));
+    }
+    if let Some(run) = &p.ci_run {
+        line.push_str(&format!(" · CI run `{run}`"));
+    }
+    if p.kind == PlanKind::Restate {
+        line.push_str(" — it neither reads nor advances committed state");
+    }
+    line.push('.');
+    line
+}
+
+fn markdown(
+    summary: &str,
+    provenance: Option<&Provenance>,
+    cold: bool,
+    rows: &[ExplainRow],
+    mermaid: &str,
+) -> String {
     let mut out = format!("## State plan\n\n**{summary}**\n\n");
+    if let Some(p) = provenance {
+        out.push_str(&provenance_line(p));
+        out.push_str("\n\n");
+    }
+
+    // A cold plan before everything else: the table below will read as a change to
+    // every model, and the reviewer has to know that is not what it is.
+    if cold {
+        out.push_str(COLD_WARNING);
+        out.push('\n');
+    }
 
     // Widenings first, before the table. A reviewer skimming a PR comment should
     // not have to read a 40-row table to discover that one of them is about to

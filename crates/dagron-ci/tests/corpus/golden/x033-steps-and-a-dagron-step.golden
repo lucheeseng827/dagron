@@ -1,0 +1,2 @@
+not a pipeline:
+  tasks[0] (clean): set steps or step, not both: a dagron `step:` supplies its own command

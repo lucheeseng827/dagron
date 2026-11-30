@@ -829,8 +829,8 @@ async fn a_rerun_that_fails_the_same_way_before_the_next_look_is_posted_again() 
     let before = posted(&st).len();
     assert!(reporter.report_one("a").await.unwrap());
     assert_eq!(
-        posted(&st)[before..],
-        [failed.clone()],
+        &posted(&st)[before..],
+        std::slice::from_ref(&failed),
         "its failure, again"
     );
     let r = row(&db, "run-1").await;

@@ -180,6 +180,23 @@ pub(crate) fn prepare(body: &BundleBody, keys: &[VerifyingKey]) -> Result<Prepar
             }
         }
     }
+    // The same for template libraries: `use:` is resolved at each run against
+    // the library as saved, so a bundle may only import libraries it signs —
+    // and with them merged in, the spec must validate (dagron-gitops' bundle
+    // path holds bundles to the same rule).
+    let signed: HashMap<String, serde_yaml::Value> = specs
+        .iter()
+        .filter_map(|(n, y)| serde_yaml::from_str(y).ok().map(|v| (n.clone(), v)))
+        .collect();
+    for (name, yaml) in &specs {
+        let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(yaml) else { continue };
+        if crate::expand::direct_uses(&doc).is_empty() {
+            continue;
+        }
+        if let Err(e) = imports_within(doc, &signed) {
+            errors.push(format!("{name}: {e}"));
+        }
+    }
     if !errors.is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -192,6 +209,25 @@ pub(crate) fn prepare(body: &BundleBody, keys: &[VerifyingKey]) -> Result<Prepar
         ));
     }
     Ok(Prepared { bundle, specs })
+}
+
+/// Merge `spec`'s `use:` from the libraries this bundle signs (`signed`) and
+/// validate the result; a library outside the bundle is refused.
+fn imports_within(spec: serde_yaml::Value, signed: &HashMap<String, serde_yaml::Value>) -> Result<(), String> {
+    let mut libs = HashMap::new();
+    for lib in dagron_core::uses::library_names(&spec)? {
+        let Some(library) = signed.get(&lib) else {
+            return Err(format!(
+                "`use:` names '{lib}', which this bundle does not define — a signed bundle may only \
+                 import libraries it signs"
+            ));
+        };
+        dagron_core::uses::check_library(&lib, library)?;
+        libs.insert(lib, library.clone());
+    }
+    let merged = dagron_core::uses::merge_uses(spec, &libs)?;
+    let yaml = serde_yaml::to_string(&merged).map_err(|e| format!("re-serializing spec: {e}"))?;
+    control::parse_and_validate(&yaml).map(drop).map_err(|(_, msg)| msg)
 }
 
 fn decode_field(field: &str, value: &str) -> Result<Vec<u8>, (StatusCode, String)> {
@@ -394,6 +430,31 @@ mod tests {
         assert!(p.bundle.provenance().starts_with("bundle:plant-3/line-a@2026.09.01-3#"));
         let names: Vec<&str> = p.specs.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["nightly_report", "line_health"]);
+    }
+
+    const LIB: &str = "name: etl-library\ntasks: []\ntemplates:\n  - name: clean\n    tasks:\n      - { name: step, command: [\"true\"] }\n";
+    const PIPE: &str = "name: orders\nuse: [etl-library]\ntasks:\n  - { name: c, template: clean }\n";
+
+    /// Template libraries follow the `workflow_ref` rule: a bundle imports only
+    /// what it signs, as dagron-gitops' bundle path has it.
+    #[test]
+    fn prepare_lets_a_bundle_import_only_libraries_it_signs() {
+        let (body, vk) = signed_body(&[("orders.yaml", PIPE), ("etl-library.yaml", LIB)]);
+        let p = prepare(&body, &[vk]).unwrap();
+        let names: Vec<&str> = p.specs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["orders", "etl-library"]);
+        assert_eq!(p.specs[0].1, PIPE, "stored as written");
+
+        let (body, vk) = signed_body(&[("orders.yaml", PIPE)]);
+        let (status, msg) = prepare(&body, &[vk]).unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(msg.contains("orders: `use:` names 'etl-library', which this bundle does not define"), "{msg}");
+
+        // Imported, the call must still resolve.
+        let calls_nothing = "name: orders\nuse: [etl-library]\ntasks:\n  - { name: c, template: nope }\n";
+        let (body, vk) = signed_body(&[("orders.yaml", calls_nothing), ("etl-library.yaml", LIB)]);
+        let (_, msg) = prepare(&body, &[vk]).unwrap_err();
+        assert!(msg.contains("nope"), "{msg}");
     }
 
     #[test]

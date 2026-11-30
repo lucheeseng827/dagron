@@ -662,19 +662,160 @@ mod driver {
     }
 
     /// Run the driver for `steps`, with the variables the compiler gives it.
+    ///
+    /// The driver hands the steps to a dagron-ci-exec at /dagron/bin or on
+    /// PATH, and one is at both in a job dagron-ci runs, so these tests would
+    /// test it rather than the fallback when dagron-ci runs them. They point
+    /// both of the script's lookups where it is not, and leave PATH as it is:
+    /// the directory that holds dagron-ci-exec may hold `sh` or `timeout` too.
     fn drive(steps: &[Step]) -> Drove {
+        drive_with(steps, &[])
+    }
+
+    /// [`drive`], with more of the task's variables (`CI_STEP_GRACE_SECS`).
+    fn drive_with(steps: &[Step], more: &[(&str, &str)]) -> Drove {
+        const AT: &str = "/dagron/bin/dagron-ci-exec";
+        const ON_PATH: &str = "\"$(command -v dagron-ci-exec 2>/dev/null)\"";
+        let script = driver(steps);
+        assert!(
+            script.contains(AT) && script.contains(ON_PATH),
+            "the driver finds dagron-ci-exec another way now; point drive() past it:\n{script}"
+        );
+        let script = script
+            .replace(AT, "/nonexistent/dagron-ci-exec")
+            .replace(ON_PATH, "\"\"");
         let mut cmd = Command::new("sh");
         cmd.arg("-c")
-            .arg(driver(steps))
+            .arg(script)
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap())
-            .envs(step_variables(steps));
+            .envs(step_variables(steps))
+            .envs(more.iter().copied());
         let out = cmd.output().unwrap();
         Drove {
             code: out.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         }
+    }
+
+    /// A step past its limit is told to stop, then killed once the job's
+    /// `stop_grace_secs` is over, as dagron-ci-exec does it: not after a fixed
+    /// 10 s. Its step ignores the request to stop, so the grace is all it gets.
+    #[test]
+    fn the_fallback_gives_a_step_past_its_limit_the_jobs_grace() {
+        // The driver takes `gnutimeout` where an image has uutils' as
+        // `timeout` (Ubuntu 25.10 on), else `timeout`. What it takes must not
+        // be uutils' for the kill to reach the step's `sleep`; any other
+        // (GNU's, BusyBox's) signals the step's process group.
+        let version = |cmd: &str| {
+            Command::new(cmd)
+                .arg("--version")
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        };
+        let not_uutils = version("gnutimeout").is_some()
+            || version("timeout").is_some_and(|v| !v.contains("uutils"));
+        if !not_uutils {
+            return; // only uutils' timeout(1) here: the next test covers it
+        }
+        let stubborn = Step {
+            timeout_secs: Some(1),
+            ..step("trap '' TERM; sleep 30")
+        };
+        let took = |grace: &str| {
+            let t = std::time::Instant::now();
+            let out = drive_with(std::slice::from_ref(&stubborn), &[(STEP_GRACE_ENV, grace)]);
+            assert_ne!(out.code, 0, "{}", out.stderr);
+            t.elapsed().as_secs_f64()
+        };
+        let none = took("0");
+        assert!(none < 2.5, "no grace: killed at its 1 s limit, took {none:.1} s");
+        let two = took("2");
+        assert!(
+            (2.5..8.0).contains(&two),
+            "2 s grace: its 1 s limit and 2 s more, took {two:.1} s"
+        );
+    }
+
+    /// uutils' timeout(1), the only one in an image with no GNU coreutils,
+    /// stops a step's shell and not what it started: the driver says so in
+    /// the task's log, and still holds the step to its limit that way. Run
+    /// with a stand-in `timeout` first on PATH, which says it is uutils' and
+    /// runs the step.
+    #[cfg(unix)]
+    #[test]
+    fn the_fallback_says_when_its_timeout_cannot_stop_what_a_step_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let stand_in = dir.path().join("timeout");
+        std::fs::write(
+            &stand_in,
+            "#!/bin/sh\n\
+             [ \"$1\" = --version ] && { echo 'timeout (uutils coreutils) 0.10.0'; exit 0; }\n\
+             shift 3 # -k GRACE LIMIT, or -s KILL LIMIT\n\
+             exec \"$@\"\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            dir.path().display(),
+            std::env::var("PATH").unwrap()
+        );
+        if Command::new("sh")
+            .args(["-c", "command -v gnutimeout"])
+            .env("PATH", &path)
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return; // a GNU timeout(1) is here too, and the driver takes it
+        }
+        let limited = |run: &str| Step {
+            timeout_secs: Some(5),
+            ..step(run)
+        };
+        let steps = [limited("echo one"), limited("echo two")];
+        // A fork in another test's thread can hold the stand-in's write end
+        // for a moment after it is written: its first exec is then refused
+        // ("Text file busy"). Asked again, it runs.
+        let mut out = drive_with(&steps, &[("PATH", path.as_str())]);
+        for _ in 0..5 {
+            if !out.stderr.contains("Text file busy") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            out = drive_with(&steps, &[("PATH", path.as_str())]);
+        }
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        assert_eq!(
+            out.stdout, "one\ntwo\n",
+            "each step ran, under the stand-in"
+        );
+        let warning = "::dagron-ci::warning::this image's timeout(1) is uutils', which stops a step past its limit but not what the step started";
+        assert_eq!(
+            out.stderr.matches(warning).count(),
+            1,
+            "said once for the task, not for each step:\n{}",
+            out.stderr
+        );
+    }
+
+    /// A task whose steps have no limit does not look for timeout(1).
+    #[test]
+    fn the_fallback_looks_for_timeout_only_where_a_step_has_a_limit() {
+        assert!(!driver(&[step("make")]).contains("ci_timeout=\"$("));
+        let limited = Step {
+            timeout_secs: Some(60),
+            ..step("make")
+        };
+        assert_eq!(
+            driver(&[limited.clone(), limited])
+                .matches("ci_timeout=\"$(")
+                .count(),
+            1
+        );
     }
 
     #[test]

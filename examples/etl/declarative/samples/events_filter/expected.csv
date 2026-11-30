@@ -1,0 +1,12 @@
+event_id,ts_day,user_id,user_email,event,amount,currency
+5003,2026-11-01,37,user38@mail.example,purchase,,GBP
+5006,2026-11-01,10,user19@mail.example,purchase,,USD
+5008,2026-11-01,2,user15@example.com,purchase,353.97,MYR
+5012,2026-11-01,36,user6@mail.example,purchase,369.32,MYR
+5013,2026-11-01,29,user10@mail.example,refund,134.42,USD
+5014,2026-11-01,17,user35@example.com,signup,,USD
+5020,2026-11-01,31,user12@example.com,purchase,,GBP
+5026,2026-11-01,28,user2@mail.example,refund,24.00,MYR
+5035,2026-11-01,14,user6@mail.example,purchase,214.75,USD
+5036,2026-11-01,34,user8@mail.example,purchase,,USD
+5040,2026-11-01,20,user17@mail.example,purchase,27.00,MYR

@@ -509,7 +509,7 @@ mod tests {
             addr: listener.local_addr().unwrap(),
             what: "a port of this test's",
         };
-        assert_eq!(ask(&[open.clone()]), Reply::Answered(open.to_string()));
+        assert_eq!(ask(std::slice::from_ref(&open)), Reply::Answered(open.to_string()));
         drop(listener);
         assert_eq!(ask(&[open]), Reply::Unanswered);
     }

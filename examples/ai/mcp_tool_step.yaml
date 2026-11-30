@@ -40,6 +40,10 @@ tasks:
       # tool a second time.
       - { name: DAGRON_MCP_STEP_OUTPUT, value: "/artifacts/doc.txt" }
       - { name: DAGRON_MCP_STEP_TIMEOUT_SECS, value: "60" }
+    # The task's own clock, above the step's: without it the engine's 25 s
+    # default kills the task before the 60 s above can apply. The step ends
+    # its call inside this clock either way, and says which one ran out.
+    timeout_secs: 90
     # An MCP server can be slow, flaky, or rate-limited. This is exactly what a
     # task gets for free and an in-loop tool call does not.
     max_attempts: 3
@@ -67,6 +71,8 @@ tasks:
         "$(cat /artifacts/count.txt)" > /artifacts/args.json
         && dagron-step-mcp
     depends_on: [word_count]
+    # `npx -y` may download the server first: longer than the 25 s default.
+    timeout_secs: 120
     env:
       - { name: DAGRON_MCP_STEP_SERVER, value: "npx" }
       - name: DAGRON_MCP_STEP_SERVER_ARGS

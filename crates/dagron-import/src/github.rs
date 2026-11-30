@@ -50,6 +50,10 @@ pub struct Options {
     pub images: BTreeMap<String, String>,
 }
 
+/// What a job container's image does differently here: said of every one,
+/// as whether it has an entrypoint is not in the workflow.
+const CONTAINER_ENTRYPOINT: &str = "GitHub sets the image's entrypoint aside, and the Docker executor runs it, with the job's command as its arguments: an image with none, or one that runs the command it is given, runs as it did";
+
 /// The images that stand for the labels GitHub hosts. A hosted runner holds
 /// a great many tools, and these hold an operating system: the report says
 /// so wherever one is used.
@@ -1340,17 +1344,30 @@ impl Importer<'_> {
         };
         let labels = get(job, "runs-on").map(strings).unwrap_or_default();
         let mut image = match container {
-            Some(image) => match self.templated(&image, shared, matrix.as_ref()) {
-                Ok(image) => Some(image),
-                Err(why) => {
-                    self.todo(
-                        &mut gathered,
-                        &format!("{at}.container"),
-                        format!("the image: {why}. Name the image"),
-                    );
-                    None
+            Some(image) => {
+                // GitHub sets a job container's entrypoint aside, and runs
+                // each step in it with `docker exec`. The Docker executor
+                // keeps it, and hands it the task's command (`sh -c …`) to
+                // run; Kubernetes sets it aside, as GitHub does. Whether the
+                // image has one is the registry's to say, not the file's, and
+                // an image left to be named is GitHub's all the same.
+                self.report.note(
+                    &format!("{at}.container"),
+                    Kind::Changed,
+                    CONTAINER_ENTRYPOINT,
+                );
+                match self.templated(&image, shared, matrix.as_ref()) {
+                    Ok(image) => Some(image),
+                    Err(why) => {
+                        self.todo(
+                            &mut gathered,
+                            &format!("{at}.container"),
+                            format!("the image: {why}. Name the image"),
+                        );
+                        None
+                    }
                 }
-            },
+            }
             None => None,
         };
         // The action that named the job's image, should one have.
@@ -2314,6 +2331,57 @@ mod tests {
         // A job with nothing left is as it was written.
         assert_eq!(says(&tasks[1]), None);
         assert_eq!(tasks[1]["steps"].as_sequence().unwrap().len(), 1);
+    }
+
+    /// A job container's image runs here with its own entrypoint, which
+    /// GitHub set aside. The workflow does not say whether the image has one,
+    /// so it is said of each such job, whichever form names the image, as
+    /// changed: the job still runs. A job on a label's image is not said to.
+    #[test]
+    fn a_job_container_s_entrypoint_is_said_to_run_here() {
+        let text = "on: push\njobs:\n  lint:\n    runs-on: ubuntu-latest\n    container:\n      image: mancube/dagron-engine-localdev:0.11.1\n    steps: [{run: dagron validate workflows/}]\n  test:\n    runs-on: ubuntu-latest\n    container: node:22\n    steps: [{run: npm test}]\n  plain:\n    runs-on: ubuntu-latest\n    steps: [{run: make}]\n";
+        let imported = import(text);
+        let tasks = pipeline(&imported)["tasks"].clone();
+        assert_eq!(
+            tasks[0]["docker_image"],
+            "mancube/dagron-engine-localdev:0.11.1"
+        );
+        assert_eq!(tasks[1]["docker_image"], "node:22");
+        let said: Vec<String> = notes(&imported, Kind::Changed)
+            .into_iter()
+            .filter(|n| n.contains("entrypoint"))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                format!("jobs.lint.container: {CONTAINER_ENTRYPOINT}"),
+                format!("jobs.test.container: {CONTAINER_ENTRYPOINT}"),
+            ],
+        );
+        assert_eq!(imported.todo(), 0, "{:#?}", notes(&imported, Kind::Todo));
+        assert_eq!(says(&tasks[0]), None, "the job is not failed for it");
+        // In the report, one line, both jobs' places on it.
+        let printed = imported.with_report();
+        assert!(
+            printed.contains("jobs.lint.container, jobs.test.container: GitHub sets the image's entrypoint aside"),
+            "{printed}"
+        );
+
+        // An image that cannot be named here is left to do, and its
+        // entrypoint is said all the same: the image named for it is the one
+        // GitHub ran with its entrypoint set aside.
+        let unnamed = "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    container: ${{ needs.setup.outputs.image }}\n    steps: [{run: make}]\n";
+        let imported = import(unnamed);
+        assert!(notes(&imported, Kind::Todo)
+            .iter()
+            .any(|n| n.starts_with("jobs.build.container: the image:")));
+        assert_eq!(
+            notes(&imported, Kind::Changed)
+                .into_iter()
+                .filter(|n| n.contains("entrypoint"))
+                .collect::<Vec<_>>(),
+            [format!("jobs.build.container: {CONTAINER_ENTRYPOINT}")],
+        );
     }
 
     /// What is left to do of the workflow as a whole is no one job's, and

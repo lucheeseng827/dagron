@@ -1,0 +1,53 @@
+[package]
+name = "dagron-files"
+version = "0.1.0"
+edition = "2021"
+# MSRV — see the root Cargo.toml for how 1.88 was measured.
+rust-version = "1.88"
+description = "dagron's data files as rows: CSV, JSON lines and Parquet, compressed or not, local or in object storage. Shared by the steps that read and land data."
+
+[lib]
+name = "dagron_files"
+path = "src/lib.rs"
+
+[features]
+# Lean by default: local paths, CSV and JSON lines. `object-store` adds s3://,
+# gs://, az:// and file:// (streamed both ways, credentials from the
+# environment as each cloud's tools read them).
+default = []
+object-store = ["dep:object_store", "dep:tokio", "dep:tokio-util", "dep:futures-util", "dep:url"]
+# Parquet in and out: parquet's own column API, not Arrow's, so a step carries
+# the file format and not a columnar engine.
+parquet = ["dep:parquet"]
+# `.gz` and `.zst` inputs and outputs, streamed.
+compression = ["dep:flate2", "dep:zstd"]
+
+[dependencies]
+# The reader and writer. Streams record by record with a reused buffer.
+csv = "1.3"
+# A location's options (`CSV_INPUT_OPTIONS`, a `with.input` mapping) are YAML.
+serde_yaml = "0.9"
+# JSON lines in and out. `raw_value` reads a number as the text it is
+# (`490.30` stays `490.30`); it only adds a type.
+serde_json = { version = "1", features = ["raw_value"] }
+# JSON lines keep their keys in the file's order (`formats::Json`), without
+# turning on serde_json's `preserve_order` for every crate in the workspace.
+serde = "1"
+# An input in another encoding (`encoding: windows-1252`), decoded as it streams.
+encoding_rs = "0.8"
+# The casts that type a column, their rules for a cell, and the wildcard match.
+dagron-recipe = { path = "../dagron-recipe" }
+
+# ── formats (optional) ───────────────────────────────────────────────────────
+parquet = { version = "53", optional = true, default-features = false, features = ["snap", "zstd", "flate2"] }
+flate2 = { version = "1", optional = true }
+zstd = { version = "0.13", optional = true }
+
+# ── object-store (optional) ──────────────────────────────────────────────────
+object_store = { version = "0.11", optional = true, features = ["aws", "gcp", "azure"] }
+# The runtime the stores run on; reading and writing stay synchronous, through
+# tokio-util's SyncIoBridge.
+tokio = { version = "1", optional = true, features = ["rt-multi-thread", "io-util"] }
+tokio-util = { version = "0.7", optional = true, features = ["io", "io-util"] }
+futures-util = { version = "0.3", optional = true }
+url = { version = "2", optional = true }

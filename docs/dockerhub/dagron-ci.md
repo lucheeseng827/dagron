@@ -47,8 +47,8 @@ start. The full list is in `crates/dagron-ci/README.md` in the source.
 | Tag | Meaning |
 |---|---|
 | `latest` | newest stable release |
-| `0.11.2` | pinned version (= current `latest`) |
-| `0.11` | floating minor: newest `0.11.x` |
+| `0.12.0` | pinned version (= current `latest`) |
+| `0.12` | floating minor: newest `0.12.x` |
 
 First published with 0.11.0. Run it with the engine and `dagron-api` of the
 same release, and point the engine's `DAGRON_CI_EXEC_IMAGE` at

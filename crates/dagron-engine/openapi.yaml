@@ -192,7 +192,19 @@ paths:
     get:
       tags: [runs]
       summary: List runs
-      description: Runs newest-first, joined to the definition for the DAG name.
+      description: >
+        Runs newest-first (by id among runs made in one instant), joined to the
+        definition for the DAG name, a page at a time. A full page carries
+        `next_cursor`: asked for again as `cursor`, it reads the next page from
+        where this one ended, so no run is skipped or listed twice as runs are
+        made. On Postgres the `created_at` index reads it as a range, one
+        page's cost however deep; on SQLite the list is sorted as it always
+        was. The last page carries `null`.
+
+
+        Where `DAGRON_RUN_LIST_MAX_DAYS` is set, a list without `since` reads
+        that many days back, and a `since` further back is a `400`. A list of
+        `pending` or `running` runs alone is not held to it.
       operationId: listRuns
       parameters:
         - name: status
@@ -200,11 +212,33 @@ paths:
           required: false
           description: Filter by run status.
           schema: { $ref: "#/components/schemas/RunStatus" }
+        - name: team
+          in: query
+          required: false
+          description: >-
+            Filter to one team's runs: the workflow's `team:`, or `default`
+            for a workflow that names none. Empty is every team's.
+          schema: { type: string, example: "data" }
         - name: limit
           in: query
           required: false
           description: Max rows to return (clamped to 1..=1000).
           schema: { type: integer, format: int64, default: 50, minimum: 1, maximum: 1000 }
+        - name: since
+          in: query
+          required: false
+          description: Runs made at or after this instant (RFC 3339, or a date for its midnight in UTC).
+          schema: { type: string, example: "2026-10-27T08:00:00Z" }
+        - name: until
+          in: query
+          required: false
+          description: Runs made before this instant (RFC 3339, or a date for its midnight in UTC).
+          schema: { type: string, example: "2026-10-28" }
+        - name: cursor
+          in: query
+          required: false
+          description: The `next_cursor` of the page before this one.
+          schema: { type: string }
       responses:
         "200":
           description: Matching runs
@@ -212,12 +246,23 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [runs]
+                required: [runs, next_cursor]
                 properties:
                   runs:
                     type: array
                     maxItems: 1000
                     items: { $ref: "#/components/schemas/RunSummary" }
+                  next_cursor:
+                    type: string
+                    nullable: true
+                    description: The page after this one, as `cursor`; `null` on the last page.
+        "400":
+          description: >
+            A `since` or `until` that is not an instant, a `cursor` that does not
+            read as one, or a `since` further back than `DAGRON_RUN_LIST_MAX_DAYS`
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
         "500":
           $ref: "#/components/responses/Error"
     post:
@@ -230,9 +275,16 @@ paths:
 
 
         Admission control: when `MAX_INFLIGHT_RUNS` is set and that many runs are
-        already active, the submit is shed with `429 Too Many Requests` and a
-        `Retry-After` header instead of growing an unbounded backlog. Clients
-        should back off and retry.
+        already active, or `MAX_INFLIGHT_TASKS` is set and the run's tasks would
+        take those in flight past it, or `MAX_INFLIGHT_RUNS_PER_TEAM` caps the
+        run's team (the workflow's `team:`) and that many of its runs are
+        active, the submit is shed with
+        `429 Too Many Requests` and a `Retry-After` header instead of growing an
+        unbounded backlog. Clients should back off and retry. What is in flight
+        is counted before the body is read: at the run cap, or with no task
+        room left, the submit is refused before it is parsed (so a body that
+        would be a `400` is a `429` then), and a run is expanded only as far as
+        the room the task cap leaves, a `gang:` task counted by its size.
 
 
         A workflow's own cap (`max_active_runs`, under its `concurrency_key`
@@ -292,8 +344,15 @@ paths:
               schema: { $ref: "#/components/schemas/Error" }
         "429":
           description: >
-            At the in-flight admission cap (`MAX_INFLIGHT_RUNS`). Back off and
-            retry after the `Retry-After` header.
+            At an in-flight admission cap. Back off and retry after the
+            `Retry-After` header. Beside `error`, the body says what is in
+            flight: `active` and `max_inflight_runs` at the run cap;
+            `active_tasks` and `max_inflight_tasks` at the task cap, with
+            `run_tasks`, the run's own, where the run was built whole before
+            it was refused; `team`, `active` and `max_inflight_runs_per_team`
+            at the run's team's cap. A run refused with no room left, or as it was
+            expanded past the room, has no `run_tasks`: how many tasks it has
+            is not known.
           headers:
             Retry-After:
               schema: { type: integer }
@@ -1406,7 +1465,7 @@ components:
     RunSummary:
       type: object
       description: List-view projection of a run, with the DAG name joined in.
-      required: [id, name, status, created_at]
+      required: [id, name, status, created_at, team]
       properties:
         id: { type: string, format: uuid }
         name: { type: string, description: DAG name from the definition }
@@ -1416,6 +1475,16 @@ components:
         stopping_as: { $ref: "#/components/schemas/StoppingAs" }
         queued_at: { $ref: "#/components/schemas/QueuedAt" }
         admitted_at: { $ref: "#/components/schemas/AdmittedAt" }
+        team: { $ref: "#/components/schemas/Team" }
+
+    Team:
+      type: string
+      description: >-
+        The team the run is counted against where `MAX_INFLIGHT_RUNS_PER_TEAM`
+        caps each team's runs in flight: its workflow's `team:`, or `default`
+        for a workflow that names none, and for a confined run whatever team
+        its workflow names.
+      example: data
 
     QueuedAt:
       type: string
@@ -1468,6 +1537,7 @@ components:
           description: When a run with `stopping_as` set was asked to stop.
         queued_at: { $ref: "#/components/schemas/QueuedAt" }
         admitted_at: { $ref: "#/components/schemas/AdmittedAt" }
+        team: { $ref: "#/components/schemas/Team" }
 
     RunResult:
       type: object
@@ -1551,7 +1621,9 @@ components:
           type: string
           nullable: true
           description: Serialised TaskSpec JSON
-        output: { type: string, nullable: true, description: stdout or error message }
+        output: { type: string, nullable: true, description: "stdout or error message. In a run's detail, its last 16384 characters (output_truncated says when it was cut)" }
+        output_chars: { type: integer, nullable: true, description: "In a run's detail: the whole output's length in characters" }
+        output_truncated: { type: boolean, description: "In a run's detail: output is the end of a longer text" }
         claimed_by: { type: string, nullable: true, description: Worker holding the lease }
         lease_expires_at: { type: string, format: date-time, nullable: true }
         version:

@@ -283,6 +283,9 @@ pub fn knobs() -> &'static [Knob] {
             K("DAGRON_REDACT_ENV", "true"),
             K("DAGRON_REGISTRY_AUTH_FILE", "— (images pulled with no credential)"),
             K("DAGRON_REGISTRY_MIRRORS", "— (each image from its own registry)"),
+            // A read replica's horizon (SCALE_ROADMAP 1.2).
+            K("DAGRON_REPLICA_HORIZON_SECS", "300"),
+            K("DAGRON_RUN_LIST_MAX_DAYS", "0 (off)"),
             K("DAGRON_SECRETS_DIR", "—"),
             K("DAGRON_SENSITIVE_ENV_PATTERNS", "built-in patterns"),
             K("DAGRON_TASK_ACTIVE_DEADLINE_SECS", "—"),
@@ -349,6 +352,7 @@ pub fn knobs() -> &'static [Knob] {
             K("DAGRON_WORKSPACE_PVC_FROM", "— (always an emptyDir)"),
             K("DAGRON_WORKSPACE_STORAGE_CLASS", "— (the cluster's default)"),
             KR("DATABASE_LISTEN_URL", "— (share the pool DSN)"),
+            KR("DATABASE_REPLICA_URL", "— (history read from the primary)"),
             KR("DATABASE_URL", "postgres://localhost/workflow (pg builds)"),
             K("DATASET_TRIGGERS", "true"),
             K("DB_MAX_CONNECTIONS", "8"),
@@ -377,6 +381,8 @@ pub fn knobs() -> &'static [Knob] {
             K("LOG_LEVEL", "info"),
             K("LOG_SPAN_EVENTS", "— (off)"),
             K("MAX_INFLIGHT_RUNS", "64 (0 disables)"),
+            // Each team's runs in flight (SCALE_ROADMAP 1.5).
+            K("MAX_INFLIGHT_RUNS_PER_TEAM", "— (no team capped)"),
             K("MAX_INFLIGHT_TASKS", "0 (off)"),
             K("METRICS_CACHE_SECS", "10 (0 disables)"),
             K(
@@ -931,6 +937,9 @@ mod tests {
             "DAGRON_ORPHAN_MIN_AGE_SECS",
             // How often the log store's GC sweeps it.
             crate::log_sweep::ENV_SWEEP_SECS,
+            // A read replica, and its horizon.
+            dagron_core::replica::REPLICA_URL_KNOB,
+            dagron_core::replica::HORIZON_KNOB,
         ] {
             assert!(
                 registered(name),
@@ -1014,6 +1023,22 @@ mod tests {
         if std::env::var_os("EXECUTOR").is_none() {
             assert_eq!(shown, "local");
             assert!(matches!(source, Source::Default));
+        }
+    }
+
+    /// A task's output is masked of the engine's own vars whose names look
+    /// secret, since a local task may inherit them; a setting of the
+    /// engine's that only names a secret must not be one, or its value
+    /// (`secret`, a path) is masked out of every log. A knob added with such
+    /// a name and no secret in it is listed in the redactor's `NOT_SECRETS`.
+    #[test]
+    fn no_setting_that_is_not_a_secret_is_masked_out_of_a_task_s_output() {
+        for k in knobs().iter().filter(|k| !k.redact) {
+            assert!(
+                !dagron_executor::redact::inherited_by_name(k.name),
+                "{} is no secret, and a task's output would be masked of its value",
+                k.name
+            );
         }
     }
 

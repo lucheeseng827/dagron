@@ -1,0 +1,123 @@
+{
+  "concurrency_key": "{{ day }}",
+  "max_active_runs": 1,
+  "name": "sdk-vector",
+  "parameters": {
+    "day": "2026-11-01"
+  },
+  "tasks": [
+    {
+      "env": [
+        {
+          "name": "SQL_PASSWORD",
+          "value_from": {
+            "secret": "shop-db-password"
+          }
+        }
+      ],
+      "name": "extract",
+      "step": "sql-export",
+      "with": {
+        "dsn": "postgres://shop@db:5432/shop",
+        "engine": "postgres",
+        "output": "s3://lake/raw/orders-{{ day }}.csv",
+        "query": "SELECT id, email FROM orders"
+      }
+    },
+    {
+      "depends_on": [
+        "extract"
+      ],
+      "name": "clean",
+      "step": "csv-clean@1",
+      "with": {
+        "input": "s3://lake/raw/orders-{{ day }}.csv",
+        "output": "s3://lake/clean/orders-{{ day }}.csv",
+        "recipe": {
+          "steps": [
+            {
+              "transform": {
+                "email": [
+                  "trim",
+                  "lower"
+                ]
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "command": [
+        "sh",
+        "-c",
+        "echo a; echo b"
+      ],
+      "depends_on": [
+        "clean"
+      ],
+      "docker_image": "alpine",
+      "name": "shards"
+    },
+    {
+      "command": [
+        "echo",
+        "{{ item }}"
+      ],
+      "depends_on": [
+        "shards"
+      ],
+      "docker_image": "alpine",
+      "name": "each",
+      "with_output_of": "shards"
+    },
+    {
+      "command": [
+        "cargo",
+        "test"
+      ],
+      "depends_on": [
+        "clean"
+      ],
+      "docker_image": "rust:1",
+      "env_from": [
+        {
+          "name": "CLEAN",
+          "read": "status",
+          "task": "clean"
+        }
+      ],
+      "image_pull_policy": "if_not_present",
+      "name": "test",
+      "services": [
+        {
+          "env": [
+            {
+              "name": "POSTGRES_PASSWORD",
+              "value_from": {
+                "secret": "db-password"
+              }
+            }
+          ],
+          "image": "postgres:16-alpine",
+          "name": "db",
+          "ready": "pg_isready -h localhost",
+          "ready_interval_secs": 2
+        }
+      ]
+    },
+    {
+      "approval_message": "Ship {{ day }}?",
+      "approvers": [
+        "group:sre"
+      ],
+      "depends_on": [
+        "test"
+      ],
+      "name": "ship",
+      "not_triggerer": true,
+      "type": "approval"
+    }
+  ],
+  "when_full": "queue"
+}

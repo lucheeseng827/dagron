@@ -197,7 +197,7 @@ impl Client {
     ) -> Result<HeartbeatAck, CallError> {
         self.post(
             &format!("/runner/v1/sessions/{session_id}/heartbeat"),
-            &Heartbeat { running },
+            &Heartbeat { running, activations: Vec::new() },
             CALL_TIMEOUT,
         )
         .await

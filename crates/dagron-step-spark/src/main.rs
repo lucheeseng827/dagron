@@ -20,7 +20,7 @@ async fn main() -> Result<()> {
     if dagron_logging::version_requested("dagron-step-spark") {
         return Ok(());
     }
-    dagron_logging::init("dagron-step-spark");
+    dagron_logging::init_step("dagron-step-spark");
 
     let mut args = std::env::args().skip(1);
     let verb = args.next().unwrap_or_else(|| "submit".into());
@@ -80,7 +80,7 @@ async fn main() -> Result<()> {
 
     // The handle goes to stdout, last line, so the engine reads it off the
     // task's output. Everything else this binary says goes to stderr via
-    // tracing — stdout is the protocol.
+    // tracing (`init_step`) — stdout is the protocol.
     println!("{}", handle_line(&handle));
     Ok(())
 }

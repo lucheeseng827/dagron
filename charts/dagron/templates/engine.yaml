@@ -153,6 +153,15 @@ spec:
                   name: {{ include "dagron.dbSecretName" . }}
                   key: {{ .Values.externalDatabaseSecret.listenKey }}
             {{- end }}
+            {{- if and (not .Values.postgres.enabled) .Values.externalDatabaseSecret.replicaKey }}
+            # A read replica, for history alone (SCALE_ROADMAP 1.2): every
+            # other read stays on DATABASE_URL.
+            - name: DATABASE_REPLICA_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "dagron.dbSecretName" . }}
+                  key: {{ .Values.externalDatabaseSecret.replicaKey }}
+            {{- end }}
             {{- if and (not .Values.postgres.enabled) .Values.externalDatabaseSecret.controlKey }}
             # Hosted installs: the platform's usage database, for the engine's
             # meter and run-completion hook (see values.yaml workspaceId).

@@ -1,5 +1,6 @@
 //! The pipelines this tree ships are ones dagron runs: the starters in
-//! `examples/ci`, and the repository's own in `.dagron/ci`.
+//! `examples/ci`, the reviewed apply in `examples/state`, and the
+//! repository's own in `.dagron/ci`.
 //!
 //! `dagron-ci validate` checks a pipeline's own keys. Dagron's pass through
 //! as written, and dagron-ci cannot link dagron-core to check them (one
@@ -156,6 +157,52 @@ fn dagron_runs_each_agent_recipe() {
     }
 }
 
+/// The reviewed-apply pipeline in `examples/state`: plan, approval, apply and
+/// commit after a merge, and a restatement on a dispatch. It is run for those
+/// two alone, and dagron takes
+/// what it compiles to — its approval gate, `binds` and the `when:`s past the
+/// gate included, which `dagron-ci validate` passes through unchecked.
+#[test]
+fn dagron_runs_the_state_plan_pipeline() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/state/.dagron/ci");
+    let files = pipelines(&dir);
+    let names: Vec<_> = files
+        .iter()
+        .map(|path| path.file_name().unwrap().to_str().unwrap())
+        .collect();
+    assert_eq!(names, ["state-prod.yaml"], "the pipeline its README names");
+    assert_eq!(
+        dagron_takes(&files[0]),
+        ["push", "dispatch"],
+        "a rebuild is planned after a merge, a restatement when someone asks, and nothing else"
+    );
+
+    // `commit` advances the target's state. After a merge's rebuild it must run;
+    // after a restatement (a dispatch) it must not, or a snapshot would be written
+    // for SQL nobody planned. dagron settles the event half of its `when:` as it
+    // builds the run — a dispatch's run has no commit task at all — and the
+    // plan's half at run time, which the test asks dagron's own evaluator about,
+    // with the plan having found something to rebuild.
+    let text = std::fs::read_to_string(&files[0]).unwrap();
+    let pipeline = dagron_ci::pipeline::parse(&text).unwrap();
+    for (kind, runs) in [("push", true), ("dispatch", false)] {
+        let Ok(Outcome::Run(compiled)) = compile(&pipeline, &event(kind), &Settings::default()) else {
+            panic!("a {kind} runs the pipeline");
+        };
+        let graph = dagron_core::dag::DagGraph::from_yaml_with_params(&compiled.yaml, &compiled.parameters)
+            .expect("dagron takes it");
+        let commit = graph.spec.tasks.iter().find(|t| t.name == "commit");
+        let decided = commit.map(|c| {
+            let when = c.when.as_deref().expect("commit has a when:");
+            let read = when
+                .replace("{{ tasks.plan_result.output }}", "rebuilds")
+                .replace("{{ ci_event }}", kind);
+            dagron_core::expand::eval_when(&read).unwrap_or_else(|e| panic!("`{read}`: {e}"))
+        });
+        assert_eq!(decided.unwrap_or(false), runs, "commit after a {kind}");
+    }
+}
+
 /// The repository's own pipelines, where this tree is inside the repository
 /// that has them. A copy of the tree on its own has none, and nothing to
 /// check.
@@ -170,5 +217,164 @@ fn dagron_runs_this_repository_s_own_pipelines() {
     assert!(!files.is_empty(), "{} holds no pipeline", dir.display());
     for file in &files {
         dagron_takes(file);
+    }
+}
+
+/// What dagron does with the state pipeline's run, on its own state machine (the
+/// SQLite backend the workspace's tests use): for each verdict `plan_result` can
+/// give, and each decision at the gate, which jobs run. The jobs are not run;
+/// each claimed task is marked succeeded, with `plan_result` printing the verdict
+/// as its command would.
+///
+/// The case worth a test of its own is `small`: `review` is skipped by its
+/// `when:`, and dagron skips the dependents of a skipped task under the default
+/// rule, so `apply` runs only because its `trigger_rule` says so — while a
+/// rejection, which fails the gate, must still keep it from running.
+#[tokio::test]
+async fn the_state_pipeline_applies_only_what_a_person_or_the_policy_approved() {
+    use dagron_core::db::{
+        advance_ready_tasks, claim_ready, create_run, init_pool, list_tasks, mark_task_succeeded,
+        resolve_approval,
+    };
+    use dagron_core::models::TaskStatus;
+
+    let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/state/.dagron/ci/state-prod.yaml");
+    let pipeline = dagron_ci::pipeline::parse(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let Ok(Outcome::Run(compiled)) = compile(&pipeline, &event("push"), &Settings::default())
+    else {
+        panic!("a push runs the pipeline");
+    };
+    let dag =
+        dagron_core::dag::DagGraph::from_yaml_with_params(&compiled.yaml, &compiled.parameters)
+            .expect("dagron takes it");
+
+    // apply parks on the rebuild rather than holding a worker for it, and stops
+    // it when the pipeline's run is cancelled or waits too long.
+    let apply = dag.spec.tasks.iter().find(|t| t.name == "apply").unwrap();
+    let defer = apply
+        .defer
+        .as_ref()
+        .expect("apply defers to the rebuild run");
+    let http = defer.http.as_ref().expect("polled over dagron's own API");
+    assert!(http.url.ends_with("/api/runs/{{ handle }}"), "{}", http.url);
+    assert!(
+        http.cancel.is_some(),
+        "a cancelled pipeline run stops its rebuild"
+    );
+    assert!(
+        defer.max_wait_secs.is_some(),
+        "a rebuild is not watched forever"
+    );
+    assert_eq!(
+        dagron_core::dag::parse_handle(
+            "rebuild run: https://d/runs/detail/?id=r1\ndagron::handle=r1\n"
+        ),
+        Some("r1".into()),
+        "what its step prints last is the handle the engine parks on"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    /// One verdict, what the gate's approver decides (`None`: nobody is asked),
+    /// the jobs that run, and how the three past `plan_result` end.
+    struct Case {
+        verdict: &'static str,
+        decision: Option<bool>,
+        ran: &'static [&'static str],
+        review: TaskStatus,
+        apply: TaskStatus,
+        commit: TaskStatus,
+    }
+    use TaskStatus::{Failed, Skipped, Succeeded};
+    let applied: &[&str] = &["plan", "plan_result", "apply", "commit"];
+    let stopped: &[&str] = &["plan", "plan_result"];
+    let cases = [
+        Case {
+            verdict: "small",
+            decision: None,
+            ran: applied,
+            review: Skipped,
+            apply: Succeeded,
+            commit: Succeeded,
+        },
+        Case {
+            verdict: "rebuilds",
+            decision: Some(true),
+            ran: applied,
+            review: Succeeded,
+            apply: Succeeded,
+            commit: Succeeded,
+        },
+        Case {
+            verdict: "rebuilds",
+            decision: Some(false),
+            ran: stopped,
+            review: Failed,
+            apply: Skipped,
+            commit: Skipped,
+        },
+        Case {
+            verdict: "nothing",
+            decision: None,
+            ran: stopped,
+            review: Skipped,
+            apply: Skipped,
+            commit: Skipped,
+        },
+    ];
+    for (
+        i,
+        Case {
+            verdict,
+            decision,
+            ran: expect_ran,
+            review,
+            apply,
+            commit,
+        },
+    ) in cases.into_iter().enumerate()
+    {
+        let case = format!("{verdict}, approved: {decision:?}");
+        let db = dir.path().join(format!("run-{i}.db"));
+        let pool = init_pool(db.to_str().unwrap()).await.unwrap();
+        let run_id = create_run(&pool, &dag, &compiled.yaml).await.unwrap();
+
+        let mut ran = Vec::new();
+        for _ in 0..20 {
+            advance_ready_tasks(&pool).await.unwrap();
+            for gate in list_tasks(&pool, &run_id).await.unwrap() {
+                if gate.status == TaskStatus::AwaitingApproval {
+                    let approve =
+                        decision.unwrap_or_else(|| panic!("{case}: the gate waited for a person"));
+                    assert!(resolve_approval(
+                        &pool,
+                        &run_id,
+                        &gate.id,
+                        approve,
+                        Some("data-owner"),
+                        None
+                    )
+                    .await
+                    .unwrap());
+                }
+            }
+            for task in claim_ready(&pool, "worker", 10).await.unwrap() {
+                let output = (task.name == "plan_result").then(|| format!("{verdict}\n"));
+                assert!(
+                    mark_task_succeeded(&pool, &task.id, "worker", task.version + 1, output)
+                        .await
+                        .unwrap()
+                );
+                ran.push(task.name);
+            }
+        }
+
+        assert_eq!(ran, expect_ran, "{case}: the jobs that ran");
+        let tasks = list_tasks(&pool, &run_id).await.unwrap();
+        for (name, status) in [("review", review), ("apply", apply), ("commit", commit)] {
+            let task = tasks.iter().find(|t| t.name == name).unwrap();
+            assert_eq!(task.status, status, "{case}: {name}");
+        }
+        pool.close().await;
     }
 }

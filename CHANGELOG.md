@@ -6,6 +6,1549 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-03
+
+### Added
+- **dagron-state reads planner contract `planner-embed/7`.** The planner's effort
+  map can now carry a measured estimate, priced from the runs a team records.
+  dagron-state does not mirror the effort map, so a v7 plan parses and compiles
+  exactly as a v6 one did (`wire.rs`, with a v7 plan captured from `freshet
+  submit`). A target manifest that declares v6 or older is still read. The example
+  manifest declares v7.
+- **A task's output and its log are read a window at a time.** The new `GET
+  /api/runs/{id}/tasks/{tid}/output?offset=N&window=M` gives a task's whole
+  `output` (its stdout) `M` characters from `N` (up to 4 Mi, the default),
+  cut in the query. `GET …/tasks/{tid}/logs` takes `window` too, with `size`,
+  the whole log's length; a window short of the end stops after its last
+  whole line where it holds one (one with no line end in it is cut by size).
+  Without `window` the log view is as it was. A window bounds the response,
+  not the read: the log view still reads the whole log to cut it.
+- **The console follows a running job's log as it is written.** The full log
+  page (`/runs/job`) reads the job's log, then follows its log stream
+  (`…/tasks/{tid}/logs/stream`), so a line shows when the job writes it and
+  nothing is asked while it writes nothing; another attempt, or a log written
+  again, starts the text afresh. Where the stream is refused (a 4xx, among them
+  429 once `DAGRON_LOG_MAX_TAILS` is reached), fails three times before it
+  opens, or six times in a row after, the page polls every two seconds, as the
+  task drawer still does. `npm run check:log-follow` holds the merge of the
+  read text and the streamed one.
+- **dagron-mcp can help an agent write step tasks.** `dagron_list_steps`
+  (each step's `with:` versions, keys and recipe schema) and
+  `dagron_check_step` (a `with:` checked by the step's own rules, nothing
+  saved) are read tools, so they stay on a read-only server;
+  `dagron_get_task_attempts` reads a task's earlier attempts. The
+  `dagron_submit_run` and `dagron_create_workflow` descriptions now say a spec
+  may use `step:` tasks, `services:` and `env_from:`. Schedules, backfills,
+  environments and secrets stay off the MCP surface, as `docs/MCP.md` tier P3
+  decides.
+- **The Python and TypeScript SDKs speak to the 0.12 gateway (0.12.0).**
+  `Dag.step()` (and `step`/`with_` on `task()`; `with` in TypeScript) writes
+  the declarative-ETL steps (`csv-clean`, `sql-export`, `http-extract`,
+  `file-fetch`, `connector`), which neither SDK could before; the kind check
+  counts a step task as one kind. Tasks also take `services` (secrets
+  included), `env_from`, `with_output_of`, `workspace`, `image_pull_policy`,
+  `docker_daemon`, `privileged`, `environment`, and an approval gate's
+  `approval_message`, `approval_show`, `approvers` and `not_triggerer`; a
+  workflow takes `concurrency_key` and `when_full`. An env secret's
+  `optional` is kept instead of dropped. `Client` gains `list_steps` and
+  `check_step`, `follow_run_logs` and `follow_task_logs` (the live log
+  stream), `get_task_attempts` and `list_run_artifacts`, and
+  `get_task_output` (a window of a task's whole output, of which `get_run`
+  now carries only the end) with `read_task_output`, which reads every
+  window into one string; the TypeScript
+  client also gains `runAttestations` and `attestationChain`, which only the
+  Python one had, so its parity test passes again.
+- **A secret in a service's environment.** A service's `env` takes
+  `value_from: { secret: NAME }` as a task's does, read from the same stores
+  at dispatch (the run's environment's, then the engine's own; for a remote
+  runner, dagron-api's under `server` or the runner's own under `home`). A
+  secret that cannot be read fails the attempt before anything starts. On
+  Kubernetes it goes in the task's Secret, under `svc.<service>.<VAR>`, and
+  the service's container reads it by reference, so it is not in the pod's
+  spec. It is masked in the task's log and in what a service that is not
+  ready said, as are a service's variables with sensitive names. dagron-ci's
+  pipelines and the importers still give a service plain values.
+- **A budget for the Kubernetes executor's API requests.**
+  `DAGRON_KUBE_QPS` (requests a second) and `DAGRON_KUBE_BURST` (twice the
+  rate unless set) put a token bucket in front of the executor's one client:
+  every pod create and delete, Secret, log and the pod watch's lists draw on
+  it, and a request that finds it empty waits its turn.
+  `scheduler_kube_api_budget_waits_total` and
+  `scheduler_kube_api_budget_wait_seconds_total` count the waits. Unset, there
+  is no budget, as before; a value that is not one stops the engine at start.
+- **A Postgres index for the reap's slice, and a Sweeps row on the instance
+  dashboard.** `migrations_pg/121` builds `idx_workflow_runs_reap_slice`
+  (`CONCURRENTLY`, so it blocks no write) of the running runs by id, which
+  the reap's every pass reads 256 of: with 300,000 runs, 1% running, a pass
+  read 543 buffers in 4.7 ms before and 259 in 0.57 ms after, and before it
+  grew with every finished run kept. The instance dashboard's new Sweeps row
+  plots the `scheduler_sweep_*` metrics an installation at a time: passes,
+  time per pass, rows acted on, time since each sweep's last pass and the
+  p95 of their lateness.
+- **dagron-ci counts its pull request summary comments.**
+  `dagron_ci_pr_comments_total{outcome}` says what became of each write that
+  fell due with `CI_GITHUB_PR_COMMENT=on`: `written`, `unchanged` (it already
+  said so, and GitHub was not called), `refused`, `failed` or `rate_limited`.
+  Every outcome is exported from 0, so an alert on `refused` works from the
+  first scrape.
+- **The visual editor edits sensors, approval gates, caches, hooks and
+  `env_from`.** Four of the twenty starters (approval gate, wait sensor,
+  cached task, cleanup and failure hooks) opened in YAML only; all twenty open
+  in Visual now. Each such task's node says what it does (`✋ approval gate`,
+  `⏳ waits 30s`, `⛁ cached`, `↤ reads build`, `⚑ on failure · after all`), and
+  the task panel shows its own fields instead of a command box. A value in a
+  shape the editor can't read back losslessly still locks the tab. Every
+  example workflow the editor opens round-trips unchanged.
+- **The example gallery is the catalogue of blocks too, and stays out of a
+  returning user's way.** One search over example workflows and the Blocks
+  rail, with a Workflows / Blocks toggle; a block picked there is added to the
+  workflow. The rail links to it on its own search. It opens by itself only
+  while the workspace has no saved workflows, and a checkbox overrides that per
+  browser. Thumbnails draw fan-outs as their copies and hooks last.
+- **The console's examples: a gallery, covering what dagron does now.** The
+  New workflow screen's examples were a dropdown of labels. They are a
+  gallery of cards now (`StarterGallery`), opened by itself on a new workflow
+  and from the header's "Examples" button: each card shows the starter's
+  description, its graph's shape, and badges read from its spec (what it needs
+  before it runs, and "YAML only" where the visual editor cannot edit it),
+  grouped by category, with search. It loads only when shown, so neither
+  editor page's first-load JS grew. Six starters became twenty, one feature
+  each: template
+  fan-out; parameters and `when:`; branching on a task's output; fan-out from
+  a task's output; retries and timeouts; cleanup and failure hooks; an
+  approval gate; time and URL sensors; producing a dataset and running when
+  one lands; a cached task; one run at a time with a deadline; a run's result;
+  and `step: csv-clean`. `crates/dagron-core/tests/ui_starters.rs` parses every
+  starter with dagron's own parser, but a chained one, which only dagron-api
+  can resolve: that one must name another starter. Picking an example over a
+  spec you have edited asks first.
+- **The declarative-ETL plan's Phase 6 done-when, in the compose stack.**
+  `compose.etl.yaml` gains a `shop` profile: the shop's Postgres (seeded from
+  `extract/shop.sql`) and its reviews API as services, their dev-only
+  credentials given to tasks as the secrets `shop_daily` names, and
+  `STEP_{CSV,SQL,HTTP}_IMAGE` naming the step images to dagron-api and the
+  engine. `extract/compose-e2e.sh` builds the stack from this checkout, saves
+  and schedules `shop_daily`, waits for a fired run, and holds a re-run of a day
+  to identical objects in MinIO; `.github/workflows/dagron-etl-compose.yml`
+  runs it weekly (a scheduled-integration target).
+- **CI: `step: connector` against a real Airbyte image.**
+  `.github/workflows/dagron-connector-airbyte.yml` runs
+  `scripts/connector-real-image.sh`: the static adapter, as dagron runs it, in
+  `airbyte/source-faker:7.2.4` as published. A first run lands the streams and
+  saves the state, the next reads on from it, a re-run into the first day is
+  refused, and a config the connector refuses fails at `check`. It runs weekly
+  when the adapter's paths change (`scheduled-integration.yml`), and on
+  demand. (C7 in `docs/CONNECTORS.md`.)
+- **`step: connector`: only the new rows, by the connector's own state.**
+  `state:` names a file in the lake (`s3://lake/state/stripe.json`). The step
+  reads it before the read and gives it to the connector (`--state`); each
+  stream that offers `incremental` and has a cursor is read so, from where the
+  last run ended; and the last `STATE` of each stream is written back, over
+  what the file held, with the output it landed, once every stream has
+  landed. A run that fails before then leaves it as it was, so a retry reads
+  those rows again (a failed state write on an object store may have taken:
+  look at the file first); a run into any output a run with the state landed
+  is refused (it would replace that day's rows with fewer), and a state too
+  big to read back fails the run before anything is committed. None there yet reads from the config's start
+  date; a connector's state from elsewhere is one to start from. (C1 in `docs/CONNECTORS.md`.) `dagron-files` gains
+  `Io::read_if_exists`.
+- **`step: connector`: short credentials masked as whole tokens.** A
+  credential under 4 characters, or a line of one under 8 (a PEM key's last),
+  was not masked at all; it is now masked where it stands alone (`key=abc`,
+  `"abc"`, a line that is `Ab==`), not inside a longer word.
+- **Connectors: a compatibility page and migration examples.**
+  `docs/CONNECTORS.md` says what `step: connector` runs and does not (the
+  Airbyte protocol message by message), the connectors' licences (the popular
+  ones are ELv2, which allows running them yourself, not offering them as a
+  hosted service), the other ways to read a SaaS source, and what to revisit,
+  in order (C1 incremental state to C8 a licence review).
+  `examples/etl/declarative/migrate` moves four pipelines teams run today to
+  it, each with its mapping in its comments and a README of the concepts side
+  by side: an Airbyte connection (`source-stripe`), an Airflow DAG (HubSpot), a Meltano
+  project (GitHub) and a Fivetran connection (Salesforce). Their configs follow
+  the connectors' published specs; their recipes were run on records shaped as
+  each connector writes them, and a test expands each one. `etl.sh save FILE`
+  saves one workflow file.
+- **`step: connector` and `dagron-step-connector`: a SaaS source, read by an
+  existing connector.** A task names an Airbyte source's image as published
+  (`docker_image: airbyte/source-stripe:…`) and its `with:` names the
+  connector's config, the streams to read and an `output` prefix. dagron
+  installs the adapter into the task as it installs the CI step runner
+  (`DAGRON_CI_EXEC_IMAGE`, whose image now carries it: `install --with
+  connector`), and the adapter runs the image's own `spec`, `discover` and
+  `read`, landing each stream as `<stream>.ndjson` (each record's data as the
+  connector wrote it). The streams are committed one after another, each
+  whole, once the read ends well: a read that fails lands none, but a commit
+  that fails partway leaves those before it, which the failure names (on an
+  object store, whether the failed one took is not known, and it says to
+  check), and a retry that succeeds lands them all, so a downstream task reads
+  them only when this one succeeded. Credentials are `{ from_env: VAR }` in the config, from
+  dagron secrets: refused written out, on save by the key's name and at run
+  time by the connector's own spec (`airbyte_secret`); masked in its logs;
+  withheld, with the lake's and dagron's own `DAGRON_*`, from its
+  environment. **Changed:** a task that asks for any tool
+  (`workspace.tools`: `connector`, and `node` for a CI job's action) on
+  Docker or Kubernetes with no `DAGRON_CI_EXEC_IMAGE` is now refused before
+  it starts, saying so, where it used to start and fail at the missing
+  program; the local executor refuses one that runs a step program
+  (`/dagron/bin/…`) it has not. And on the Docker executor a step program
+  dagron installs (`/dagron/bin/dagron-step-connector`) now runs as the
+  container's entrypoint, in place of the image's, as Kubernetes runs a
+  task's command; every other command (the step runner's included) is still
+  run after the image's entrypoint. Example:
+  `examples/etl/declarative/extract/saas_faker.yaml`. Not built: Singer, and a
+  connector's own incremental state.
+- **`step: file-fetch` and `dagron-step-fetch`: a file drop, copied into the
+  lake.** A new step and image for the partner feed: one file from an
+  `sftp://user@host[:port]/path` or an `https://` source, landed byte for byte
+  at a path or an object-store URL, whole or not at all, up to `max_bytes`
+  (10 GiB). SFTP is OpenSSH's own `sftp`, run with no configuration but the
+  step's and a `known_hosts` holding only the server's key that `host_key`
+  pins: no key is trusted on first sight, and a server presenting another is
+  refused before the credential is used. The credential is a private key
+  (written where only the step reads it, removed with it) or a password
+  (answered through `SSH_ASKPASS` by the step, never on a command line), from a
+  secret; HTTPS takes a bearer token or an API key header. dagron checks
+  `with:` on save (`dagron-extract`): a password in the URL, a missing or
+  malformed `host_key`, or a user or host that could reach `sftp` as an option
+  is refused. The image is Debian slim with `openssh-client`
+  (`DAGRON_STEP_FETCH_IMAGE` to override). Example:
+  `examples/etl/declarative/extract/partner_drop.yaml`.
+- **`file-fetch`: FTPS, and every file a wildcard matches.** An
+  `ftps://user@host[:port]/path` source is FTP over TLS, explicit (`AUTH TLS`,
+  the certificate checked before the password is sent, `PROT P` on every data
+  connection, which goes to the server the control connection reached and
+  resumes its TLS session, as vsftpd's `require_ssl_reuse` checks, which was
+  checked by hand against vsftpd), with
+  `auth: { password: VAR }`; plain `ftp://` is refused. `ca_cert` (FTPS,
+  HTTPS) pins a partner's own certificate or CA in place of the system's
+  roots: a self-signed certificate is trusted as it is, as `host_key` is for
+  SFTP, its key proven in the handshake. A `*` or `?` in an sftp or ftps
+  path's name fetches every file it matches, as the clean step matches a
+  pattern input, under an `output` ending in `/`, up to `max_files` (1000);
+  `max_bytes` caps them together. Every file is fetched before any lands, so a
+  source that fails lands none; they then land one at a time, each whole, and
+  a failure partway through names those landed. Checked on save. Example:
+  `examples/etl/declarative/extract/partner_batch.yaml`. Not built: implicit
+  FTPS (port 990).
+- **The extracts are steps dagron knows: `step: sql-export` and `step:
+  http-extract`.** Configured by `with:`, as `step: csv-clean` is, and checked
+  by the steps' own rules when a workflow is saved, synced or run: a misspelt
+  key, an engine other than Postgres, a DSN that carries a password (in its
+  userinfo, its query, or libpq's `password=` key) or is not `postgres://`
+  (its scheme is checked on save, the rest when the step connects),
+  a token where the
+  HTTP spec names a variable, or a credential header is refused before any
+  task exists (a `{{ … }}` placeholder excuses only the field it stands in,
+  checked once filled). dagron supplies the command and the image (this
+  release's, or the operator's `DAGRON_STEP_SQL_IMAGE`,
+  `DAGRON_STEP_HTTP_IMAGE`); the credentials stay secrets in the task's
+  `env:` (`SQL_PASSWORD`, the variable `auth` names), and the variables
+  `with:` stands for are refused beside it. `sql-export` takes `engine`, `dsn`
+  (naming the user), `query` and `output` (a location as the clean step's, with its
+  options); `http-extract` takes the HTTP spec, with `output` required. The
+  rules are a new crate, `dagron-extract`, with no I/O in it, which the two
+  steps read their `with:` by too. The console's task panel edits an
+  extract's `with:` as YAML, with the same check. `shop_daily` is now four
+  step tasks. The variables still configure both steps as ordinary tasks.
+- **NULL or an empty string, as an export chooses: `null_as`.** An output
+  option of every format (`SQL_OUTPUT_OPTIONS`, `CSV_OUTPUT_OPTIONS`, a
+  `with:` output). Unset, a NULL and an empty string are one empty cell, as
+  before. `{ null_as: NULL }` (or `'\N'`, any text) writes a NULL as that text
+  in a CSV, an empty string as an empty field and the text itself quoted; JSON
+  lines and Parquet write their own null and keep an empty string `""`. An
+  export reads the two apart from COPY itself (an unquoted empty field is a
+  NULL there, `""` an empty string), which also means a one-column NULL row is
+  never mistaken for the blank line it is written as. The clean step's CSV
+  output takes it too, for its nulls.
+- **`dagron-step-http`: extract records from a JSON API, declaratively.** A
+  new step and image for the commonest hand-written extract. Its spec
+  (`HTTP_EXTRACT`, YAML) says where the API is, the credential's variable
+  (`auth: { bearer: VAR }`, from a dagron secret; what looks like a credential
+  in the spec is refused, best effort), where the records are (`records:
+  data.orders`), and how to page: by page number, offset, a cursor in the body,
+  a next URL in the body, or the `Link` header, up to `max_pages` (number and
+  offset paging end on an empty page, so an API that caps its page size below
+  the one asked for is still read to the end). A next page
+  or a redirect is followed on the API's own origin only, so the credential
+  never goes elsewhere; over plain `http://` it goes to loopback only, unless
+  `allow_plain_http: true`; a user or a password in the URL is refused; a page
+  past `max_page_bytes` fails the run; a query string is kept out of the step's
+  messages. A 429 or a 5xx is retried with backoff
+  (and `Retry-After`); a 4xx is not. Each record lands as a JSON line exactly
+  as the API sent it (a body that is not UTF-8 fails the page), at a path or an object-store URL, through `dagron-files`;
+  the output appears only once the last page is in, and a failed or stopped
+  run leaves nothing. One line of JSON on stdout (`pages`, `records`) for a
+  `when:` to gate on.
+- **An extract → clean example** (`examples/etl/declarative/extract`):
+  `shop_daily` extracts a day from Postgres and from a paginated API, lands it
+  raw, cleans it and lands Parquet; `e2e.sh` runs it twice through dagron's
+  local executor and checks that the re-run wrote identical objects.
+- **`dagron-step-sql` exports a query's rows into a file or an object
+  (`SQL_MODE=export`).** The extract half of `extract → clean`: the rows land
+  at `SQL_OUTPUT` (a path, or an `s3://`, `gs://`, `az://` or `file://` URL) as
+  CSV, JSON lines or Parquet, plain or `.gz`/`.zst`, written by `dagron-files`,
+  the code the clean step reads them with. Postgres, through `COPY (…) TO
+  STDOUT`, in a read-only session (a `DELETE … RETURNING` is refused rather than
+  deleting rows before they are safely landed): every value comes out as the server's own text (`490.30` stays
+  `490.30`; timestamps in UTC; booleans `true`/`false`; an empty string and NULL
+  both an empty cell, as everywhere in dagron, unless `null_as` says otherwise), streamed a chunk at a time, and the output appears only once the last row is in, so a failed or
+  stopped export (its COPY cancelled on the server) leaves nothing. The query's
+  column types type a Parquet output (INT64, DOUBLE, DATE, TIMESTAMP;
+  `numeric` stays exact text). With an `ORDER BY`, a re-run writes the same
+  bytes. Other stores are told to unload with their own statement as `exec`
+  (`UNLOAD`, `COPY INTO`, `EXPORT DATA`, `INSERT INTO FUNCTION s3`). New cargo
+  feature `export`, in the image.
+- **A `timestamp` cast accepts an hour-only offset** (`2026-11-18 09:30:00+00`,
+  as Postgres writes a `timestamptz`), which ISO 8601 allows; Parquet reads and
+  writes it as the same instant.
+- **`dagron-step-csv` reads and writes JSON lines and Parquet, compressed or
+  not, with the same recipes.** The format comes from the suffix (`.ndjson`,
+  `.jsonl`, `.parquet`, `.tsv`, then `.gz`/`.zst`) or `CSV_INPUT_FORMAT` /
+  `CSV_OUTPUT_FORMAT`, options from `CSV_INPUT_OPTIONS` / `CSV_OUTPUT_OPTIONS`,
+  or `with.input` / `with.output` as `{ url, format, …options }`. CSV gains
+  any delimiter, header-less files, a byte-order mark and other encodings
+  (Windows-1252 and every WHATWG label). JSON lines take their columns from
+  the first records in file order, flatten nested objects and keep numbers as
+  written. Parquet is written in row groups and typed by the recipe's casts
+  (INT64, DECIMAL(18,N), DOUBLE, DATE, TIMESTAMP); JSON lines write numbers as
+  numbers. A wildcard in the last part of the input reads many files as one.
+  `test` reads `input.` in any format and holds `expected.schema`. Measured on
+  1M rows: every input format gives the same output; JSON lines in 47 MB;
+  DuckDB reads the Parquet back with the casts' types. New cargo features
+  `parquet` and `compression`, both in the image.
+- **`dagron-step-csv`: regex `replace`, `derive`, `split`, a `timestamp`
+  cast, and a rejects file.** `replace: { column, pattern, with }` replaces
+  every match of a regex (linear time, compiled size capped; `with` may only
+  name groups the pattern has, so `$1a` is caught). `derive` adds columns from
+  text and `{column}` references, or a constant. `split` divides one column on
+  a separator into new ones. `timestamp` checks ISO 8601 date-times, and `init`
+  drafts it. `CSV_REJECTS` (or `with.rejects`, and a `rejects` parameter on the
+  example libraries) writes every dropped row as it was read with the step and
+  the reason, whole or not at all; `test` holds `samples/<name>/rejects.csv`.
+  New example `contacts_normalize`; the schema and the console's step
+  reference include the new steps. Measured on 1M rows: each within noise of
+  the baseline, all five together 1.21×.
+- **The console's Clean CSV block, and the recipe's JSON Schema.** The Blocks
+  palette (Data engineering) adds a `step: csv-clean` task with a starter
+  recipe; its panel edits input, output and recipe, lists the recipe's steps
+  with an example each, and has a Check button that runs the check saving
+  runs (`POST /api/steps/check`) so a typo is named before the save.
+  `GET /api/steps` lists the steps dagron knows with their recipe schema
+  (`crates/dagron-recipe/schema/recipe.v1.json`, also `dagron-step-csv
+  schema`, for an editor's completion). A test holds the schema to the parser
+  over a corpus of valid and invalid recipes with a real validator; `npm run
+  check:steps` pins what the block writes, and the engine and step tests read
+  the same fixtures.
+- **Step tasks: `step: csv-clean` with `with:`, checked by dagron.** A fourth
+  kind of task beside `command`, `template` and `workflow_ref`: the step
+  supplies its command and image (this release's step image, or
+  `DAGRON_STEP_CSV_IMAGE` on dagron-api and the engine), and `with:` holds its
+  configuration as YAML structure, the recipe included. Expansion checks
+  `with:` by the step's own rules, so a misspelt step, function, condition or
+  cast type is refused when the workflow is saved (400), synced from git, or
+  run, naming the task and the step — a recipe passed into a template as an
+  argument too. The task reaches the step as an ordinary leaf with `with:` in
+  `DAGRON_STEP_WITH`. The recipe parser is now its own crate, `dagron-recipe`.
+  `examples/etl/declarative/step-task/` has the library and a pipeline in this
+  form; the laptop stack stays on `CSV_RECIPE` until its dagron release knows
+  `step:`.
+- **`dagron-step-csv`: clean a CSV with a YAML recipe, from one image.** A
+  task names `mancube/dagron-step-csv` and writes its cleaning in `CSV_RECIPE`:
+  `rename`, `select`, `drop`, `transform`, `replace`, `filter` (null and
+  not_null, wildcards, comparisons, `in`), `cast` (int, decimal(N), float,
+  date) and `dedupe`, with `*` and `?` wildcards for columns and values. A
+  pipeline ships a recipe instead of an image of its own, and changing the
+  cleaning is a change to the workflow file.
+  - **A bad recipe fails before any row is read.** It is compiled against the
+    header first: a misspelt column fails in milliseconds, naming the step and
+    the columns that exist. `dagron-step-csv --check` does the same in CI.
+  - **Rows stream**, so memory follows the dedupe keys rather than the file
+    (5M rows in 169 MB); output goes to a temporary file renamed into place
+    once every row is done, and a stop (SIGTERM) removes it and exits 143.
+  - **The task's output gets one JSON line** of rows in, rows out and rows
+    dropped by reason. Recipes say `version: 1`, and a step refuses a version
+    it does not read. Reference: `crates/dagron-step-csv/README.md`.
+  - **Writing a recipe**: `dagron-step-csv init --sample FILE` drafts one
+    from a sample (renames, a `select` of every column, `trim`, and a cast only
+    where every value parses; near misses and digit codes such as postcodes
+    are commented, not cast). `preview` prints the rows each step saw and
+    dropped, and the first rows out. `test` runs each `pipelines/<name>.yaml`
+    recipe on `samples/<name>/input.csv` and compares it with `expected.csv`,
+    printing the differing rows; `--update` writes them.
+  - **A laptop reference setup, `make etl-quickstart`**: the quickstart on the
+    Docker executor (`compose.etl.yaml`), with `examples/etl/declarative`
+    mounted at `/data` and saved through the API: `etl-library` (a `csv-clean`
+    template, so a pipeline is its recipe and two paths) and three pipelines
+    with samples and expected output. `make etl-run`, `etl-schedule` and
+    `etl-test` run, schedule and test them; `ci/recipes.yml` is the pull-request
+    check for a pipelines repository. `cargo test` holds the examples to their
+    expected output.
+  - **Object storage**: with the `object-store` feature, which the image is
+    built with, `CSV_INPUT` and `CSV_OUTPUT` take `s3://`, `gs://`, `az://` and
+    `file://` URLs, streamed both ways, credentials from the environment as
+    each cloud's tools read them (IRSA and workload identity included). An
+    output is a multipart upload completed after the last row, so a failed or
+    stopped run aborts it and leaves no object and no parts.
+  - **`csv-stats.json`**: every step with the rows it saw and dropped, kept
+    with the run's artifacts through the artifact API (`artifact_api: true`)
+    or in `$DAGRON_ARTIFACTS` on the local executor; best-effort, never the
+    task's failure.
+  - **The team setup** (`examples/etl/declarative`): `etl-library` flavours for
+    S3-compatible stores (endpoint, keys as dagron secrets) and for workload
+    identity (a service account, sized task resources); `make etl-up-s3` puts a
+    MinIO beside the laptop stack, and `etl-run PARAMS=…` runs a pipeline with
+    its input and output pointed at it; `k8s/` holds the service account, a dev
+    MinIO, kind values and `kind-e2e.sh`.
+- **▶ Run pipeline, from a repository's page in the console.** Pick a branch
+  or tag, one of its pipelines whose `on:` takes `dispatch`, and fill in the
+  inputs it declares (required ones marked, defaults filled); the files that
+  are not offered are listed with why. It is the run API's request, asked as
+  you through dagron-api, so an environment's policy and approvals decide as
+  they would from a terminal. New: dagron-ci's `GET /ci/v1/pipelines?repo=&ref=`
+  (any dagron-api user, a viewer too) and its relay `GET /api/ci/pipelines`.
+- **A large Terraform plan is drawn by module.** From 40 resources, each
+  top-level module of a plan is one node with its changes counted by action;
+  a click opens it. **Group by module** turns it on or off.
+- **Terraform the GitOps way: `examples/ci/terraform`**, a repository whose
+  `main` is the infrastructure. A pull request plans each stack it touches
+  (its check: resources and actions; the run: the graph, values masked); a
+  merge plans against what is there, waits for `group:platform`'s approval
+  in dagron, and applies that plan and no other, stack after stack in the
+  order they read each other's outputs. No comment commands.
+  - **The saved plan crosses jobs encrypted** (`tf_plan_key`, a secret of the
+    `production` environment, whose policy admits `main` alone); the approval
+    pins the ciphertext's digest. No plan text in any log or check.
+  - **Someone else touching the state**, each case run against a backend that
+    keeps its locks: a lock is waited for (`TF_LOCK_TIMEOUT`, 10m) and, past
+    that, the job fails (75) naming who holds it; a peer's apply between the
+    approval and the apply is refused as stale (3), nothing applied; a
+    resource made outside the repository is not destroyed to match main
+    unless a commit removed it (4); a cancelled apply stops between resources
+    and releases its lock; a killed one's lock is released by
+    `terraform-unlock`, a dispatch pipeline behind an approval.
+- **A Terraform state lock is released from the console.** A job blocked by
+  a lock writes `lock.json` (the stack, the lock's ID, its holder, their
+  operation, since when; no values), and a failed run's page shows it with
+  **Request unlock**, which runs the repository's `terraform-unlock`
+  pipeline: it waits for its approval, then releases the lock, on the
+  record. Asked twice, it is one run (`Idempotency-Key`).
+  - **`POST /api/ci/runs` in dagron-api** relays a run request to dagron-ci's
+    run API (`DAGRON_CI_URL`, which stays inside the cluster), with the
+    caller's own credential: dagron-ci decides what they may run, as from a
+    terminal. Only the run API's fields; a viewer is refused; `501` unset.
+    The chart sets `DAGRON_CI_URL` when `ci.enabled`.
+- **`stop_grace_secs` on a pipeline's job**: how long its steps have to stop
+  once asked, 0 to 600 (10 unless it says), compiled to the step runner's
+  `CI_STEP_GRACE_SECS`, which an `env:` may not set. Without it a cancelled
+  `terraform apply` had ten seconds and was then killed holding the state's
+  lock.
+- **A Terraform or OpenTofu plan is drawn at its approval gate**, as the
+  graph of what it creates, changes, replaces, deletes and imports, and what
+  waits on what.
+  - **`dagron-step-tf graph`** (new crate and image, `mancube/dagron-step-tf`):
+    a saved plan's `show -json` on stdin, `dagron.tfgraph.v1` on stdout. A node
+    is a resource block, with its `count`/`for_each` instances inside it; only
+    what changes is a node, and an edge through an unchanged resource is kept.
+    Edges come from the plan's configuration (references and `depends_on`,
+    through module inputs and outputs). An action this build does not know
+    is drawn as `unknown`, never as unchanged.
+  - **Each resource's change, attribute by attribute**, as `plan` prints it
+    (`~ engine = "postgres16" -> "postgres17"`, `+ triggers_replace = "v2"  #
+    forces replacement`), unchanged attributes counted and left out; an import
+    lists the object it adopts and the id it adopts it by. Click a node, or
+    pick it from the list under the graph. What the plan marks sensitive is
+    `(sensitive value)`. A plan does not mark everything: `terraform_data`'s
+    `output` loses its input's mark, and `tofu plan` prints a sensitive
+    variable there in the clear (OpenTofu 1.13.9). So anything named like a
+    secret (`password`, `token`, `private_key`, …) is masked too, as
+    `(sensitive value: by name)`. `graph --no-values` writes no values at all.
+  - **The console:** an `approval_show` entry named `<dir>/tfgraph.json` is drawn
+    on the Approvals page (searchable, filtered by action), and run detail
+    draws `<task>/tfgraph.json` for the task you open. Where the gate binds it,
+    a graph that changed after the page listed it says so. React Flow loads on
+    the Approvals page only when a gate has a graph.
+  - **The examples:** `plan_review_apply.yaml` and `iac-library`'s `tf_stage`
+    write `tfgraph.json` and bind it with the plan, so both now need
+    `dagron-step-tf` on the worker's PATH. An `import` block (Terraform 1.5+,
+    OpenTofu 1.6+) is drawn as an `import` node; the crate's README says how to
+    adopt existing infrastructure with `-generate-config-out`, and why the
+    generated file must be committed before the next plan.
+  - **Module-heavy plans read as they are**, checked against the tool's own
+    graph (`tests/fixtures/oracle.py`, OpenTofu 1.13.9 and Terraform 1.17.2):
+    `graph --dot` takes the edges from `terraform graph` / `tofu graph`, which
+    see through `locals` (the examples pass it; without it the step reads the
+    plan's configuration, as before); `depends_on = [module.x]` draws the
+    module's exits, not its every resource; edges another path implies are
+    left out, as `terraform graph` draws; a `moved` resource is drawn
+    (`move`, and `moved_from` on one that also changes); a module scaled out
+    is a `create` of what it adds (`1 of 3`), not `mixed`; and `outputs` names
+    the root outputs the plan changes, never their values. With `--dot`, 100%
+    of the tool's edges and nothing else, on every plan measured; the console
+    no longer clips a tall graph (zoom floor 0.05) and shows the changed
+    outputs.
+  - **Proven against OpenTofu 1.13.9:** two real plans are the crate's
+    fixtures, their edges the ones `tofu graph` draws, their diffs the lines
+    `tofu plan` prints. End to end, a `sensitive` variable reached neither the
+    graph artifact nor the page; `plan.txt` beside it held it, as Terraform's own
+    text does. Not built: finding what
+    exists in an account that no state holds; an edge through a `local` (the
+    plan's JSON has no locals).
+- **A run's attestations are read back and checked**, by dagron-api and by
+  a CLI that needs nothing of the server's.
+  - **Routes:** `GET /api/runs/{id}/attestation` (any signed-in caller) and
+    `GET /api/attestations?key_id=…` (an admin's: a page of a key's whole
+    chain). Each record is served with the exact bytes signed and their
+    signature.
+  - **Checked where trusted keys are given** (`DAGRON_ATTEST_PUBKEYS` on
+    dagron-api): `verified` (the signature, against the one key whose chain
+    keeps the record, not any trusted key; and the body is the run, key and
+    `prev` it is kept under) and `linked` (its `prev` is the digest of the
+    record before it), with each problem said. A record edited in the
+    datastore fails the first; one removed before it fails the second.
+  - **`dagron attest`:** `keygen` and `pubkey`; `verify <file|->` checks a
+    saved chain whole from `seq` 1, saying which record is missing, edited
+    or unlinked; `diff <a> <b>` compares two verified records as the same
+    work, input drift or output drift. Offline, and nothing logged to
+    stdout.
+  - **SDK:** `Client.run_attestations` and `Client.attestation_chain`.
+  - **Proven live:** `scripts/attestation-proof.py` runs the engine and
+    dagron-api on one Postgres, recomputes each record's digests from the
+    run, and tampers with the ledger to see it caught. A task attested under
+    a gVisor envelope still wants a cluster: the local executor refuses
+    every isolation field.
+- **A run's end is attested** where the engine is given a signing key
+  (`DAGRON_ATTEST_SIGNING_KEY`, an ed25519 seed). A signed
+  `dagron.attestation.v1` record of what the run executed is appended to the
+  key's chain.
+  - **What it holds:** the digest of the exact spec the run was made from,
+    and for each task the digests of its command, env (values never stored),
+    output, and the isolation envelope it was dispatched under, with its
+    image, status and attempts.
+  - **Where it is kept:** `run_attestations`, chained per key, with
+    `attestation_heads` as each chain's head (Postgres migration 120, SQLite
+    092). Each record's `prev` is the digest of the one before it, so a
+    record deleted from the middle breaks the chain.
+  - **Concurrency:** engines attesting at once lock the chain's head and
+    append in turn, so a chain never forks.
+  - **When:** by the `engine.attest` end-of-run part, once per end
+    (`end_id`), whichever engine does it, and however late. What is signed
+    is the run as that end left it, read in one snapshot. An end its run
+    moved on from first (rerun, and running or ended again) is never signed
+    with what ran after it: it is given up, its delivery dead and saying
+    why, so the gap is seen.
+  - **The key:** unset, nothing is attested. One that cannot be read stops
+    the start.
+- **Conversations: a durable inbox and a step journal, claimed like a task.**
+  The skeleton of agents as first-class work, on the engine's own claim loop
+  rather than beside it (`dagron_core::conversation` has the contract).
+  - **Three tables on both backends** (Postgres migration 111, SQLite 084):
+    `conversations`, `conversation_events` (the inbox) and
+    `conversation_journal`.
+  - **An activation is a claim** on a conversation with an event no activation
+    has seen, or a timer that has passed, on a lease with a fence, as a task's
+    claim is: `FOR UPDATE SKIP LOCKED` on Postgres, a compare-and-swap on
+    SQLite. A lapsed lease is taken over by the next claim, and the old holder's
+    every write is refused.
+  - **Steps are memoized by key** (`{turn}.{ordinal}:{name}`): the first write
+    of a key wins, and the next activation is handed the journal of its
+    unfinished turns to replay. A step killed after its effect and before its
+    record runs again, so it carries `{conversation_id}/{step_key}` as its
+    idempotency key.
+  - **`/api/conversations`** makes one (get-or-create by `key`), reads it,
+    appends to its inbox (once per `idempotency_key`), reads its inbox and
+    journal, and closes it, on both builds (`docs/API.md`).
+  - **A runner session takes conversations as a second claim kind.** A session
+    that names `agents` at open (each one its runner was given the label
+    `agent-<name>` for) is given its agents' conversations by the same
+    long-poll claim as tasks, within the same capacity, on the session's
+    lease; its heartbeat keeps them and names any it lost. It writes the
+    journal, completes and releases through `/runner/v1/conversations/{id}/…`
+    under the fence. An event appended wakes a waiting claim. A session that
+    names none, as every older runner's, is given none: it would drop one.
+  - An agent's name is `[a-z0-9_-]`, at most 58 characters, so that it fits a
+    runner label.
+  - **The Python worker** (`sdks/python`): `dagron.worker(agent).run()` serves
+    an agent's conversations over the runner protocol, with a runner
+    credential (`register_runner`). The handler runs once per `message`;
+    `ctx.step` runs a call once ever and replays its result, with an
+    idempotency key that is the same on every attempt; `ctx.sleep` and
+    `ctx.wait_for_event` (a signal of any other kind, or the next message)
+    end the activation and are woken; `ctx.state` is kept. A handler that
+    raises ends its turn with the error in the journal.
+  - **Client methods** for the routes, in Python (`create_conversation`,
+    `send_event`, …) and TypeScript (`createConversation`, `sendEvent`, …);
+    both SDKs now read an RFC 9457 problem's `detail` as an error's message.
+  - A recorded step no longer shortens the lease of a conversation a runner
+    session holds; it only ever extends it.
+  - **Proven end to end** (`scripts/conversation-e2e.py`): twenty turns
+    survive kill -9 of the worker, the engine and dagron-api, with no step
+    run again once its result was journaled; a step killed between its
+    effect and its record runs again under the same idempotency key.
+  - **Measured** (`loadtest/harness/conversation_bench.py`,
+    `results/conversation/`): a step's journal round trip is 1.97–2.28 ms
+    p50 on Postgres 16 with `fsync` on; an idle worker starts its handler
+    6.5–7.3 ms after an event is sent.
+- **Agents: a registry, and conversations that start runs.** Phase 2's first
+  slice (`dagron_core::agent` has the contract).
+  - **`/api/agents`** (Postgres migration 113, SQLite 086): an admin
+    registers, changes (`version` +1 per change, none for a repeat) and
+    unregisters an agent; anyone signed in reads the registry. Registering an
+    agent is the grant that lets its conversations start runs. Its spec holds
+    only what the build enforces, and a field it does not know is refused by
+    name (400), never dropped.
+  - **A conversation starts a run for one of its steps**
+    (`POST /runner/v1/conversations/{id}/runs`, under the holder's fence): a
+    stored workflow by name, or a spec of its own. One run per step key
+    (migration 114's unique index on the run's trigger source), recorded as
+    `kind: conversation`, `principal: agent:<name>`. A stored workflow's run
+    is the installation's own; a spec of the agent's own is recorded
+    `trust: agent` and runs confined, under the operator's floor for such
+    runs, and an engine with no such floor runs none.
+  - **The run's end comes back to the conversation** as a `run.ended` event,
+    once, through a part of the end-of-run outbox of its own
+    (`engine.conversations`) on every path a run ends by: its result, or for
+    a run that did not succeed, its first failed task's output. Unlike the
+    notification parts, it never lets an end go for being old.
+  - **`ctx.workflow(name, parameters)` and `ctx.task(image, command)`** in the
+    Python worker: started once for their place in the turn, the activation
+    parked at no cost while the run goes, resumed by its end with the run's
+    output. A run that did not succeed raises `StepFailed`, then and on every
+    replay; one the installation is at its cap for is asked for again.
+  - Client methods for the registry, in Python (`register_agent`, …) and
+    TypeScript (`registerAgent`, …).
+  - **Proven end to end** (`scripts/conversation-workflow-e2e.py`): a worker
+    killed -9 while its run goes is started again, the run is not started a
+    second time, and its output comes back to the handler; an unregistered
+    agent's and a confined spec's refusals are values the handler holds.
+- **An agent's isolation floor** (`isolation:` in its registry spec, spelled
+  as a task's; Postgres migration 116, SQLite 088). Every task of a run its
+  conversations start, and of the runs those start, is raised to it at
+  dispatch, after the operator's floors and by the same rule (the stronger
+  of each field), so the envelope a task is dispatched under is the floored
+  one. An executor that cannot deliver it refuses the task and says why. A
+  remote runner's job is raised to it too. A stored floor this build cannot
+  read refuses the task rather than being read as none. An installation
+  whose agents have no floor pays one read a tick. Proven live: a floor naming gVisor refuses,
+  on the local executor, a stored workflow's task that ran before the floor
+  was set.
+- **`ctx.llm`: a model call, journaled and metered** (Python SDK).
+  `ctx.llm(messages, system=, tools=, model=, max_tokens=, **params)` calls
+  the agent's model (`Agent(name, llm=...)`) once for its place in a turn and
+  replays the reply after, never buying it twice. It asks the conversation's
+  token budget first and gives back what the provider's `usage` reports; a
+  refusal is the reply (`stop_reason: budget_exhausted`, `refused`, and the
+  reason as `text`), and the model is not called.
+  - `AnthropicModel` (Claude, through Anthropic's `anthropic` client:
+    `claude-opus-5-5` and server-side refusal fallbacks by default) and
+    `OpenAIModel` (OpenAI's `openai` client, and any server that speaks it,
+    vLLM or Ollama, by `base_url`). Each client is imported when first used;
+    the SDK itself stays standard-library-only.
+  - One `Reply` for every provider: `text`, `tool_calls`, `stop_reason`,
+    `usage`, and `message`, the assistant turn whole in the provider's own
+    shape, to append to the next request.
+- **A conversation's token budget, and admission (enterprise).** An
+  agent's `budget: { tokens }` and `max_open_conversations` (enterprise
+  migrations 904; refused by name, with why, in the open build).
+  - **Each conversation has the agent's budget.** A step asks it first:
+    `ctx.step(name, fn, tokens=N)` reserves through
+    `/runner/v1/conversations/{id}/tokens/reserve`. Refused, `fn` is not
+    called and `BudgetExhausted` is raised, its message a reason the handler
+    can hand the model; recorded, and replayed as it was. What the step
+    spent (`ctx.report_tokens`, or all it asked) is given back once.
+  - **A run a conversation started is held to its budget** as a child run
+    is to its parent's: the run meter's chain walk ends at the
+    conversation, its reservations and reports are counted there too, and a
+    task past it is refused, naming the conversation.
+  - **What nothing will settle is given back** before the next reservation
+    is counted. That covers a dispatch of a run that has since ended, and a
+    step of a finished turn whose settle was lost. Without it, a
+    conversation's room would shrink for good.
+  - **Past an agent's cap, a conversation waits** (`status: waiting`). It
+    takes events and is not taken; the oldest is let in as one of the
+    agent's closes, or as the cap rises.
+  - The open build answers `metered: false`, and its steps go on.
+  - **Proven end to end** on the enterprise build
+    (`scripts/agent-phase2-proof.py`). The test is a tool loop over
+    `ctx.llm` whose model always wants another page, so the budget, not the
+    model, ends it, and its worker is killed -9 partway.
+    - No model call was made twice.
+    - The refused call was not made.
+    - The ledger matched the model's replies, call by call.
+    - Handed the refusal, the model said so in its last reply.
+    - A later turn was refused at its first call.
+- **A workflow messages an agent and waits for its answer: `type: agent`.**
+  `agent: { name, key?, message }` (Postgres migration 115, SQLite 087).
+  - The engine appends the message to the agent's conversation of `key`
+    (made for it where there is none, by `run:<run_id>/<task>`) with
+    `reply_to` naming the task, and parks the task on it, holding no worker
+    slot, in one transaction, so an answer can only come once the task
+    waits. Sent once per attempt.
+  - The handler's return value for that message's turn is the answer: the
+    worker's completion carries it, and the same transaction writes it on
+    the event, resolves the task with it as its output (a raised error fails
+    it), and frees what depends on it. A run's `result_from` can name it.
+  - Such a message is always a turn of its own: `ctx.wait_for_event` never
+    takes one.
+  - Answered once, so no `repeat:`; a closed conversation fails the task;
+    on SQLite, which serves no worker, the task fails saying so.
+  - Proven end to end: a workflow messages the agent while no worker is up,
+    the message waits, and the worker started again answers it; the task
+    after it runs.
+- **The Python SDK survives a dropped connection.** A server that closed the
+  connection mid-answer (dagron-api restarting under a long poll) raised
+  `http.client.RemoteDisconnected` out of the client instead of a
+  `DagronError`, and a worker died of it. Every connection-level failure is
+  now a `DagronError` with status 0.
+- **A cold plan is always reviewed, and says so first.** The planner now marks a
+  plan it made with no committed state to diff against — `"cold": true`, wire
+  contract `planner-embed/6` (module_59, the planner's own changelog) — because
+  only it can tell a cold plan from a change that really touched every model.
+  dagron-state reads it (`wire.rs`, a v6 fixture captured from `freshet plan`):
+  - **`verdict`** holds a cold plan for a reviewer whatever its size, naming why;
+    an empty one is still `nothing`.
+  - **`explain`** opens with a warning above the table — which would otherwise
+    read as a change to every model — and carries `cold` in its JSON.
+  - **The console** shows that warning first on a plan's page and in the
+    Scratchpad.
+  - A plan from a planner before v6 reads as not cold, as before. The example
+    manifest pins `planner-embed/6`.
+- **State plans → Applied: every rebuild a state plan made, and who let it
+  through.** A third tab on the console's State plans page
+  (`docs/STATE_PLAN_USECASES.md`, S19). Pending shows what waits for a decision;
+  a plan the target's `auto_approve` let through never waited, so Applied is where
+  it is seen.
+  - Each row is one rebuild run: rebuild or restatement, the target, the commit and
+    repository (linked to their forge), the models, the run's status, and links to
+    the rebuild run and to the pipeline run that applied it.
+  - **Who let it through**, read from that pipeline run: the person who approved
+    its gate and their comment; the gate's timeout, where it approved on timeout;
+    or — with no gate decided and an `auto-approved.sha256` among its artifacts —
+    the target's `auto_approve`, set apart because nobody read the plan. A run
+    with none of these says so.
+  - Built on the run list and the batch spec read; `npm run check:state` holds
+    its reading of a rebuild run's spec and of the approval to account, on a spec
+    as `dagron-state` compiles the shipped example.
+- **`GET /api/runs?source=`** narrows the run list to the runs whose trigger record
+  names that source. dagron-api records every run `POST /api/state/plans/submit`
+  makes as the `plan` source's, so `?source=plan` lists every rebuild a state plan
+  made. An empty `source=` filters nothing. The one-node build's tests hold it to
+  that.
+- **State plans: small plans apply without a reviewer, and `apply` parks on the
+  rebuild.** Phase 3 of the reviewed apply (`docs/STATE_PLAN_USECASES.md`, S20).
+  - **`auto_approve` in the target manifest.** `auto_approve: { max_models: N }`
+    lets a plan of at most N models through with no reviewer — when it carries no
+    warning its explanation would show (a widened write, statements that are not
+    atomic) and is not a restatement. Optional: without it, every rebuild is
+    reviewed. `validate` refuses an unknown key in it, naming the nearest, and a
+    `max_models` of 0.
+  - **`dagron-state verdict <manifest> <envelope>`** prints `nothing`, `small` or
+    `rebuilds` on stdout, for a pipeline's `when:`, and each reason on stderr. It
+    takes the envelope, and refuses one for another target. It reads warnings
+    through the same function the explanation does.
+  - **The `examples/state` pipeline takes the `small` path past the gate.** `plan`
+    uploads the verdict and, for a `small` plan, the envelope's digest
+    (`auto-approved.sha256`); `review` runs for `rebuilds` only; `apply` has
+    `trigger_rule: none_failed`, so it runs past a skipped gate and not past a
+    rejected one. `apply` decides the verdict again on the bytes it fetched and
+    checks them against the digest that verdict calls for, so bytes that need a
+    reviewer cannot pass on the policy's.
+  - **`apply` parks instead of waiting.** It submits, prints the rebuild run's id
+    as a `dagron::handle`, and the engine polls `GET /api/runs/{id}` with
+    `defer.http` — no worker held for the length of the rebuild. Past
+    `defer.max_wait_secs`, or when the pipeline's run is cancelled, the rebuild is
+    cancelled too. The poll and the submit share one environment secret,
+    `state_api_authorization`, holding `Bearer <token>`.
+  - dagron-ci's starter test runs the compiled pipeline on dagron's own state
+    machine for each verdict and gate decision, and asserts which jobs ran:
+    without `none_failed` a `small` plan would never be applied, and with
+    `all_done` a rejected one would be.
+
+- **State plans: restatements through the reviewed apply, and where each plan
+  came from.** Phase 2 of the reviewed apply (`docs/STATE_PLAN_USECASES.md`).
+  - **Restatement on a dispatch.** The `examples/state` pipeline takes a
+    `dispatch` naming `restate_model` and `restate_partitions`: `plan` runs
+    `freshet restate` in place of `freshet plan`, the review and the apply are
+    the same, and `commit` is left out of the run — a restatement neither reads
+    nor advances committed state. It shares the target's concurrency key, so it
+    never rebuilds tables a merge's plan is rebuilding. dagron-ci's starter test
+    asks dagron's own `when:` evaluator that `commit` runs after a merge's
+    rebuild and is absent after a dispatch.
+  - **A `provenance` block on the envelope.** `dagron-state envelope` takes
+    `--commit`, `--repo` (`host/owner/name`), `--ci-run` and `--restate`, checks
+    each value's shape, and writes `{kind, target, repo, commit, ci_run}` beside
+    the plan. `compile` carries it onto every task's `input`, so any task of a
+    rebuild run names its commit and the CI run that held it for approval;
+    `explain` says it under the summary ("A plan for `prod`, at `30b92cd61e4b` in
+    `github.com/acme/app` · CI run `0190…`"). It replaces the `sha.` and
+    `ci-run.` tags; runs keep `target.<name>`, and a restatement's adds
+    `state-restate`, for filtering.
+  - **The console shows it.** Pending reads a rebuild or a restatement, and the
+    plan page names its target, commit and repository, the commit and the
+    repository linked to their forge. An envelope made before the block is read
+    from its old tags.
+- **A pull request, branch, tag or commit in the console opens on its
+  forge.** On a repository's page (Repositories → a repository) and in a
+  run's header, the repository, each pull request and branch, and each
+  commit link to GitHub, GitLab, Gitea/Forgejo or Bitbucket Cloud, in a new
+  tab. A run's record names the host and not the kind of forge at it, so the
+  kind is read off the host's name (`github.com`, `gitlab.com`,
+  `bitbucket.org`, `codeberg.org`, and self-hosted names such as
+  `github.acme.com` or `gitlab.internal`); for a host whose name does not
+  say (`git.acme.com`) the page asks once which forge it is, and keeps the
+  answer in that browser. The names are the submitting service's word, so a
+  link is built only from parts of a strict shape, each segment encoded,
+  and only ever to `https://` on the record's own host under its own
+  repository. `npm run check:forge` holds it to that.
+- **State plans with a reviewed apply: a target manifest, and the console as
+  the approval step.** Running a state plan meant assembling its envelope by
+  hand beside every plan — paste the plan, retype the command, remember the
+  graph and the secrets — and that is where the common mistakes came in. The
+  setup half now lives in a **target manifest** per deploy target
+  (`.dagron/state/<target>.yaml`: `target`, `contract`, an optional `graph`,
+  and `options`, which is the envelope's `CompileOptions` verbatim).
+  - `dagron-state validate` checks manifests offline, before any plan exists:
+    an unknown key is refused with the nearest one (`options.secret_evn`), as
+    are a `target` that is not the file's name, a `contract` newer than the
+    build reads, a tag dagron would refuse (`sha:abc` — dagron's tags are
+    `[A-Za-z0-9_.-]`), a graph with a cycle, and options that do not compile,
+    which it finds by compiling a probe plan. A placeholder that will not be
+    filled (`{{ modle }}`, `{{model }}`) is a warning.
+  - `dagron-state envelope <manifest> <plan>` joins a manifest with
+    `freshet plan --json` into an ordinary envelope: the target's tag and each
+    `--tag` appended, `--env NAME=value` for one plan, the graph inlined, the
+    plan carried as the planner wrote it. It compiles the result first, so a
+    plan without SQL for a manifest that runs `{{ sql }}` fails before anyone
+    reviews it.
+  - `examples/state` is a working layout: a manifest, a graph, a sample plan,
+    and a dagron-ci pipeline that plans after a merge, parks the envelope on an
+    approval that binds its bytes, applies exactly those bytes, and commits the
+    target's state only after the rebuild succeeded. dagron-ci's starter tests
+    hand it to dagron's own parser.
+  - The console's **State plans** page lists the plans waiting for a decision
+    (**Pending**: the approvals that bind a `state-envelope.json`), and opens
+    one by fetching the bound bytes, hashing them — in script where the browser
+    has no `crypto.subtle`, as on plain HTTP off localhost — explaining them,
+    and approving *that* hash. It shows the setup they run with read-only, and
+    each model's SQL. The Approvals page links such a gate there.
+  `docs/STATE_PLAN_USECASES.md`, "Reviewed apply", has the design and why.
+- **The console's Runs list sorts by when a run started, and shows times
+  as relative or absolute.** A click on *Started* flips the list between
+  newest and oldest first (an arrow and `aria-sort` say which), kept in the
+  URL as `?order=` so a refresh or a link reads it the same way. The order
+  is the API's, so oldest first is the oldest runs there are, not of one
+  page: dagron-api's `GET /api/runs` takes `order=started_asc` or
+  `started_desc` (the default, unchanged), refuses any other, and pages
+  oldest first by `offset` only, refusing a `cursor` with it. A
+  *Relative / Absolute* switch on the Runs page and a workflow's runs shows
+  the time as "2h ago" or "30 Oct 23:19:54" (the year only when not this
+  one), with the other form in the tooltip; the choice is kept per viewer
+  in the browser.
+- **A disaster-recovery playbook** (`docs/DR_PLAYBOOK.md`), for the support
+  technician guiding a client through a recovery. Per component (the
+  engine, the executors and tasks in flight, dagron-api, Postgres lost or
+  restored to an earlier point, a replica failover, a full disk, the object
+  stores, dagron-ci, a forge outage, the keys) it says how to detect the
+  failure, what it costs, what to stop first, the steps to recover (who
+  does each: the technician or the client), how to validate it and what
+  to check before signing it off. With a readiness checklist, a severity
+  and decision table, a drill, and the record a recovery is signed off in
+  (`docs/DR_RECORD_TEMPLATE.md`). Its drills of an engine killed mid-run,
+  a backup restored into a new Postgres, an earlier dump restored under a
+  running engine and dagron-ci stopped mid-run were run on a throwaway
+  stack; the page says which procedures were and which were not.
+- **A Grafana dashboard for dagron-ci** (`examples/monitoring`,
+  `dagron-ci.json`), generated with the others: dagron-ci's own series
+  (deliveries by forge and outcome, events and the oldest waiting, poll
+  sweeps, the run API, checkout credentials, commit statuses, the
+  reporter, its records, fleet mode's runners, and every error it counts)
+  beside the engine's for the runs and jobs it starts (outcomes, run and
+  job time, dispatch wait, job logs and the log store). Prometheus scrapes
+  dagron-ci as a job of its own (`dagron-ci`, port 8090). The other
+  dashboards' `Job` filter's *All* is now the engines' jobs, not every
+  job, so a dagron-ci target is not counted as an engine where a panel
+  reads `up`. Its screenshot is in the README and `docs/METRICS.md`,
+  which lists dagron-ci's series.
+- **A run's team is on the run views, and the run lists take `?team=`**
+  (SCALE_ROADMAP 1.5): `team` on each run of the engine's `GET /runs` and
+  `GET /runs/{id}` and dagron-api's `GET /api/runs` and `GET /api/runs/{id}`,
+  and `?team=` narrowing both lists to one team's runs, with their status,
+  bounds and cursor as before. An empty `team=` is every team's.
+- **Each team's runs in flight can be capped** (SCALE_ROADMAP 1.5), so that
+  one team's burst cannot take every run `MAX_INFLIGHT_RUNS` allows. A
+  workflow names its team with `team:` (a tag's charset, `{{ param }}` filled
+  as the run is made, `default` where unset), which is stored on the run.
+  `MAX_INFLIGHT_RUNS_PER_TEAM`, read by the engine and dagron-api
+  (`data:8,ml:4,*:16`; `*` for every team not named), caps how many of a
+  team's runs may be `running` at once; a cap of `0` disables the cap for
+  that team, so `ml:0` leaves `ml` uncapped rather than allowing it no runs.
+  The cap is held in the transaction that writes the run, so concurrent
+  submits of one team cannot pass it together. A run of a team at its cap
+  is refused `429` by the engine's `POST /runs` and dagron-api's submits
+  (`scheduler_admission_refused_inflight_team_runs_total`), and put back for
+  later by the ingest actor, never dead-lettered; on one source, read in
+  order, it holds the messages behind it until its team has room. Runs the
+  engine makes itself are not held to it, as they are not to
+  `MAX_INFLIGHT_RUNS`: cron and schedule fires, backfills, dataset fires,
+  sub-workflow child runs, dead letters redriven through the engine's own
+  API, and reruns. A label for fairness
+  between teams, not a permission: any workflow may name any team, though a
+  confined run (from outside: `untrusted`, `agent`) is counted as `default`'s.
+  Off unless set; a malformed entry stops the start.
+- **History is read from a read replica where one is named** (SCALE_ROADMAP
+  1.2, 1.3). `DATABASE_REPLICA_URL`, read by the engine and by dagron-api,
+  names a Postgres replica of the datastore. History is read from it, read by
+  read: the finished-status tier of `/metrics` and `GET /api/metrics`,
+  `GET /api/metrics/timeseries`, `GET /api/archive/runs`, and a page of
+  `GET /runs`, `GET /api/runs` or a workflow's runs that can hold only runs
+  made before the horizon (`DAGRON_REPLICA_HORIZON_SECS`, 300). Every other
+  read stays on the primary: what a caller has just written, a gate, what is
+  running now. The replica's lag is sampled every 5 s, and history is read
+  from the primary until it is known, while it cannot be read, and while it is
+  past the horizon (`scheduler_db_replica_lag_seconds`,
+  `scheduler_db_replica_serving_history`, `replica` on `GET /api/metrics`).
+  Its sessions are read-only and its pool opened lazily, so a replica that is
+  down stops nothing from starting. The SQLite build refuses to start with
+  one named.
+- **dagron-api holds its submits to the in-flight caps** (SCALE_ROADMAP 0.6).
+  `MAX_INFLIGHT_RUNS` and `MAX_INFLIGHT_TASKS` are read by dagron-api as well
+  as the engine, and its submits (`POST /api/runs`, a workflow's run, a dead
+  letter redriven) are refused `429` where `MAX_INFLIGHT_RUNS` runs are
+  already in flight, or where the run's tasks would take those in flight past
+  `MAX_INFLIGHT_TASKS`. Before, the door most runs come in by had no in-flight
+  cap at all.
+  One check, `dagron_core::inflight`, serves both services, counted on the
+  database written to; a refused submit writes nothing and leaves its
+  `Idempotency-Key` free. **Off in dagron-api unless set**, where the engine's
+  runs default to 64. The engine counts its refusals
+  (`scheduler_admission_refused_inflight_runs_total`,
+  `scheduler_admission_refused_inflight_tasks_total`).
+- **Retention GC reads by an index, and counts what it purges** (SCALE_ROADMAP
+  0.1, 0.5). `migrations_pg/108` indexes `workflow_runs (finished_at)` among
+  the terminal runs, so GC's deletes and archive batches find the runs past
+  retention by the index. Before it, each sweep scanned the whole table once
+  for each delete. Built `CONCURRENTLY`.
+  Each run a sweep purges is counted (`scheduler_gc_runs_purged_total`).
+- **`dagron-step-sql parity` narrows a difference down to its rows.** A
+  partition shown different used to report only that it differed, and by how
+  many rows. Now each side's rows are bucketed by hash (4096 buckets), the
+  buckets whose numbers differ are listed down to their row hashes, and the two
+  lists are compared. That names exactly the rows one side has and the other
+  does not, duplicates counted, and up to `PARITY_NARROW_ROWS` (default 10; 0 is
+  off) of them per side are read back and shown, on stderr and in
+  `parity.json` as `narrowed`. A changed row shows as its old version on the
+  source and its new one on the target. It is three more reads per side, only
+  once the verdict is "different", and the verdict never changes. Shown on a
+  live Postgres: a changed, a dropped and a duplicated row are each named.
+- **`dagron-step-sql` cancels its statement when dagron stops the run.**
+  dagron stops a task with SIGTERM, then SIGKILL once the grace has passed. A
+  stopped step used to leave its statement running on the store. It now
+  catches SIGTERM (and SIGINT), sends a cancel for what it holds, and exits
+  `128 + signal` with `stopped by SIGTERM: …`:
+  - the statement APIs, through the API, by the handle;
+  - Postgres, by `pg_cancel_backend` on a second connection, for the backend
+    carrying the step's own `application_name`. Never by a pid, which behind a
+    transaction-pooling proxy can be another client's;
+  - Redshift, by the pid read on connecting;
+  - ClickHouse, by `KILL QUERY` for the `query_id` the step now names each
+    query with;
+  - DuckDB, by killing the CLI.
+  The MySQL-protocol stores are not cancelled (a connection id has a pid's
+  hazard), but stop at once and say so. The cancels belong to the signal's
+  task, not to the transports, so `parity`'s two sides are both cancelled even
+  when one finishes first. Shown on a live Postgres in CI: a stopped
+  `pg_sleep(30)` ends at once.
+- **Run lists are bounded by time and paged by a cursor** (SCALE_ROADMAP
+  0.2). `GET /api/runs`, `GET /api/workflows/{id}/runs` and the engine's
+  `GET /runs` take `since` and `until` (`[since, until)`, RFC 3339 or a
+  date) and page by a cursor on `(created_at, id)`: a full page names the
+  next, in the `X-Next-Cursor` header on dagron-api (its body stays the
+  array of runs) and as `next_cursor` on the engine, to be asked for as
+  `cursor`. A cursor names a place in the list, so no run is skipped or
+  listed twice as runs are made, and on Postgres the `created_at` index
+  reads it as a range: a deep page costs one page where `offset` walks every
+  row before it (the one-node SQLite build sorts the list as before).
+  dagron-api's `offset` still pages. The order is total now: newest first,
+  and by `id` among runs made in one instant. **`DAGRON_RUN_LIST_MAX_DAYS`**, off unless set, bounds
+  how far back a list may read: without `since` it reads that many days, and
+  an earlier `since` is a `400`; a list of `pending` or `running` runs alone
+  is not held to it.
+- **Retention GC counts what it purges, table by table** (SCALE_ROADMAP
+  0.5): `scheduler_gc_rows_purged_total{table}` for the runs, their tasks,
+  the tasks' edges and the definitions no run refers to any more, emitted at
+  zero too.
+- **A run's job logs, full page** (`/runs/job/?id=<run>&task=<job>`). The
+  run page reads a task's log in a 380px drawer beside the graph, among the
+  task's facts, its actions and a filter bar: right for a look, wrong for
+  reading a build log. The new page is the log alone: the run's jobs down the
+  side (a matrix's instances under their job, and the steps of the one being
+  read under it), and the rest of the width for its lines, each numbered as in
+  the output written. Getting around a long one: a step from the sidebar, or
+  `]`/`[`; a find in the log with its matches marked and counted (`/`, Enter,
+  `n`/`N`; case and regex), which opens the steps they are in; the end of the
+  step that failed the job (`e`), where a failed job also opens; either end
+  (`g`/`G`); the next job (`j`/`k`). A line number is a link (`#L12`,
+  Shift-click for `#L12-L20`) that reopens on those lines, by step or raw.
+  Step headers stay in view while their lines scroll; lines wrap or not (`w`);
+  the log downloads as written. A running job tails, following the bottom
+  until the reader scrolls up. Blocks off screen are not laid out, so a
+  30,000-line log opens and jumps as a short one does. The drawer links to it
+  ("Full log"), as does a CI run's header ("Job logs"). A retried job's
+  earlier attempts are a pick away in its header ("attempt 2 ▾"): each opens
+  in the same view — by step, found in, opened at its own failure — under a
+  note that it is not the current one, and links as `&attempt=N#L…`. They are
+  read when asked for, never polled, as the drawer reads them.
+
+### Changed
+- **A run's detail carries the end of each task's output, not all of it.**
+  `GET /api/runs/{id}` (and the engine's own `GET /runs/{id}`) gives each
+  task's last 16384 characters as `output`, with `output_chars`, the whole
+  length, and `output_truncated`. A task keeps up to 64 MiB, and the run
+  detail is read on every poll of a run's page, by the SDKs' `get_run` and by
+  `dagron_get_run`: one chatty task made each a response of megabytes. On
+  dagron-api the cut is made in the query, so the database no longer sends
+  it; the engine's own API cuts it after reading it. A cut output loses its
+  trailing whitespace (space, tab, CR, LF) before its end is taken, so a
+  message followed by a page of blanks is still shown. A failure's reason is at the end, and the failure summary is unchanged;
+  a run's own result (`result_from`, the run's `output`, `…/wait`'s
+  `result`) is whole as before. **Breaking for a reader of a long task
+  output from `tasks[]`:** it reads it whole from the new `GET
+  …/tasks/{tid}/output`, a window at a time (not from the log view, which is
+  stdout and stderr together).
+- **The Helm chart's source defaults name the release.** `Chart.yaml`'s
+  `version` and `appVersion`, and `values.yaml`'s engine, gitops, dagron-api
+  and dagron-ci tags, had said `0.10.0` since that release, and
+  `mancube/dagron-ci:0.10.0` was never pushed. They name 0.12.0 now. Packaging
+  stamps each release's own, so only a chart installed from a checkout with no
+  tags set changes: it now pulls the 0.12.0 images. The quickstart and CI
+  compose files, the Docker Hub overviews, `docs/CI_QUICKSTART.md` and the
+  README's version lines name 0.12.0 too.
+- **`step: connector` asks the connector's `check` before `discover`.** A
+  `FAILED` status fails the run (exit 1) with the connector's own reason,
+  masked: a credential it refuses is said as such, not as a failed `discover`.
+  **It can fail a run that passed before**: a connector whose `check` asks for
+  more than its `read` needs (an extra scope, an endpoint that is rate-limited
+  or down) now fails there. Each run also starts the connector once more.
+  (C3 in `docs/CONNECTORS.md`.)
+- **`step: connector` no longer passes on a connector's stray prints.** A line
+  it prints on stdout that is no message may hold a record's data, which
+  masking (credentials only) does not hide: such lines are counted, and the
+  count said, not logged. **To see them** (debugging a connector), set
+  `log_stray: true` in `with:`: each is passed on as before, to its first
+  4 KiB, credentials masked. Its stderr and `LOG` messages are passed on as
+  before.
+- **Breaking: `dagron-step-sql` refuses `password=` in `SQL_DSN`'s query**, for
+  every engine, as it refused a password in the DSN's userinfo. Nothing masks a
+  DSN in logs or errors (dagron's redactor matches variables by name), so a
+  password there was printed in the clear. **Migrate:** take `password=…` out of
+  `SQL_DSN` and give it as `SQL_PASSWORD`, from a dagron secret (`value_from: {
+  secret: … }`); a ClickHouse or statement-API DSN that carried one fails with
+  that instruction until it does.
+- **The Terraform and Pulumi examples keep a plan's text, its saved file and
+  apply's outputs out of a run's logs and artifacts.** This limits what of a
+  run's values reaches them; it does not stop all of it (below). A run's log
+  is read by anyone who can see the run, and an
+  artifact by anyone signed in; a plan does not mark everything sensitive
+  (`terraform_data`'s `output` drops its input's mark, and `tofu plan` prints
+  such a value in the clear).
+  - **The saved plan** stays beside the stack
+    (`<tf_dir>/.terraform/dagron-plans/<run>/`, mode 700, removed after apply,
+    pruned after a day). Only its sha256 is an artifact, `tfplan.sha256`, which
+    the review binds; `apply` checks the plan against it, an ungated stage
+    included, which before checked nothing.
+  - **No `plan.txt`, and no plan text in the log:** `plan`'s output goes to
+    /dev/null, and the log gets the counts. The review is the graph
+    (`approval_show: [<dir>/tfgraph.json]`): a value the plan marks sensitive,
+    or whose name looks like a secret, is masked there; any other value is
+    shown, an unmarked secret under an ordinary name included.
+  - **`apply`'s `Outputs:`** are cut from the log as it streams.
+  - **`pr_check`** graphs its plan into the run and logs how many resources
+    change and which root outputs, by name; **`drift_check`** logs the drifted
+    addresses and changed root outputs' names, not their values; both need
+    `jq`. The private plan's path is absolute, so `terraform -chdir` and the
+    shell agree on it for a relative `tf_dir`. The destroy, lifecycle
+    and promotion flows now need `dagron-step-tf`. **`pulumi_stage`** keeps the
+    preview's JSON out of the artifacts and runs `pulumi up --suppress-outputs`.
+  - **Held:** a dagron-core test fails if an example writes a saved plan, its
+    text or a preview's JSON under `$DAGRON_ARTIFACTS`, sends a plan's text to
+    the log, or lets apply's outputs through. Proven end to end on OpenTofu
+    1.13.9 with an unmarked secret output: not in any log or artifact, the plan
+    file a 404, apply's progress still streamed.
+  - **Not covered:** an error terraform writes to stderr can quote a value,
+    and stays in the log so the failure can be read; the saved plan on the
+    worker's disk is readable by whoever can read that directory.
+  - **Upgrading:** a library or workflow saved from the old files keeps its
+    old behaviour until it is saved again.
+- **The isolation envelope a task is dispatched under is recorded** with the
+  claim it went out under (`task_runs.dispatched_isolation`,
+  `dispatched_fence`; Postgres migration 119, SQLite 091). This is what a
+  run's attestation will digest.
+  - It is the envelope after every floor (the operator's, the one for runs
+    that are not trusted, an agent's), in its canonical spelling.
+  - The engine writes it at dispatch, and dagron-api writes it as it hands a
+    job to a remote runner (whose host may raise it further, never lower it).
+  - It is read only while its fence is the task's own, so a later attempt
+    that goes out with no envelope never inherits an earlier one's.
+  - A task with no envelope writes nothing.
+- **The meter seam is told which end it is counting, and no queued end is
+  lost to a crash.**
+  - `Meter::on_task_completed` takes a `TaskEnd { key, task_id, success }`.
+    `key` names one end, the same however often it is told: `end:<uuid>` for
+    an end an engine marks and tells once, `finish:<id>` for a queued end.
+    This is a breaking change for an implementation of the trait.
+  - The `finishes` queue is claimed with a lease, counted, then dropped
+    (Postgres migration 118, SQLite 090). Before, it was deleted before it
+    was counted. An engine killed between the two now leaves its claim to
+    lapse (60 s), and the ends are told again under the same keys.
+  - The Cloud meter writes each end's `usage_event` once
+    (`tasks:<workspace>:<key>`), so a redelivered end is not a second charge.
+  - `scheduler_tasks_*_total` can still count a redelivered end twice. That
+    only happens across a crash, which resets the counter anyway.
+- **A loop's turn costs ~29 ms, not ~1 s: a `type: workflow` trigger is
+  resolved when the tick sees its child run end.** It was resolved only by the
+  sub-workflow sweep, on `SWEEP_INTERVAL_MS` (500 ms by default and in the
+  low-latency profile), and on SQLite the child run the engine started then
+  waited out the poll interval before its first claim. The tick now resolves,
+  by key, the triggers parked on the runs it just ended
+  (`reconcile_subworkflows_of`, under the sweep's own guards; the sweep stays
+  the net), and goes round at once when it resolves or re-arms one or starts a
+  child run. A 20-turn `repeat:` over a one-task child on SQLite: 1,044–1,052
+  ms a turn → 28–30 at stock, 511–516 → 29–31 under the low-latency profile
+  (`docs/LOW_LATENCY.md` §7.3, `loadtest/harness/loop_bench.py`,
+  `results/loop/0.12.0-dev-sqlite.json`).
+- **A task killed on the default clock says so, and is told its clock.** A
+  task that names no `timeout_secs` is killed at 25 s, and a model or tool call
+  often runs longer; the failure said only `command timed out after 25s`. It
+  now goes on to say that was the default clock and to set `timeout_secs`. The
+  kill is unchanged and still a timeout to `retry_on_timeout` and the fault
+  classes. The engine also sets `DAGRON_TASK_TIMEOUT_SECS` in every task it
+  dispatches (its `timeout_secs` or the default, under
+  `DAGRON_MAX_TASK_TIMEOUT_SECS`: what its executors enforce), and
+  `dagron-step-mcp` warns as it starts where it is shorter than its own
+  300 s. It does not end its call early: an exit of its own would be an
+  ordinary failure, retried where the task said a
+  timeout must not be. The 25 s default itself is unchanged.
+- **The console's State plans paste box explains and no longer runs.** It is
+  the **Scratchpad** tab: paste a plan, read what it rebuilds. Submit and the
+  per-model command box are gone — a plan reaches the warehouse from the
+  console only through **Pending**, approved by the hash of the bytes shown.
+  `POST /api/state/plans/submit` is unchanged for scripts and CI.
+- **The State plans explanation shows its warnings.** The non-atomic caution,
+  each widened write and the `Writes` column — which `explain` always returned
+  and the PR markdown always showed — are on the page too.
+- **The State plans use-cases doc gives the current wire contract**,
+  `planner-embed/5`; it said `planner-embed/1`.
+- **A cancel, a stop or a timeout is acknowledged only once the task's
+  work is confirmed stopped.** A local task's process now leads a process
+  group of its own: told to stop, the group is sent SIGTERM, given the
+  task's grace (`CI_STEP_GRACE_SECS`, default 10 s), sent SIGKILL, and the
+  process is reaped before its worker says the work is gone. Dropping the
+  child used to leave the reaping to tokio's orphan queue, so a run could
+  read `cancelled` while its process was still listed as a zombie. A
+  timeout ends a local task the same way. Docker waits on the daemon's
+  `removed` condition, not a re-ask every half second, while a removal is
+  under way; Kubernetes sees a deleted pod gone as the watch of task pods
+  tells of it, asking the API server only where the watch cannot tell. The
+  run and its task read stopping until then, and what follows waits for
+  that, not for the cancel: a run behind it on its concurrency key, a
+  retry or re-run of the task, the run's commit status and `run.completed`
+  event. The cancel itself still answers at once.
+  `tests/run_lifecycle.rs`' cancel test again counts a zombie as still
+  there. The stop is confirmed only once the whole process group is gone,
+  what the task's process left in it included, not its leader alone. On
+  Windows each local task's process is put in a Job Object, which a stop
+  terminates and sees empty. The worker keeps renewing the task's lease
+  while its work stops, so no other engine claims it meanwhile. Work that
+  succeeds by itself after a cancel was asked still ends `cancelled`, not
+  run again, its dependents called off, with its output kept and
+  `completed before the stop took effect` after it, in its log, and as the
+  run's output where it has none; after an engine's own stop (it is shutting
+  down) such a success is the task's, and a failure is handed on unspent.
+- **A timeout whose process was not seen to go is not tried again while
+  it may still run.** A local task's timeout or failure whose process a
+  stop could not see go is held back (the task reads running, its lease
+  renewed) until it is seen gone, and is then tried again as its policy
+  says; after five minutes, or at a cancel, it is said instead, and such a
+  timeout or failure is not tried again.
+- **No stop is waited for for good.** A worker waits no longer than the
+  task's grace and 15 s past it (`STOP_CONFIRM_SECS`), and a few seconds
+  for the backends' margins. A stop not confirmed by then ends the task
+  and its run `cancelled` all the same, with `stop not confirmed: <why>` as
+  the task's output, a line of its log and the run's output where it has
+  none, and a warning in the engine's log; the execution goes on stopping
+  in the background. Such a task used to read stopping, and its run hold
+  its concurrency key, until its workload could be seen gone, for good
+  where it never could.
+- **The engine stops the work it runs when asked to stop.** On SIGTERM or
+  SIGINT it claims nothing more, stops every execution it has out as a
+  cancel does, and exits once its workers have said so; a second signal
+  exits at once. The tasks' rows are left for another engine to take up.
+- **The in-flight caps are asked before a run is built** (SCALE_ROADMAP
+  0.6). The engine's `POST /runs` and dagron-api's submits count what is in
+  flight before they read a run's spec. At `MAX_INFLIGHT_RUNS`, or with no
+  room left under `MAX_INFLIGHT_TASKS`, a run is refused `429` before its
+  spec is parsed. Otherwise it is expanded only as far as the room the task
+  cap leaves, a `gang:` task counted by its size: a run of 100,000 tasks
+  against a room of 50 is refused having built 50, where it was built whole
+  and refused after. The engine's body for such a refusal has no
+  `run_tasks`, as how many tasks the run has is not known. The engine
+  answers a submit made at a cap `429` whatever its body, where a body that
+  did not parse used to be answered `400` first. dagron-api's routes still
+  check a spec's structure first (`400`), but what only building the run
+  finds (an unknown environment, an environment's policy, a `param_schema`)
+  is answered `429` at a cap.
+- **The ingest actor counts a run by its own tasks** (SCALE_ROADMAP 0.6), as
+  the API doors do. A run with more tasks than `MAX_INFLIGHT_TASKS` could
+  never be admitted, and is dead-lettered as such; redrive it once the cap
+  allows it. One that fits the cap but not the room left is nacked and taken
+  once there is room, and does not count toward `DEAD_LETTER_MAX_ATTEMPTS`.
+  Before, the actor held its source only while the tasks in flight were at
+  the cap, and made a run of any size it read below it.
+- **The GitHub importer says that a job container's entrypoint runs.**
+  GitHub sets a job `container:` image's entrypoint aside, and runs the
+  job's steps in the container with `docker exec`. The Docker executor
+  keeps it, and gives it the task's command (`sh -c …`) as its arguments,
+  so an image whose entrypoint is a program, such as
+  `mancube/dagron-engine-localdev` (`dagron`), ran that program with the
+  command instead (Kubernetes sets it aside, as GitHub does).
+  `dagron-ci import` and `dagron-import` now say so of every job whose
+  `container:` names an image, under "Changed on the way": whether an image
+  has an entrypoint is not in the workflow. The job is not failed for it,
+  and a report's count of changes is one more for each such job. The GitLab
+  importer already said it of an `image:` that names an `entrypoint`.
+
+### Fixed
+- **A CI step past its limit is stopped whole on Ubuntu 25.10 and later.**
+  Where a job's image has no dagron-ci-exec, a shell runs its steps under
+  `timeout(1)`. Ubuntu's `timeout` is uutils' from 25.10 on, and it stops a
+  step's shell but not what the step started, so a step that ignored the
+  request to stop ran on, and its job with it, until its work ended by
+  itself. The driver now takes GNU's (`gnutimeout` on those images) where
+  there is one. Where the image has only uutils', it says once in the
+  task's log that a step's limit cannot stop what the step started. An
+  image with no `timeout` at all is warned of as before: its steps run
+  without their limits.
+- **A template's fan-out counted at run time follows its renamed producer.**
+  Inside a template, a task with `with_output_of:` naming a sibling kept the
+  sibling's authored name when the template expanded (`list`, where the run
+  has `dev.list`), so the workflow was refused at submit ("with_output_of
+  names unknown task"). Expansion now renames it with `depends_on`, `when`
+  and `env_from`.
+- **A schedule's fire is one run, whatever stops the engine.** A fire wrote
+  its run, then moved the schedule past the slot in a statement of its own.
+  An engine stopped between the two left the slot due with its run made, and
+  the next leader fired it again: one scheduled time, two runs. The run, its
+  stamp with the schedule and the schedule's move now commit together in one
+  transaction (`create_run_for_schedule`, both backends), guarded by the slot
+  the sweep read: a fire of a slot that has moved on makes no run, and a run
+  refused (its workflow's cap) leaves the slot due, for the loop to skip as
+  before. That skip, and a `when:` gate's, now moves the schedule only from
+  the slot it read, so a schedule another fire moved on is never moved back
+  onto a slot already fired. The run's stamp with its schedule, which a
+  failure used to leave off a run that still ran (uncounted by
+  `stopStrategy`), now fails with the run: the slot is skipped.
+- **The compose stacks fire their schedules.** The engine fires the schedules
+  dagron-api manages only with `DB_SCHEDULES=1`, which no compose file set: a
+  schedule made in the console, or by `make etl-schedule` (`./etl.sh
+  schedule`), was saved and never fired. `compose.yaml` and
+  `compose.quickstart.yaml` set it now, and so the ETL stack, which
+  `compose.etl.yaml` layers on either.
+- **An object-store output whose commit fails is an error, not a panic.**
+  `dagron-files` aborted the upload when completing it failed, and
+  object_store's writer panics when aborted after its shutdown has begun, so
+  the step (`csv-clean`, `http-extract`, `file-fetch`, `connector`) crashed
+  instead of saying which output failed. The failure is now returned as it
+  is; parts a failed completion leaves are the store's to expire.
+- **A `*` in a pattern matches a `*` in a name as the wildcard.** The clean
+  step's matcher (pattern inputs, column wildcards) tried a character-for-
+  character match first, so `a*b` missed `a*xb`: a file or column whose own
+  name holds a `*` is now matched as any other. `file-fetch` matches with the
+  same matcher.
+- **`dagron-step-sql` connects to Postgres over a Unix socket with a password.**
+  A socket DSN names no host (`postgresql://etl@/shop?host=/var/run/postgresql`,
+  as libpq writes it), and the driver's URL parser takes no user or password
+  without one, so `SQL_PASSWORD` could not be applied: every mode failed with
+  `empty host`. The user and password now go in the query, which the driver
+  reads, and the connection is tagged, so a stop cancels its statement. An `@`
+  in the query is no longer taken for a userinfo.
+- **Git sync accepts specs that import template libraries.** dagron-gitops
+  validated each file with the engine's parser alone, which refuses an
+  unresolved `use:`, so a pipeline built on a library (`use: [etl-library]`)
+  could not be deployed from git. A spec that imports is now validated with its
+  libraries merged in, taken from the same sync first (so a library and its
+  pipelines can land in one commit) and then from the saved workflows; the
+  merge is dagron-api's, moved to `dagron_core::uses` so both doors share it.
+  A saved copy is never used for a library the sync holds but cannot validate,
+  nor, in a repository that prunes, for one it manages and no longer defines
+  (the sync would retire it): the specs importing it fail instead.
+  A signed bundle, through git or `POST /api/workflows/bundle`, may only import
+  libraries it signs, as it may only chain workflows it signs; the API's bundle
+  route used to accept a `use:` spec without looking at its library.
+- **The step images run as their docs say on the Docker executor.**
+  `dagron-step-spark`, `-tf`, `-sql` and `-mcp` set an `ENTRYPOINT` of their
+  binary. The Docker executor keeps an image's entrypoint and gives it the
+  task's `command`, so the documented
+  `command: ["dagron-step-spark", "submit", …]` reached the binary with its
+  own name first: spark failed `unknown command 'dagron-step-spark'`, tf
+  printed its usage, and sql and mcp ran only because they read no
+  arguments. On Kubernetes, whose `command` replaces the entrypoint, the
+  same workflow worked. The images now set no entrypoint and make the binary
+  their `CMD`, so a task's `command` is its whole argv on every executor; the
+  executor itself is unchanged (dagron-ci's GitLab fleet relies on its keeping
+  an entrypoint). A test in `dagron-executor` holds every step image to it.
+  - **What stops working:** arguments without the binary, which only the old
+    entrypoint completed and nothing documented. A task whose `command:`
+    starts with the verb (`command: ["submit", …]`, `command: ["graph"]`),
+    which worked on the Docker executor only, now fails to start: name the
+    binary first, `command: ["dagron-step-spark", "submit", …]`, which is what
+    runs on Kubernetes too. Likewise `docker run mancube/dagron-step-tf graph`
+    becomes `docker run mancube/dagron-step-tf dagron-step-tf graph`. A bare
+    `docker run` still runs the binary, and `COPY --from` is unaffected.
+- **dagron-ci takes back its runs when it is started again.** A dagron-ci
+  killed while it looked at runs (SIGKILL, an OOM) left them claimed for the
+  lease, 60 s, and the process started again could not take them back, so
+  their commits were told nothing for up to a minute and some pending
+  statuses were never posted. The reporter's claim now names its host
+  (`report-<host>/<id>`), and at start it lets go of its host's claims, so
+  those runs are looked at at once. A process on a new host (a pod replaced)
+  waits for the lease, as before.
+- **dagron-ci accepts dagron's `agent:` task key**, as it does dagron's
+  others; it refused it as unknown since the key was added.
+- **`scripts/examples_check.py` passes over what is not a dagron DAG among the new examples.** 0.11.2 taught it the dagron-ci starter pipelines. The examples added since are classified too: the dagron-state manifest and its pipeline (`dagron-state validate`, `dagron-ci validate`), the declarative-ETL team setup's GitHub workflow and Kubernetes manifests, and the ETL template libraries and the pipelines that import them with `use:`, which dagron-api resolves. Before, it failed each as a dagron DAG.
+- **A URL's password is masked in a task's log and output, whatever the
+  variable is called.** `DATABASE_URL`, `MQTT_URL`, `REDIS_URL`, a proxy URL:
+  no name pattern matched them, so a task that printed one, or its password
+  alone, showed the password in clear, declared in its `env:` or inherited
+  from the engine's.
+  - **The password of `scheme://user:password@host`** in any value of the
+    task's or the engine's is masked, in the URL and alone, as it is and
+    percent-decoded; the rest of the URL is kept
+    (`postgres://app:***@db:5432/app`).
+  - **A query parameter whose name matches a pattern** is masked the same way
+    (`?sslpassword=***`, `?access_token=***`).
+  - **A weak password is not masked alone**, where it would mask the word
+    everywhere a task prints it: one under 4 characters, a placeholder
+    (`pass`, `changeme`, …), the user's own name, one character repeated or a
+    template (`${DB_PASS}`). The URL's `user:password` is masked instead
+    (`postgres://***@db/app`). A user with no password is not masked.
+- **A task that ends outside an engine's own completion is counted.**
+  `scheduler_tasks_{succeeded,failed}_total` and the meter seam
+  (`Meter::on_task_completed`) missed three kinds of end: an approval a
+  person resolves through dagron-api, an agent task its agent answers
+  (`type: agent`), and a job dagron-api refuses to hand a remote runner.
+  - Each now queues its end (`task_finishes`, Postgres migration 117, SQLite
+    089), in the transaction that writes it where it has one.
+  - A new installation sweep, `finishes`, counts each queued end once,
+    whichever engine takes it.
+  - An approval the engine times out is counted the same way, and no
+    longer by the engine directly, so it is not counted twice.
+- **An API key a task prints is masked in its log and its output.** The
+  default name patterns held `APIKEY` and not `API_KEY`, so
+  `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` were printed in clear, declared in
+  the task's `env:` or inherited from the engine's. Now:
+  - **`API_KEY`, `PASSPHRASE`, `KEK` and `AUTH_CONFIG`** are default patterns
+    (`DAGRON_SENSITIVE_ENV_PATTERNS`), beside `SECRET`, `TOKEN`, `PASSWORD`,
+    `APIKEY` and the rest: `DAGRON_ENV_KEK` and `DOCKER_AUTH_CONFIG` are
+    masked, and `DAGRON_ENV_KEK_PROVIDER`, which names a provider, is not.
+  - **The engine's own variables are masked by name too**, as a local task run
+    without `DAGRON_LOCAL_ENV_PASSTHROUGH` inherits them all; before, only those
+    `DAGRON_REDACT_ENV` named were. Not `PWD`, a name ending in `_FILE`, `_DIR`
+    or `_PATH`, the engine's settings that name a secret and hold none
+    (`DAGRON_TASK_SECRET_ENV=secret` would mask every `secret` a task prints),
+    nor a number or a flag. A test holds every setting the engine registers as
+    no secret to that.
+  - **`DAGRON_REDACT_ENV` masks a task's own value** of a name it lists, not
+    only the engine's: with `ANTHROPIC_API_KEY` listed, a key the task declared
+    was still printed.
+- **The durable agent loop's example converses.** `examples/ai/agent_turn.yaml`
+  handed files between its tasks at fixed paths every turn shared, and one of
+  them, `/artifacts/act.txt`, is the MCP step's "already done" marker: turn 1's
+  made every later turn skip its tool call and succeed, so the conversation never
+  reached its goal and failed at `max_iterations`. Each task now uses
+  `$DAGRON_ARTIFACTS`, its turn run's own directory. The README registered the
+  turn through a route the engine does not have; registration is dagron-api's,
+  and the README now gives the Postgres stack the loop runs on. Found by running
+  it live, with an engine killed mid-conversation; the run is
+  `scripts/agent-loop-e2e.py`.
+- **`latency_bench.py` gives each Postgres scenario a database of its own.**
+  Every scenario shared `--database-url`'s database, and the width sweep stops
+  its engine at a 10⁴-task run's first dispatch, so the next scenario's engine
+  took that backlog up and counted it as its own. Each is now made and dropped
+  on the same server (`OwnDatabase`), as each SQLite scenario has a file. The
+  first committed Postgres hop measurement, made with it, is in
+  `results/latency/0.12.0-dev-postgres-*.json` (`docs/LOW_LATENCY.md` §7.2).
+- **A stopped run stops the child runs its `type: workflow` triggers wait
+  on.** A cancel, a missed `run_timeout_secs` or a `when_full: supersede`
+  cancelled the parked trigger and left its child run running, with nothing
+  ever to stop it: the sub-workflow sweep reads only running triggers. For the
+  durable agent loop that was a cancelled conversation whose current turn kept
+  calling its model. Every path that stops a run now stops the child runs of
+  its parked triggers in the same transaction, and theirs in turn, the way a
+  cancel stops a run: a task a worker holds is asked to stop, and a run with
+  nothing running ends at once. A child ends `cancelled` whatever its parent
+  ends as, with `cancelled with its parent run <id>` as its output; one already
+  over keeps what it ended as (`docs/CONFIG.md`, *Loops over sub-workflows*).
+  A trigger whose run is stopped between its claim and its park, so that the
+  park is refused, cancels the child run it just made and settles its claim,
+  rather than leave a child no stop could find.
+- **The MCP examples give their tool calls time to finish.**
+  `examples/ai/mcp_tool_step.yaml`'s `fetch` set `DAGRON_MCP_STEP_TIMEOUT_SECS:
+  60` on a task that named no `timeout_secs`, so the engine's 25 s default
+  killed it first; `record` and `agent_turn.yaml`'s `act`, whose first `npx -y`
+  may download the server, named none either. Each now sets `timeout_secs`.
+- **A remote runner's timeout whose process was not seen to go is not
+  tried again either.** The runner held such a timeout back as the engine
+  does, but its result had no way to say that it was not to be tried
+  again, so the engine retried it as a plain timeout, and the next attempt
+  could run beside the old process. A runner's result now carries
+  `retryable` (`false` for such a timeout or failure), dagron-api keeps it
+  (`runner_results.retryable`, migrations 083 and `migrations_pg/110`),
+  and the engine's retry branch reads it as it reads its own workers'.
+  Protocol 0 still: a runner that does not say is read as `true`; where
+  dagron-api or the engine predates the change, the word is not kept or
+  not read, and such a task is retried as before.
+- **The `examples/state` pipeline's comment on skipped jobs was wrong.** It said
+  a job still runs after one that its own `when:` skipped; dagron skips it, under the
+  default trigger rule. It now says so, and `apply` relies on `none_failed`.
+- **`dagron-state`'s README split a sentence across a blank line** in the
+  `envelope` paragraph.
+- **The State plans page's Copy markdown and Copy Mermaid buttons show.**
+  They sat in a `.dy-bar`, which is a 5-pixel progress track with its
+  overflow hidden, so neither button was ever visible.
+- **The Docker executor finds the daemon where `DOCKER_HOST` says, as the
+  Docker CLI does.** It took bollard's local defaults, which read
+  `DOCKER_HOST` only for a `unix://` socket and otherwise try
+  `/var/run/docker.sock`. In a dagron-ci job with a daemon of its own
+  (`tcp://127.0.0.1:2375`) `docker` worked and dagron did not: an engine
+  that `dagron-ci run --executor docker` started there stopped with
+  "Docker daemon unreachable", and dagron-ci's two Docker tests failed in
+  `rust/build.module_54`. `unix://`, `tcp://` and `http://` are now each
+  reached as written. An address of another kind (TLS, SSH), a TCP one
+  with a path, or a TCP one beside `DOCKER_TLS_VERIFY` or
+  `DOCKER_CERT_PATH` (which this build would ignore, and speak in the
+  clear) stops the engine, naming the variable, rather than trying the
+  local socket; so does a `unix://` one on Windows.
+- **A job's Docker daemon can mount the job's `/tmp`.** A job given a
+  daemon (`github.docker: true`, a task's `docker_daemon: true`) shared
+  only its workspace with it, so `docker run -v "$(mktemp -d):/in"` found
+  an empty directory, and the image smokes and kits that bind-mount a
+  temporary directory failed. The job and its daemon now share a volume
+  at `/tmp`, as a hosted runner's steps and its daemon share one
+  filesystem; the rest of the job's filesystem is still the job's alone.
+  It needs the step runner's image of this version (`/tmp` sticky and
+  writable by anyone, which the volume starts as).
+- **A service's health check is timed as Docker times it, and steps wait
+  for it.** A workflow service's `--health-interval`, `--health-timeout`,
+  `--health-retries` and `--health-start-period` were passed over and
+  its `--health-cmd` run at once, every half second: `postgres`' image
+  answers `pg_isready` on its socket while it sets itself up, then stops
+  and starts again, so a job's first `psql -h localhost` was refused 0.2 s
+  in. A service now takes `ready_interval_secs` (waited before each run of
+  `ready`, the first among them) and `ready_probe_timeout_secs`, which a
+  workflow's options become, with `ready_timeout_secs` as long as Docker
+  would take to call it unhealthy (at most 600 s); no step starts until
+  each service is ready, and the job fails naming the one that is not.
+  The Kubernetes executor times the service's startup probe the same way.
+- **A test named for a fault is no fault.** The fault classifier matched
+  its phrases anywhere, so cargo's `test …::reclass_ready_tasks_moves_only_
+  aged_or_preempted ... ok` in a failed build was a `preemption`, a
+  platform fault, and the job ran three times where `max_attempts` said
+  one. A phrase now counts only as words of their own (not inside a name
+  of letters, digits, `_` and `-`), and never in a test's name where a
+  test harness names one (`test <name> ... ok`, rustdoc's, `---- <name>
+  stdout ----`, `thread '<name>' panicked`, a failures summary); what
+  follows the name on its line is read as before.
+- **`run_lifecycle`'s cancel test no longer fails on a dead process.** It
+  treated an existing `/proc/<pid>` entry as proof that the task was still
+  running. The engine reaps the child it killed in its own time (tokio's orphan queue,
+  at a later SIGCHLD), so just after the run reads `cancelled` the process
+  can still be listed as a zombie, parent the engine, gone a moment later.
+  Reproduced in 1 of 10 runs on a quiet builder and 5 of 30 under load;
+  the test now counts state `Z` as gone, and names the state if it fails.
+- **`scripts/backup-postgres.sh` runs on BusyBox.** It named its partial
+  file with a `mktemp` template that did not end in its Xs, which GNU's
+  `mktemp` takes and BusyBox's refuses (`mktemp: : Invalid argument`), so
+  on an Alpine image, such as `postgres:16-alpine`, it wrote no dump. Each
+  run now writes into a directory of its own made with
+  `mktemp -d "$OUT_DIR/.workflow-<stamp>.XXXXXX"`, removed when the script
+  exits; the dump's name is as before, `workflow-<stamp>.<random>.dump`.
+- **A Rust build's failure is no longer read as a GPU fault.** The fault
+  classifier took the first `xid` anywhere in a task's output for an
+  NVIDIA XID, so cargo's `Compiling unicode-xid v0.2.6` was XID 0: a
+  failed build was filed `gpu-xid` and retried on the infrastructure
+  budget, five times, where `max_attempts` said one. An XID is now `xid`
+  as a word of its own followed by its code (`Xid 79`, `XID: 13`, the
+  Kubernetes device plugin's `Xid=79`, `Xid (PCI:0000:1b:00): 79`), and a
+  driver's line after a crate named `xid` is still found.
+- **`dagron-ci run --executor local` inside a job keeps the job's steps
+  from its own.** The engine it starts drops every inherited `CI_STEP_`
+  variable, as it drops `DAGRON_` ones, so its tasks no longer take the
+  job's step protocol: a task of one step saw the job's `CI_STEP_2_RUN`
+  and dagron-ci-exec refused it (`the task's steps are not all counted`),
+  and a task's step 1 could take the job's step 1's variables.
+- **dagron-ci's step-driver tests, and dagron-ci-exec's conformance test,
+  pass under dagron-ci.** They test the shell fallback, but the driver hands
+  the steps to a dagron-ci-exec at `/dagron/bin` or on `PATH`, and a
+  dagron-ci job has both: the tests now point the script's lookups where it
+  is not, and leave `PATH` alone. The conformance test refused to run at all
+  where `/dagron/bin/dagron-ci-exec` exists, and its dagron-ci-exec run would
+  have taken that one, not the binary under test; it now finds this build's
+  on `PATH`.
+- **The full-page job log folds groups, and shows what never ran.** A
+  step's `::group::` lines fold as the run page's Logs tab folds them (one
+  reading of them, `lib/log-groups.ts`, serves both); a line link or a
+  find match in a folded group opens it. Steps the runner's result lists
+  as never started (after a failure, or a condition that did not hold)
+  are shown as skipped, in the outline and the log. The outline marks
+  the step a link or a jump moved to, not the one above it in the view.
+  A matrix's instances are listed by index, each labelled by its item's
+  values from the run's spec, where `test.0`, `test.1`, `test.2` came in
+  any order. `::debug::`, `::notice`, `::warning` and `::error` lines are
+  drawn apart: a native pipeline's job prints them as they are, as only a
+  GitHub workflow's job reads workflow commands.
+- **The console asks for hosted workspaces only where the server hosts
+  them.** Every page asked `GET /api/cloud/workspaces`, a 404 on a single
+  engine; it is asked now only where `/api/me` says the server has them.
+- **A plan submitted at a capacity limit is told to come back.**
+  `POST /api/state/plans/submit` and `POST /api/state/moves/submit` answered
+  `500` where dagron-api refused the run at a cap (`MAX_INFLIGHT_RUNS`,
+  `MAX_INFLIGHT_TASKS`, or the workflow's `max_active_runs`), which a caller
+  reads as the server's fault. They answer `429` now, as `POST /api/runs`
+  does: nothing was made, and the same plan may be submitted again later.
+  `dagron_state::SubmitError` has a `Busy` variant for a host to say so.
+- **One deleter of runs, and one rule for what it may take** (SCALE_ROADMAP
+  0.5). Retention, archive-before-purge and dagron-api's
+  `POST /api/runs/{id}/archive` now delete through one function. The
+  archive's purge used to take a run whose task still owed a remote
+  teardown, which retention kept for the teardown sweep: the only record of
+  a job still running on someone's cluster went with it. Now no path takes
+  such a run until the teardown settles, and archive-before-purge does not
+  archive it meanwhile. An archive on request answers `409` for it, before
+  anything is written.
+- **A step's stdout is its output alone.** `dagron-step-sql`,
+  `dagron-step-spark` and `dagron-step-mcp` wrote their log lines, a
+  `logging initialized` line first, to stdout, which is the task's output: a
+  `scalar` check's value came after them, so
+  `when: "{{ tasks.verify.output }} == 1"` compared the lines too and skipped
+  the task it gated (`examples/warehouse/daily_rollup.yaml`'s `publish` among
+  them). A step now logs to stderr (`dagron_logging::init_step`), and only
+  warnings and errors unless `LOG_LEVEL` or `RUST_LOG` asks for more: the
+  Docker and Kubernetes executors keep a task's stderr in its output too, so
+  stderr alone would have cleaned the output on the local executor only.
+  `dagron-step-sql` says a statement that took a second or more, and a
+  statement API's read that it retried, at `info`, where they were warnings.
+  A warning still reaches the output on those two executors (a Postgres
+  `WARNING` notice, say): a `scalar` whose value a `when:` reads there can
+  set `LOG_LEVEL=error`. Anything that read a step's progress lines in its
+  output, such as a log alert, needs `LOG_LEVEL=info` on the task; on the
+  local executor those lines are now in the task's log and not its output.
+  A `LOG_LEVEL` of one word that is no level (`WARNING`) let no line
+  through, errors included: it is now passed over for the default, as a
+  `RUST_LOG` or `LOG_LEVEL` that cannot be read was already. A service says
+  so on stderr; a step says so on stderr only where that is a terminal, since
+  a line on a task's stderr would sit beside its value, and in a task at
+  `info`. An empty `RUST_LOG` or `LOG_LEVEL` is unset.
+
 ## [0.11.2] - 2026-11-06
 
 ### Fixed

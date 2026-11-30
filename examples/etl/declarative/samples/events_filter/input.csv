@@ -1,0 +1,54 @@
+event_id,ts_day,user_id,user_email,event,amount,currency,debug_trace,debug_host
+5001,2026-11-02,34,user6@example.com,refund,40,USD,trace-5380,web-2
+5002,2026-11-02,2,user30@example.com,purchase,11,myr,trace-6881,web-1
+5003,2026-11-01,37,user38@mail.example,Purchase,-,gbp,trace-5608,web-2
+5004,2026-11-01,31,user31@test.io,page_view,,myr,trace-3680,web-1
+5005,2026-10-31,28,user34@example.com, Purchase,382.61,gbp,trace-5597,web-2
+5006,2026-11-01,10,user19@mail.example, purchase,-,usd,trace-9077,web-1
+5007,2026-10-31,4,user38@example.com,refund,22,myr,trace-1382,web-1
+5008,2026-11-01,2,user15@example.com,Purchase,353.97,myr,trace-9037,web-1
+5009,2026-11-01,14,user30@test.io, purchase,26,USD,trace-9907,web-1
+5010,2026-11-02,11,user11@test.io,refund,N/A,myr,trace-2139,web-1
+5011,2026-10-31,19,user27@mail.example, page_view,,USD,trace-6447,web-2
+5012,2026-11-01,36,user6@mail.example,Purchase,369.32,myr,trace-5458,web-1
+5013,2026-11-01,29,user10@mail.example,refund,134.42,usd,trace-7880,web-2
+5014,2026-11-01,17,user35@example.com,signup,,usd,trace-4710,web-1
+5015,2026-11-02,19,user2@mail.example,signup,,myr,trace-6724,web-2
+5016,2026-11-02,36,user22@example.com,refund,6,gbp,trace-2459,web-2
+5017,2026-10-31,18,user10@mail.example,Purchase,80,myr,trace-1124,web-1
+5018,2026-10-31,27,user8@example.com,refund,82,gbp,trace-4283,web-2
+5019,2026-11-02,40,user6@example.com,page_view,,gbp,trace-2282,web-1
+5020,2026-11-01,31,user12@example.com,purchase,-,gbp,trace-1777,web-1
+5021,2026-10-31,9,user7@mail.example,page_view,,USD,trace-4510,web-1
+5022,2026-11-02,24,user40@example.com,signup,,USD,trace-6109,web-2
+5023,2026-11-02,20,user9@mail.example,click,,usd,trace-9053,web-2
+5024,2026-11-02,4,user35@example.com, refund,41,myr,trace-8741,web-1
+5025,2026-11-01,3,user24@example.com,page_view,,myr,trace-3836,web-2
+5026,2026-11-01,28,user2@mail.example,refund,24,myr,trace-1051,web-2
+5027,2026-11-02,25,user4@example.com,click,,gbp,trace-3763,web-1
+5028,2026-10-31,5,user38@mail.example,page_view,,USD,trace-6071,web-1
+5029,2026-11-01,35,user34@test.io,page_view,,gbp,trace-6114,web-2
+5030,2026-11-01,2,user32@mail.example,click,,USD,trace-2037,web-1
+5031,2026-10-31,38,user20@mail.example, click,,usd,trace-1553,web-2
+5032,2026-11-01,35,user17@test.io,click,,usd,trace-4234,web-1
+5033,2026-11-02,4,user12@example.com,click,,USD,trace-5259,web-1
+5034,2026-10-31,2,user3@mail.example, page_view,,usd,trace-6797,web-2
+5035,2026-11-01,14,user6@mail.example,purchase,214.75,usd,trace-3341,web-1
+5036,2026-11-01,34,user8@mail.example,Purchase,-,USD,trace-2051,web-2
+5037,2026-10-31,33,user38@example.com,click,,usd,trace-4360,web-2
+5038,2026-11-02,14,user7@example.com, refund,48,USD,trace-6493,web-1
+5039,2026-11-01,5,user7@example.com,page_view,,usd,trace-1584,web-2
+5040,2026-11-01,20,user17@mail.example, purchase,27,myr,trace-8864,web-1
+5041,2026-10-31,12,user25@mail.example,signup,,usd,trace-1388,web-1
+5042,2026-11-02,20,user7@mail.example, refund,-,gbp,trace-9563,web-2
+5043,2026-11-02,22,user39@mail.example,click,,usd,trace-6505,web-2
+5044,2026-11-02,23,user32@test.io,page_view,,usd,trace-7769,web-1
+5045,2026-10-31,34,user2@example.com,refund,-,gbp,trace-4292,web-1
+5046,2026-11-02,21,user35@example.com,click,,myr,trace-6563,web-2
+5047,2026-11-02,21,user28@example.com,page_view,,usd,trace-2065,web-1
+5048,2026-11-01,11,user8@test.io, Purchase,-,gbp,trace-6450,web-2
+5037,2026-10-31,33,user38@example.com,click,,usd,trace-4360,web-2
+5048,2026-11-01,11,user8@test.io, Purchase,-,gbp,trace-6450,web-2
+5030,2026-11-01,2,user32@mail.example,click,,USD,trace-2037,web-1
+5047,2026-11-02,21,user28@example.com,page_view,,usd,trace-2065,web-1
+5040,2026-11-01,20,user17@mail.example, purchase,27,myr,trace-8864,web-1

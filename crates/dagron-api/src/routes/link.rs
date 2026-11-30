@@ -26,6 +26,7 @@ use crate::auth::AuthUser;
 use crate::state::AppState;
 
 /// What the open build says instead of linking.
+#[cfg(any(test, not(feature = "enterprise")))]
 pub(crate) const OSS_SIGNPOST: &str = "fleet link (enrolling this instance as a unit of a control \
      plane's org, and the offline licence) is not in this build — \
      https://github.com/lucheeseng827/dagron#what-this-build-does-not-do. This build runs one \

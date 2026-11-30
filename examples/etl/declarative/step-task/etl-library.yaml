@@ -1,0 +1,42 @@
+# etl-library with `step: csv-clean`: the same library, its recipes checked by
+# dagron itself. Needs a dagron that knows `step:` (built from this checkout;
+# the release after 0.11.1); on 0.11.1 use ../etl-library.yaml.
+#
+#     LIBRARY=step-task/etl-library.yaml ./etl.sh load
+#
+# Same template, same parameters, so the pipelines in ../pipelines/ run against
+# it unchanged. What changes is when a mistake surfaces: the template hands its
+# `recipe` argument to a step task's `with:`, which dagron checks by the step's
+# own rules as the call expands. A pipeline whose recipe misspells a step, a
+# function, a condition or a cast type is refused when it is saved (400) or
+# synced from git, naming the task and the step, instead of failing when it
+# runs. Column names still need the data, so the step checks those as it
+# starts, and `dagron-step-csv --check` in CI.
+#
+# `image` pins the step. Left empty, a step task runs the step image of the
+# dagron that expands it (or the operator's DAGRON_STEP_CSV_IMAGE).
+name: etl-library
+tags: [library]
+
+templates:
+  - name: csv-clean
+    parameters:
+      input: ""
+      output: ""
+      recipe: ""
+      # where the dropped rows go, with the step and the reason; "" for none
+      rejects: ""
+      image: mancube/dagron-step-csv:0.12
+    tasks:
+      - name: step
+        step: csv-clean
+        docker_image: "{{ image }}"
+        image_pull_policy: if_not_present
+        timeout_secs: 3600
+        with:
+          input:  "{{ input }}"
+          output: "{{ output }}"
+          recipe: "{{ recipe }}"
+          rejects: "{{ rejects }}"
+
+tasks: []

@@ -43,9 +43,11 @@ use subtle::ConstantTimeEq;
 use tokio::sync::broadcast;
 
 use dagron_core::db;
+use dagron_core::conversation::{Ended, Invalid, Recorded};
 use dagron_core::runner::{
-    self as proto, Claimed, HeartbeatAck, LogSegment, OpenSession, Outcome, RegisterRequest,
-    Registered, Report, Secrets, Session,
+    self as proto, ActivationEnd, ActivationRelease, Claimed, ConversationRun, ConversationRunStarted,
+    HeartbeatAck, LogSegment, OpenSession, Outcome, RegisterRequest, Registered, Report, Secrets, Session,
+    StepRecorded, StepReport, TokensReserve, TokensReserved, TokensSettle,
 };
 
 use crate::routes::tokens::hash_token;
@@ -279,12 +281,15 @@ struct SessionRow {
     capacity: i32,
     secrets: String,
     draining: bool,
+    /// The agents whose conversations it takes; empty for a session that
+    /// takes none.
+    agents: Vec<String>,
 }
 
 async fn session_of(state: &AppState, runner: &Caller, id: &str) -> Result<SessionRow, Response> {
     #[allow(clippy::type_complexity)]
-    let row: Option<(String, Vec<String>, i32, String, String, Option<String>)> = sqlx::query_as(
-        "SELECT holder, labels, capacity, secrets, lease_expires_at, draining_at
+    let row: Option<(String, Vec<String>, i32, String, String, Option<String>, Vec<String>)> = sqlx::query_as(
+        "SELECT holder, labels, capacity, secrets, lease_expires_at, draining_at, agents
          FROM runner_sessions WHERE id = $1 AND runner_id = $2",
     )
     .bind(id)
@@ -292,7 +297,7 @@ async fn session_of(state: &AppState, runner: &Caller, id: &str) -> Result<Sessi
     .fetch_optional(&state.read_pool)
     .await
     .map_err(internal)?;
-    let Some((holder, labels, capacity, secrets, lease_expires_at, draining_at)) = row else {
+    let Some((holder, labels, capacity, secrets, lease_expires_at, draining_at, agents)) = row else {
         return Err(session_gone());
     };
     if lease_expires_at < chrono::Utc::now().to_rfc3339() {
@@ -304,7 +309,31 @@ async fn session_of(state: &AppState, runner: &Caller, id: &str) -> Result<Sessi
         capacity,
         secrets,
         draining: draining_at.is_some(),
+        agents,
     })
+}
+
+/// The agents a session asks to serve: each a valid agent's name the runner
+/// was given the label `agent-<name>` for. Repeats are dropped.
+pub(crate) fn valid_agents(asked: &[String], runner_labels: &[String]) -> Result<Vec<String>, String> {
+    if asked.len() > MAX_LABELS {
+        return Err(format!("a session serves at most {MAX_LABELS} agents"));
+    }
+    let mut out: Vec<String> = Vec::with_capacity(asked.len());
+    for agent in asked {
+        let agent = agent.trim().to_string();
+        dagron_core::conversation::check_agent(&agent).map_err(|e| e.to_string())?;
+        let grant = format!("{}{agent}", proto::AGENT_LABEL_PREFIX);
+        if !runner_labels.contains(&grant) {
+            return Err(format!(
+                "agent '{agent}' is not one this runner may serve: an admin gives it the label '{grant}'"
+            ));
+        }
+        if !out.contains(&agent) {
+            out.push(agent);
+        }
+    }
+    Ok(out)
 }
 
 // ── routes ───────────────────────────────────────────────────────────────────
@@ -465,6 +494,10 @@ pub async fn open_session(
         Ok(c) => c,
         Err(e) => return bad_request(e),
     };
+    let agents = match valid_agents(&body.agents, &runner.labels) {
+        Ok(agents) => agents,
+        Err(e) => return bad_request(e),
+    };
     let session_id = uuid::Uuid::new_v4().to_string();
     let holder = format!("runner:{}/{session_id}", runner.id);
     let lease_secs = proto::session_lease_secs();
@@ -477,8 +510,8 @@ pub async fn open_session(
     let opened = sqlx::query(
         "INSERT INTO runner_sessions
              (id, runner_id, holder, labels, capacity, version, protocol, secrets, os, arch,
-              lease_expires_at, started_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+              lease_expires_at, started_at, agents)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
     )
     .bind(&session_id)
     .bind(&runner.id)
@@ -492,6 +525,7 @@ pub async fn open_session(
     .bind(&arch)
     .bind(&lease_expires_at)
     .bind(&now)
+    .bind(&agents)
     .execute(&state.write_pool)
     .await;
     if let Err(e) = opened {
@@ -512,7 +546,8 @@ pub async fn open_session(
     .await;
     tracing::info!(
         runner = %format!("runner:{}", runner.id), session_id = %session_id, protocol,
-        labels = ?labels, capacity, secrets = body.secrets.as_str(), "a runner opened a session"
+        labels = ?labels, agents = ?agents, capacity, secrets = body.secrets.as_str(),
+        "a runner opened a session"
     );
     (
         StatusCode::CREATED,
@@ -524,6 +559,7 @@ pub async fn open_session(
             lease_secs,
             heartbeat_secs: proto::heartbeat_secs(lease_secs),
             lease_expires_at,
+            agents,
         }),
     )
         .into_response()
@@ -554,8 +590,8 @@ pub async fn claim(
     };
     if session.draining {
         return Json(Claimed {
-            tasks: Vec::new(),
             drain: true,
+            ..Claimed::default()
         })
         .into_response();
     }
@@ -578,15 +614,30 @@ pub async fn claim(
             Ok(ready) => ready,
             Err(e) => return internal(e),
         };
-        let free = if ready {
-            match db::session_running(pool, &id, &session.holder).await {
-                Ok(held) => i64::from(session.capacity) - held,
+        // Conversations, for a session that serves agents: a read too.
+        let conversations = match db::conversations_ready(pool, &session.agents).await {
+            Ok(ready) => ready,
+            Err(e) => return internal(e),
+        };
+        // Its tasks and its conversations share its capacity.
+        let free = if ready || conversations {
+            let tasks = match db::session_running(pool, &id, &session.holder).await {
+                Ok(held) => held,
                 Err(e) => return internal(e),
-            }
+            };
+            let held = if session.agents.is_empty() {
+                0
+            } else {
+                match db::held_activations(pool, &session.holder).await {
+                    Ok(held) => held,
+                    Err(e) => return internal(e),
+                }
+            };
+            i64::from(session.capacity) - tasks - held
         } else {
             0
         };
-        if free > 0 {
+        if free > 0 && ready {
             let claimed = match db::claim_for_session(
                 pool,
                 &id,
@@ -605,14 +656,29 @@ pub async fn claim(
             for task in claimed {
                 let fence = task.version.saturating_add(1);
                 match jobs::prepare(pool, &task, secrets_mode, state.oidc.is_some()).await {
-                    Ok(jobs::Prepared::Job(job)) => tasks.push(*job),
+                    Ok(jobs::Prepared::Job(job)) => {
+                        // The envelope it is handed out under, raised to the
+                        // floors dagron-api applies (an agent's): what its run's
+                        // attestation digests. The runner's host may raise it
+                        // further, never lower it.
+                        if let Some(iso) = &job.isolation {
+                            if let Err(e) =
+                                db::record_dispatched_isolation(pool, &task.id, fence, &iso.canonical()).await
+                            {
+                                return internal(e);
+                            }
+                        }
+                        tasks.push(*job)
+                    }
                     Ok(jobs::Prepared::Refused(why)) => {
                         tracing::warn!(
                             task = %task.name, task_id = %task.id, reason = %why,
                             "a task cannot run on a remote runner — marking task failed"
                         );
+                        // Failed here, not by an engine: queued for an engine
+                        // to count, in the fail's own transaction.
                         if let Err(e) =
-                            db::mark_task_failed(pool, &task.id, &session.holder, fence, Some(why))
+                            db::mark_task_failed_counted(pool, &task.id, &session.holder, fence, Some(why))
                                 .await
                         {
                             tracing::error!(task_id = %task.id, error = %e, "marking a refused task failed");
@@ -638,13 +704,38 @@ pub async fn claim(
             if !tasks.is_empty() {
                 return Json(Claimed {
                     tasks,
-                    drain: false,
+                    ..Claimed::default()
                 })
                 .into_response();
             }
             if any {
                 // Every one was refused: there may be more behind them.
                 continue;
+            }
+        }
+        if free > 0 && conversations {
+            // A lease of the session's length from now; its heartbeat, which
+            // names it from here on, keeps it with the session's.
+            let lease = (chrono::Utc::now() + chrono::TimeDelta::seconds(proto::session_lease_secs())).to_rfc3339();
+            let activations = match db::claim_activations_for_session(
+                pool,
+                &id,
+                &session.holder,
+                &session.agents,
+                free,
+                &lease,
+            )
+            .await
+            {
+                Ok(claimed) => claimed,
+                Err(e) => return internal(e),
+            };
+            if !activations.is_empty() {
+                return Json(Claimed {
+                    activations,
+                    ..Claimed::default()
+                })
+                .into_response();
             }
         }
         let now = tokio::time::Instant::now();
@@ -680,15 +771,356 @@ pub async fn heartbeat(
         .into_iter()
         .map(|h| (h.task_id, h.fence))
         .collect();
-    match db::renew_session(&state.write_pool, &id, &runner.id, &held).await {
-        Ok(Some(renewed)) => Json(HeartbeatAck {
-            lease_expires_at: renewed.lease_expires_at,
-            cancel: renewed.cancel,
-            drain: renewed.drain,
+    let renewed = match db::renew_session(&state.write_pool, &id, &runner.id, &held).await {
+        Ok(Some(renewed)) => renewed,
+        Ok(None) => return session_gone(),
+        Err(e) => return internal(e),
+    };
+    // Its conversations' leases go with the session's; one it names that is
+    // not its own any more is said to be lost.
+    let conversations: Vec<(String, i64)> = body
+        .activations
+        .into_iter()
+        .map(|h| (h.conversation_id, h.fence))
+        .collect();
+    let holder = format!("runner:{}/{id}", runner.id);
+    let lost_activations = match db::renew_session_activations(
+        &state.write_pool,
+        &id,
+        &holder,
+        &conversations,
+        &renewed.lease_expires_at,
+    )
+    .await
+    {
+        Ok(lost) => lost,
+        Err(e) => return internal(e),
+    };
+    Json(HeartbeatAck {
+        lease_expires_at: renewed.lease_expires_at,
+        cancel: renewed.cancel,
+        drain: renewed.drain,
+        lost_activations,
+    })
+    .into_response()
+}
+
+fn stale_activation() -> Response {
+    problem(
+        StatusCode::CONFLICT,
+        "Stale fence",
+        "the conversation is not this runner's under that fence any more: it changes nothing; \
+         stop working on it",
+    )
+}
+
+/// The holder a conversation's claim is the caller's under: its session's,
+/// whichever of the runner's sessions took it. 409 when it is not the
+/// caller's at all (or not held).
+async fn held_by_caller(state: &AppState, runner: &Caller, conversation_id: &str) -> Result<String, Response> {
+    let holder = db::activation_holder(&state.write_pool, conversation_id).await.map_err(internal)?;
+    match holder {
+        Some(h) if h.starts_with(&format!("runner:{}/", runner.id)) => Ok(h),
+        _ => Err(stale_activation()),
+    }
+}
+
+fn from_conversation_error(e: anyhow::Error) -> Response {
+    match e.downcast_ref::<Invalid>() {
+        Some(Invalid(msg)) => bad_request(msg.clone()),
+        None => internal(e),
+    }
+}
+
+/// `POST /runner/v1/conversations/{id}/journal`: a step the holder ran,
+/// under its fence. `written`, or `existing` with the entry recorded first
+/// (the result to use); 409 where the fence is not the holder's any more.
+pub async fn record_conversation_step(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<StepReport>,
+) -> Response {
+    let runner = match caller(&headers, &state).await {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    let holder = match held_by_caller(&state, &runner, &id).await {
+        Ok(h) => h,
+        Err(r) => return r,
+    };
+    match db::record_step(&state.write_pool, &id, &holder, body.fence, &body.step).await {
+        Ok(Recorded::Written { seq }) => Json(StepRecorded {
+            recorded: "written".into(),
+            seq,
+            entry: None,
         })
         .into_response(),
-        Ok(None) => session_gone(),
+        Ok(Recorded::Existing(entry)) => Json(StepRecorded {
+            recorded: "existing".into(),
+            seq: entry.seq,
+            entry: Some(entry),
+        })
+        .into_response(),
+        Ok(Recorded::Stale) => stale_activation(),
+        Err(e) => from_conversation_error(e),
+    }
+}
+
+/// `POST /runner/v1/conversations/{id}/complete`: how far the activation got,
+/// and the claim let go. 409 where the fence is not the holder's any more.
+pub async fn complete_conversation(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<ActivationEnd>,
+) -> Response {
+    let runner = match caller(&headers, &state).await {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    let holder = match held_by_caller(&state, &runner, &id).await {
+        Ok(h) => h,
+        Err(r) => return r,
+    };
+    match db::complete_activation(&state.write_pool, &id, &holder, body.fence, &body.completion).await {
+        Ok(Ended::Done) => Json(json!({ "completed": true })).into_response(),
+        Ok(Ended::Stale) => stale_activation(),
+        Err(e) => from_conversation_error(e),
+    }
+}
+
+/// `POST /runner/v1/conversations/{id}/release`: the claim let go, nothing
+/// consumed, for the next claim to take as it was.
+pub async fn release_conversation(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<ActivationRelease>,
+) -> Response {
+    let runner = match caller(&headers, &state).await {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    let holder = match held_by_caller(&state, &runner, &id).await {
+        Ok(h) => h,
+        Err(r) => return r,
+    };
+    match db::release_activation(&state.write_pool, &id, &holder, body.fence).await {
+        Ok(true) => Json(json!({ "released": true })).into_response(),
+        Ok(false) => stale_activation(),
         Err(e) => internal(e),
+    }
+}
+
+/// `POST /runner/v1/conversations/{id}/runs`: the holder's handler starts a
+/// run for one of its steps (`ctx.workflow`, `ctx.task`;
+/// `dagron_core::agent`). 201 with the run made, or 200 with the one the step
+/// started before: one run per step key. Its end comes back to the
+/// conversation as a `run.ended` event.
+///
+/// 409 where the claim or the fence is not the caller's, and for nothing
+/// else; 403 where the agent is not registered (registering it is the
+/// grant); 400 for a request with neither or both of `workflow` and `yaml`;
+/// a stored workflow that is not there or not runnable, 404 or 422. The run
+/// is made by the gateway's own writer, so a spec it refuses is refused here
+/// with its reason, and 429 where the installation is at its cap.
+///
+/// A stored workflow's run is the installation's own. A spec of the
+/// handler's own is the agent's (`trust: agent`), and runs confined
+/// (`dagron_core::confine`).
+pub async fn start_conversation_run(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<ConversationRun>,
+) -> Response {
+    let runner = match caller(&headers, &state).await {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    let holder = match held_by_caller(&state, &runner, &id).await {
+        Ok(h) => h,
+        Err(r) => return r,
+    };
+    let turn = body.step_key.split('.').next().and_then(|t| t.parse::<i64>().ok()).unwrap_or(-1);
+    if let Err(e) = dagron_core::conversation::check_step_key(&body.step_key, turn) {
+        return from_conversation_error(e);
+    }
+    match db::holds_activation(&state.write_pool, &id, &holder, body.fence).await {
+        Ok(true) => {}
+        Ok(false) => return stale_activation(),
+        Err(e) => return internal(e),
+    }
+    let conversation = match db::get_conversation(&state.write_pool, &id).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return stale_activation(),
+        Err(e) => return internal(e),
+    };
+    match db::get_agent(&state.write_pool, &conversation.agent).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return problem(
+                StatusCode::FORBIDDEN,
+                "Agent not registered",
+                format!(
+                    "agent {name} is not registered, so its conversations start no runs: \
+                     an admin registers it (PUT /api/agents/{name})",
+                    name = conversation.agent
+                ),
+            )
+        }
+        Err(e) => return internal(e),
+    }
+    // Asked again (a worker that died between the run and its journal
+    // write): the step's run, as it was.
+    match db::conversation_step_run(&state.write_pool, &id, &body.step_key).await {
+        Ok(Some(run_id)) => return Json(ConversationRunStarted { run_id, created: false }).into_response(),
+        Ok(None) => {}
+        Err(e) => return internal(e),
+    }
+    let (yaml, own) = match (&body.workflow, &body.yaml) {
+        (Some(name), None) => match stored_workflow(&state, name).await {
+            Ok(yaml) => (yaml, false),
+            Err(r) => return r,
+        },
+        (None, Some(yaml)) => (yaml.clone(), true),
+        _ => return bad_request("name a stored `workflow`, or give a spec of the step's own as `yaml`: one of the two"),
+    };
+    if let Err((status, why)) = crate::routes::control::parse_and_validate(&yaml) {
+        let status = if status == StatusCode::CONFLICT { StatusCode::UNPROCESSABLE_ENTITY } else { status };
+        return problem(status, "Spec refused", why);
+    }
+    let principal = dagron_core::agent::principal(&conversation.agent);
+    let trigger = dagron_core::models::RunTrigger {
+        kind: dagron_core::models::trigger_kind::CONVERSATION.to_string(),
+        principal: principal.clone(),
+        actor: conversation.created_by.clone(),
+        trust: own.then(|| dagron_core::envpolicy::AGENT.to_string()),
+        source: Some(dagron_core::agent::run_source(&id, &body.step_key)),
+        ..Default::default()
+    };
+    let made = crate::routes::control::submit_yaml_recorded(
+        &state,
+        &yaml,
+        &yaml,
+        &body.parameters,
+        Some(&principal),
+        &trigger,
+    )
+    .await;
+    match made {
+        Ok(run_id) => (StatusCode::CREATED, Json(ConversationRunStarted { run_id, created: true })).into_response(),
+        // Refused, or beaten to the step's run by a submit of the same step
+        // (the unique index on its source): the step's run, if there is one.
+        Err((status, why)) => match db::conversation_step_run(&state.write_pool, &id, &body.step_key).await {
+            Ok(Some(run_id)) => Json(ConversationRunStarted { run_id, created: false }).into_response(),
+            // 409 is this protocol's "the claim is lost": a refusal is not.
+            Ok(None) if status == StatusCode::CONFLICT => problem(StatusCode::UNPROCESSABLE_ENTITY, "Run refused", why),
+            Ok(None) => problem(status, "Run refused", why),
+            Err(e) => internal(e),
+        },
+    }
+}
+
+/// The holder of conversation `id` under `fence`, for a step of `step_key`:
+/// the claim checked as every runner write is. 409 where it is not the
+/// caller's.
+async fn step_holder(state: &AppState, headers: &HeaderMap, id: &str, fence: i64, step_key: &str) -> Result<(), Response> {
+    let runner = caller(headers, state).await?;
+    let holder = held_by_caller(state, &runner, id).await?;
+    let turn = step_key.split('.').next().and_then(|t| t.parse::<i64>().ok()).unwrap_or(-1);
+    dagron_core::conversation::check_step_key(step_key, turn).map_err(from_conversation_error)?;
+    match db::holds_activation(&state.write_pool, id, &holder, fence).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(stale_activation()),
+        Err(e) => Err(internal(e)),
+    }
+}
+
+/// `POST /runner/v1/conversations/{id}/tokens/reserve`: a step asks tokens of
+/// its conversation's budget before it spends them, once per step key. A
+/// refusal is a 200 with `refused` and its reason: the handler hands it to
+/// the model. A build that meters no tokens answers `metered: false`.
+pub async fn reserve_conversation_tokens(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<TokensReserve>,
+) -> Response {
+    if let Err(r) = step_holder(&state, &headers, &id, body.fence, &body.step_key).await {
+        return r;
+    }
+    #[cfg(feature = "enterprise")]
+    {
+        match dagron_core::tokens::reserve_for_step(&state.write_pool, &id, &body.step_key, body.tokens).await {
+            Ok(Ok(())) => Json(TokensReserved { metered: true, refused: None }).into_response(),
+            Ok(Err(no)) => Json(TokensReserved {
+                metered: true,
+                refused: Some(proto::TokensRefused {
+                    budget: no.budget,
+                    spent: no.spent,
+                    reserved: no.reserved,
+                    asked: no.asked,
+                    reason: no.reason,
+                }),
+            })
+            .into_response(),
+            Err(e) => internal(e),
+        }
+    }
+    #[cfg(not(feature = "enterprise"))]
+    {
+        let _ = body.tokens;
+        Json(TokensReserved::default()).into_response()
+    }
+}
+
+/// `POST /runner/v1/conversations/{id}/tokens/settle`: what a step spent, its
+/// reservation given back as that, once: `{settled}`, false where it held
+/// none (settled before, or a build that meters no tokens).
+pub async fn settle_conversation_tokens(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<TokensSettle>,
+) -> Response {
+    if let Err(r) = step_holder(&state, &headers, &id, body.fence, &body.step_key).await {
+        return r;
+    }
+    #[cfg(feature = "enterprise")]
+    {
+        match dagron_core::tokens::settle_step(&state.write_pool, &id, &body.step_key, body.spent).await {
+            Ok(settled) => Json(json!({ "settled": settled })).into_response(),
+            Err(e) => internal(e),
+        }
+    }
+    #[cfg(not(feature = "enterprise"))]
+    {
+        let _ = body.spent;
+        Json(json!({ "settled": false })).into_response()
+    }
+}
+
+/// A stored workflow's spec, where it may be run now: named by its name
+/// (unique) or its id. 404 where there is none, 422 where it is paused or
+/// retired: not 409, which on this protocol says the claim is lost.
+async fn stored_workflow(state: &AppState, name: &str) -> Result<String, Response> {
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT spec, state FROM workflows WHERE name = $1 OR id = $1 ORDER BY name = $1 DESC LIMIT 1",
+    )
+    .bind(name)
+    .fetch_optional(&state.read_pool)
+    .await
+    .map_err(internal)?;
+    match row {
+        None => Err(problem(StatusCode::NOT_FOUND, "Not found", format!("no workflow {name}"))),
+        Some((_, wf_state)) if !crate::routes::lifecycle::is_runnable(&wf_state) => Err(problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Not runnable",
+            format!("workflow {name} is {wf_state}: it runs once it is set active"),
+        )),
+        Some((spec, _)) => Ok(spec),
     }
 }
 
@@ -845,12 +1277,13 @@ pub async fn result(
         body.outcome,
         body.exit_code,
         output,
+        body.retryable,
     )
     .await
     {
         Ok(db::RunnerResultRecorded::Recorded(_)) => {
             if body.outcome != Outcome::Succeeded {
-                tracing::info!(task_id = %task_id, outcome = body.outcome.as_str(), exit_code = ?body.exit_code, "a runner said how a task came out");
+                tracing::info!(task_id = %task_id, outcome = body.outcome.as_str(), exit_code = ?body.exit_code, retryable = body.retryable, "a runner said how a task came out");
             }
             Json(json!({ "recorded": true })).into_response()
         }

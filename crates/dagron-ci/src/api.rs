@@ -484,6 +484,175 @@ pub(crate) async fn named(st: &AppState, id: &str) -> sqlx::Result<Option<Named>
     }))
 }
 
+/// `GET /ci/v1/pipelines`'s query: a repository and a full branch or tag ref.
+#[derive(Debug, Deserialize)]
+pub struct PipelinesQuery {
+    repo: String,
+    #[serde(rename = "ref")]
+    git_ref: String,
+}
+
+/// `GET /ci/v1/pipelines?repo=HOST/OWNER/NAME&ref=REF`: what a dispatch of
+/// the ref could run, for a page to offer. The `.dagron/ci` files at the
+/// commit the ref points at, as a dispatch reads them: each whose `on:` takes
+/// `dispatch`, with the inputs it declares, and the others with why not (it
+/// takes no dispatch, it is not a valid pipeline, it could not be read).
+/// Any caller dagron-api knows may read it, viewers included: it runs
+/// nothing, and `POST /ci/v1/runs` decides who may run what.
+pub async fn pipelines(
+    State(st): State<AppState>,
+    Query(q): Query<PipelinesQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(credential) = bearer(&headers) else {
+        return problem(
+            StatusCode::UNAUTHORIZED,
+            "not authenticated",
+            "send a dagron-api session or API token as Authorization: Bearer",
+        );
+    };
+    let repo = match crate::cli::split_spec(&q.repo) {
+        Ok((host, name)) => match st.db.find_repo(host, name).await {
+            Ok(repo) => repo,
+            Err(e) => return database_error(e).1,
+        },
+        Err(_) => None,
+    };
+    // Who asks is known before anything of the repository is said.
+    if let Err((_, response)) =
+        identify(&st, repo.as_ref().map(|r| r.cell.as_str()), credential).await
+    {
+        return response;
+    }
+    let Some(repo) = repo else {
+        return problem(
+            StatusCode::NOT_FOUND,
+            "repository not connected",
+            format!("{} is not served here", q.repo),
+        );
+    };
+    if !["refs/heads/", "refs/tags/"].iter().any(|p| {
+        q.git_ref
+            .strip_prefix(p)
+            .is_some_and(|rest| !rest.is_empty())
+    }) || !is_storable_ref(&q.git_ref)
+        || q.git_ref.contains(char::is_whitespace)
+    {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "invalid ref",
+            format!(
+                "ref must be a full branch or tag ref, such as refs/heads/main, not {:?}",
+                q.git_ref
+            ),
+        );
+    }
+    // A fleet-mode repository's runs are its forge's: none is offered that
+    // `POST /ci/v1/runs` would refuse.
+    if !repo.mode.runs_pipelines() {
+        return problem(
+            StatusCode::CONFLICT,
+            "repository in fleet mode",
+            format!(
+                "{}: {} (`dagron-ci repo set … --mode native` runs its pipelines here)",
+                q.repo,
+                crate::db::FLEET_MODE
+            ),
+        );
+    }
+    if !crate::forge::Forge::reads_pipelines(&repo) {
+        return problem(
+            StatusCode::NOT_IMPLEMENTED,
+            "pipelines not read",
+            format!(
+                "{}/{}'s forge ({}) is not one whose files dagron-ci reads: name the pipeline to run",
+                repo.forge_host, repo.full_name, repo.forge
+            ),
+        );
+    }
+    let sha = match st.forge.resolve(&repo, &q.git_ref).await {
+        Ok(Some(sha)) => sha,
+        Ok(None) => {
+            return problem(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "no such ref",
+                format!(
+                    "{}/{} has no {}",
+                    repo.forge_host, repo.full_name, q.git_ref
+                ),
+            )
+        }
+        Err(why) => {
+            return problem(
+                StatusCode::BAD_GATEWAY,
+                "the forge could not be read",
+                format!("resolving {}: {why}", q.git_ref),
+            )
+        }
+    };
+    let files = match st.forge.pipelines(&repo, &sha).await {
+        Ok(files) => files.unwrap_or_default(),
+        Err(
+            crate::forge::ForgeError::Failed(why)
+            | crate::forge::ForgeError::RateLimited { why, .. },
+        ) => {
+            return problem(
+                StatusCode::BAD_GATEWAY,
+                "the forge could not be read",
+                format!("reading {} at {sha}: {why}", crate::forge::PIPELINE_DIR),
+            )
+        }
+    };
+    let (mut offered, mut others) = (Vec::new(), Vec::new());
+    for f in files {
+        let file = f
+            .path
+            .strip_prefix(crate::forge::PIPELINE_DIR)
+            .and_then(|p| p.strip_prefix('/'))
+            .unwrap_or(&f.path)
+            .to_string();
+        let text = match f.text {
+            Ok(text) => text,
+            Err(why) => {
+                others.push(json!({ "file": file, "why": why }));
+                continue;
+            }
+        };
+        match crate::pipeline::parse(&text) {
+            Err(problems) => others.push(json!({
+                "file": file,
+                "why": format!(
+                    "is not a valid pipeline: {}",
+                    problems.first().map(ToString::to_string).unwrap_or_default()
+                ),
+            })),
+            Ok(p) => match &p.on.dispatch {
+                None => {
+                    others.push(json!({ "file": file, "why": "its on: does not take dispatch" }))
+                }
+                Some(d) => offered.push(json!({
+                    "file": file,
+                    "name": p.name,
+                    "inputs": d.inputs.iter().map(|(name, i)| json!({
+                        "name": name,
+                        "description": i.description,
+                        "default": i.default,
+                        "required": i.required,
+                    })).collect::<Vec<_>>(),
+                })),
+            },
+        }
+    }
+    Json(json!({
+        "repo": format!("{}/{}", repo.forge_host, repo.full_name),
+        "ref": q.git_ref,
+        "sha": sha,
+        "pipelines": offered,
+        "others": others,
+    }))
+    .into_response()
+}
+
 /// `GET /ci/v1/runs/{id}`: an event, its state, and the engine runs it
 /// submitted. Any identified caller may read, viewers included.
 pub async fn get_run(
@@ -1410,6 +1579,8 @@ mod tests {
         cells: BTreeMap<String, String>,
         /// The stub forge's origin.
         origin: String,
+        /// The stub forge, for what a test has it hold (files at a commit).
+        forge: crate::poll::tests::StubForge,
         _dir: tempfile::TempDir,
     }
 
@@ -1456,6 +1627,7 @@ mod tests {
             db,
             cells: config.cells.clone(),
             origin,
+            forge,
             _dir: dir,
         }
     }
@@ -1516,6 +1688,146 @@ mod tests {
         }
     }
 
+    /// N8: what a dispatch of a ref could run, for a page to offer. The
+    /// pipelines at the ref's commit whose `on:` takes dispatch, with their
+    /// inputs; the rest with why not. A viewer reads it: it runs nothing.
+    #[tokio::test]
+    async fn a_ref_says_which_pipelines_a_dispatch_could_run() {
+        let (db, _dir) = sqlite().await;
+        let rig = rig(db).await;
+        let listing = json!([
+            { "name": "deploy.yaml", "path": ".dagron/ci/deploy.yaml", "type": "file", "size": 200 },
+            { "name": "ci.yaml", "path": ".dagron/ci/ci.yaml", "type": "file", "size": 80 },
+            { "name": "broken.yaml", "path": ".dagron/ci/broken.yaml", "type": "file", "size": 13 },
+            { "name": "README.md", "path": ".dagron/ci/README.md", "type": "file", "size": 9 },
+        ]);
+        rig.forge.lock().unwrap().files = BTreeMap::from([
+            (".dagron/ci".to_string(), listing.to_string()),
+            (
+                ".dagron/ci/deploy.yaml".to_string(),
+                "name: deploy
+on:
+  dispatch:
+    inputs:
+      stack: { required: true, description: Which stack }
+      channel: { default: beta }
+tasks:
+  - { name: a, steps: [{ run: x }] }
+"
+                .to_string(),
+            ),
+            (
+                ".dagron/ci/ci.yaml".to_string(),
+                "name: ci
+on: { push: {} }
+tasks:
+  - { name: a, steps: [{ run: x }] }
+"
+                .to_string(),
+            ),
+            (
+                ".dagron/ci/broken.yaml".to_string(),
+                "name: broken
+"
+                .to_string(),
+            ),
+        ]);
+        let at = |q: &str| format!("/ci/v1/pipelines?{q}");
+        let main = at("repo=github.com/acme/widgets&ref=refs/heads/main");
+
+        let (status, body) = rig
+            .call(Method::GET, &main, Some("dgr_viewer"), None, None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["repo"], "github.com/acme/widgets");
+        assert_eq!(
+            body["sha"], MAIN,
+            "the commit the ref points at, as a dispatch reads it"
+        );
+        assert_eq!(
+            body["pipelines"],
+            json!([{ "file": "deploy.yaml", "name": "deploy", "inputs": [
+                { "name": "channel", "description": null, "default": "beta", "required": false },
+                { "name": "stack", "description": "Which stack", "default": null, "required": true },
+            ]}])
+        );
+        assert_eq!(body["others"][0]["file"], "broken.yaml");
+        assert!(
+            body["others"][0]["why"]
+                .as_str()
+                .unwrap()
+                .starts_with("is not a valid pipeline"),
+            "{body}"
+        );
+        assert_eq!(
+            body["others"][1],
+            json!({ "file": "ci.yaml", "why": "its on: does not take dispatch" })
+        );
+        assert_eq!(
+            body["others"].as_array().unwrap().len(),
+            2,
+            "a file that is no pipeline is not listed"
+        );
+
+        let (status, _) = rig.call(Method::GET, &main, None, None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = rig
+            .call(Method::GET, &main, Some("dgr_nobody"), None, None)
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "who asks is known first");
+        let (status, _) = rig
+            .call(
+                Method::GET,
+                &at("repo=github.com/acme/none&ref=refs/heads/main"),
+                Some("dgr_operator"),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = rig
+            .call(
+                Method::GET,
+                &at("repo=github.com/acme/widgets&ref=main"),
+                Some("dgr_operator"),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = rig
+            .call(
+                Method::GET,
+                &at("repo=github.com/acme/widgets&ref=refs/heads/gone"),
+                Some("dgr_operator"),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // A fleet-mode repository's runs are its forge's: nothing is offered
+        // that a run request would be refused, and it is said why, as there.
+        let (code, _) = rig
+            .call(
+                Method::PUT,
+                "/ci/v1/repos/github.com/acme/widgets",
+                Some("dgr_admin"),
+                None,
+                Some(json!({ "mode": "fleet" })),
+            )
+            .await;
+        assert_eq!(code, StatusCode::OK);
+        let (status, body) = rig
+            .call(Method::GET, &main, Some("dgr_viewer"), None, None)
+            .await;
+        assert_eq!(
+            (status, &body["title"]),
+            (StatusCode::CONFLICT, &json!("repository in fleet mode")),
+            "{body}"
+        );
+    }
+
     fn main_at(sha: &str) -> serde_json::Value {
         json!({ "repo": "github.com/acme/widgets", "ref": "refs/heads/main", "sha": sha })
     }
@@ -1566,6 +1878,7 @@ mod tests {
             db,
             cells: config.cells.clone(),
             origin,
+            forge,
             _dir: dir,
         };
         (rig, store, links)

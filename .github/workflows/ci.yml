@@ -92,7 +92,8 @@ jobs:
           cargo clippy --locked -p dagron-step-spark --all-targets -- -D warnings
           cargo clippy --locked -p dagron-step-spark --features k8s --all-targets -- -D warnings
           cargo clippy --locked -p dagron-step-sql --all-targets -- -D warnings
-          cargo clippy --locked -p dagron-step-sql --features mysql,postgres --all-targets -- -D warnings
+          cargo clippy --locked -p dagron-step-sql --features mysql,postgres,export --all-targets -- -D warnings
+          cargo clippy --locked -p dagron-step-csv -p dagron-files -p dagron-step-http -p dagron-step-fetch -p dagron-step-connector --features dagron-step-http/object-store,dagron-step-http/compression,dagron-step-fetch/object-store,dagron-step-connector/object-store,dagron-step-csv/object-store,dagron-step-csv/parquet,dagron-step-csv/compression --all-targets -- -D warnings
           # The Kubernetes pod executor. Non-default, and until 0.10.0 it was
           # covered by NO leg at all — not clippy, not test, not MSRV — while
           # being one of the three ways a task actually runs. `dagron-core/sqlite`
@@ -108,7 +109,26 @@ jobs:
           cargo build --locked --workspace --exclude dagron-api --exclude dagron-gitops
           cargo build --locked -p dagron-api -p dagron-gitops
 
+      # The file-fetch step's SFTP tests start a real OpenSSH server on
+      # loopback (as the runner's user, which serves SFTP to that user): the
+      # only proof of the pinned host key and its refusals. Installed here and
+      # required below, so a runner without it fails the job, not skips them.
+      - name: OpenSSH for the SFTP tests
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends openssh-server openssh-client
+
+      # Its FTPS tests start a TLS FTP server on loopback that requires TLS on
+      # every connection (tests/ftpsd.py, pyftpdlib), in a venv of its own:
+      # required below, as the SFTP tests are.
+      - name: pyftpdlib for the FTPS tests
+        run: |
+          python3 -m venv "$RUNNER_TEMP/ftpd"
+          "$RUNNER_TEMP/ftpd/bin/pip" install -q pyftpdlib==2.2.0 pyopenssl==26.4.0 cryptography==50.0.2
+          echo "DAGRON_STEP_FETCH_PYTHON=$RUNNER_TEMP/ftpd/bin/python" >> "$GITHUB_ENV"
+
       - name: Test (required)
+        env:
+          DAGRON_STEP_FETCH_REQUIRE_SSHD: "1"
+          DAGRON_STEP_FETCH_REQUIRE_FTPS: "1"
         run: |
           set -euo pipefail
           cargo test --locked --workspace --exclude dagron-api --exclude dagron-gitops
@@ -122,7 +142,12 @@ jobs:
           # step-spark's `k8s` is the Kubernetes client; step-sql's two wire
           # features are what its published image is built with.
           cargo test --locked -p dagron-step-spark --features k8s
-          cargo test --locked -p dagron-step-sql --features mysql,postgres
+          cargo test --locked -p dagron-step-sql --features mysql,postgres,export
+          cargo test --locked -p dagron-step-csv -p dagron-files -p dagron-step-http -p dagron-step-fetch -p dagron-step-connector --features dagron-step-http/object-store,dagron-step-http/compression,dagron-step-fetch/object-store,dagron-step-connector/object-store,dagron-step-csv/object-store,dagron-step-csv/parquet,dagron-step-csv/compression
+          # And lean, as the crates default: local outputs only, the build the
+          # extract steps start from, with the halves of tests that need no
+          # object store.
+          cargo test --locked -p dagron-files -p dagron-step-http -p dagron-step-fetch -p dagron-step-connector
           # The Kubernetes pod executor — see the clippy note. It compiles
           # without a cluster, so the manifest-shaping and label tests run here
           # even though nothing connects to an apiserver.
@@ -202,7 +227,13 @@ jobs:
           # from. A dependency could raise the effective MSRV for a published
           # image without any required job going red.
           cargo check --locked -p dagron-step-spark --features k8s
-          cargo check --locked -p dagron-step-sql --features mysql,postgres
+          cargo check --locked -p dagron-step-sql --features mysql,postgres,export
+          cargo check --locked -p dagron-step-csv -p dagron-files -p dagron-step-http -p dagron-step-fetch -p dagron-step-connector --features dagron-step-http/object-store,dagron-step-http/compression,dagron-step-fetch/object-store,dagron-step-connector/object-store,dagron-step-csv/object-store,dagron-step-csv/parquet,dagron-step-csv/compression
+          # dagron-files alone, lean: the build the extract steps start from,
+          # and the HTTP step lean (local outputs only), as its crate defaults.
+          cargo check --locked -p dagron-files
+          cargo check --locked -p dagron-step-http
+          cargo check --locked -p dagron-step-fetch -p dagron-step-connector
           cargo check --locked -p dagron-executor --features kubernetes,dagron-core/sqlite
           # The engine and dagron-api as their images are built, for the reason
           # the step crates are above: the object-store and OpenTelemetry trees

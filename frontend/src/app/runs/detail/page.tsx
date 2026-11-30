@@ -10,25 +10,25 @@ import TaskPanel from "@/components/dag/TaskPanel";
 import RunLogsView from "@/components/logview/RunLogsView";
 import JobsGrid from "@/components/ci/JobsGrid";
 import WorkflowArtifacts from "@/components/ci/WorkflowArtifacts";
+import { TaskPlanGraph } from "@/components/tf/PlanGraph";
+import StateLocks from "@/components/tf/StateLocks";
 import LiveToggle from "@/components/LiveToggle";
 import RerunDialog from "@/components/RerunDialog";
 import RerunMenu from "@/components/RerunMenu";
+import TaskActions from "@/components/TaskActions";
 import TriggerBadge from "@/components/TriggerBadge";
+import TriggerSummary from "@/components/TriggerSummary";
 import { clearTriage, setTriage } from "@/lib/dagron-api";
 import { useToast } from "@/components/Toasts";
 import {
-  approveTask,
   archiveRun,
   cancelRun,
-  clearTask,
   getMe,
   getRun,
   getRunGraph,
   listRuns,
   listWorkflows,
-  rejectTask,
   rerunRun,
-  retryTask,
 } from "@/lib/dagron-api";
 import { subscribeRun } from "@/lib/dagron-stream";
 import { runColor, runDuration, runReads, runWaits, statusColor, waitingOn } from "@/lib/adapter";
@@ -55,7 +55,6 @@ const VIEW_TITLES: Record<View, string> = {
 };
 
 const TERMINAL = new Set(["succeeded", "failed", "cancelled"]);
-const CLEARABLE = new Set(["succeeded", "failed", "skipped", "cancelled"]);
 
 /// Query keys the log filter owns. Listed once so the URL writer can clear the
 /// whole set before re-writing it — otherwise a param dropped from the filter
@@ -80,6 +79,9 @@ function RunPageInner() {
   const id = useRouteId();
   const toast = useToast();
   const [run, setRun] = useState<RunDetail | null>(null);
+  // The route id the run in state was loaded for: moving from one run to
+  // another leaves the last one in state until the new one loads.
+  const [runOf, setRunOf] = useState<string | null>(null);
   const [graph, setGraph] = useState<GraphResponse | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [live] = useLiveUpdates();
@@ -129,6 +131,7 @@ function RunPageInner() {
         .then(([r, g]) => {
           if (gen !== reqGen.current) return;
           setRun(r);
+          setRunOf(id);
           setGraph(g);
           // Auto-open the deep-linked task (?task=<name or id>) or the first
           // task, once on initial load — don't reopen after the user closes it.
@@ -307,11 +310,6 @@ function RunPageInner() {
     if (!confirm("Rerun from failure? Failed/cancelled tasks re-run; succeeded tasks are kept.")) return;
     void act(() => rerunRun(id), "Rerunning from failure");
   };
-  const onRetry = (tid: string) => void act(() => retryTask(id, tid), "Task retrying");
-  const onClear = (tid: string, name: string) => {
-    if (!confirm(`Clear "${name}" and re-run it plus everything downstream of it?`)) return;
-    void act(() => clearTask(id, tid), "Task cleared — downstream re-running");
-  };
   // Archiving is archive-*then-purge*: the run leaves the hot store the moment
   // its document is durably in the sink. So the confirm says where the run
   // goes, not just that something will happen — and on success we navigate,
@@ -337,15 +335,11 @@ function RunPageInner() {
         setBusy(false);
       });
   };
-  const onApprove = (tid: string) => void act(() => approveTask(id, tid), "Gate approved");
-  const onReject = (tid: string) => {
-    if (!confirm("Reject this approval gate? The task fails and dependents skip.")) return;
-    void act(() => rejectTask(id, tid), "Gate rejected");
-  };
 
   // The open task's row from the run detail: the park reason and scheduling
   // facts the logs endpoint doesn't carry (a parked task has no logs at all).
   const selectedTask = selected ? run?.tasks.find((t) => t.id === selected) : undefined;
+  const selectedNode = selected ? graph?.nodes.find((n) => n.id === selected) : undefined;
 
   // The grid is offered where it says more than the graph: a job ran as
   // several instances, or the run is CI's, whose tasks are jobs.
@@ -404,35 +398,7 @@ function RunPageInner() {
           </span>
         )}
         {run && <TriggerBadge kind={run.trigger_kind} />}
-        {/* What the run's record says it is for: the repository, the pull
-            request or ref, and the commit, where a CI service submitted it;
-            what it came from, or who asked, where it names no repository.
-            Text, never a link: it is the submitter's word about another
-            system. */}
-        {run?.trigger && (
-          <span
-            className="mono"
-            style={{ fontSize: 12, color: "var(--muted)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", minWidth: 0 }}
-            title={[
-              run.trigger.repo && `${run.trigger.forge_host ? `${run.trigger.forge_host}/` : ""}${run.trigger.repo}`,
-              run.trigger.ref,
-              run.trigger.sha,
-              run.trigger.source && `from ${run.trigger.source}`,
-              run.trigger.actor && `by ${run.trigger.actor}`,
-              `submitted by ${run.trigger.principal}`,
-            ]
-              .filter(Boolean)
-              .join("\n")}
-          >
-            {[
-              run.trigger.repo ?? run.trigger.source ?? (run.trigger.actor && `by ${run.trigger.actor}`),
-              run.trigger.pr != null ? `#${run.trigger.pr}` : run.trigger.ref?.replace(/^refs\/(heads|tags)\//, ""),
-              run.trigger.sha?.slice(0, 10),
-            ]
-              .filter(Boolean)
-              .join(" · ")}
-          </span>
-        )}
+        {run?.trigger && <TriggerSummary trigger={run.trigger} />}
         {/* This console's own pages for it: the repository's branches and
             pull requests, and the event's other pipelines. */}
         {repo && (
@@ -481,6 +447,20 @@ function RunPageInner() {
             </button>
           ))}
         </div>
+        {/* A CI run's job logs, full page: the drawer beside the graph is
+            too narrow to read a build log in, or to get around one. */}
+        {showJobs && (
+          <Link
+            href={`/runs/job/?id=${encodeURIComponent(id)}${
+              selectedNode ? `&task=${encodeURIComponent(selectedNode.name)}` : ""
+            }`}
+            className="dy-pill"
+            title="Each job's log full page, by step, with find and links to lines"
+            style={{ whiteSpace: "nowrap" }}
+          >
+            ⤢ Job logs
+          </Link>
+        )}
         {runActive && (
           <button onClick={onCancel} disabled={busy} className="dy-btn dy-btn-danger">
             Cancel run
@@ -529,6 +509,10 @@ function RunPageInner() {
       {error && <p style={{ color: "var(--red)", padding: "8px 24px" }}>{error}</p>}
 
       <WorkflowArtifacts runId={id} status={run?.status} />
+      {/* A lock is paired with this run's repository and ref: only once the
+          run in state is this route's. */}
+      {run?.status === "failed" && runOf === id && <StateLocks runId={id} trigger={run.trigger} />}
+      {selectedNode && <TaskPlanGraph runId={id} task={selectedNode.name} />}
 
       <div style={{ flex: 1, minHeight: 0, display: "flex" }}>
         <div style={{ flex: 1, minHeight: 0 }}>
@@ -580,33 +564,7 @@ function RunPageInner() {
           filter={filter}
           onFilterChange={setFilter}
           actions={(logs) => (
-            <>
-              {logs.status === "awaiting_approval" && (
-                <>
-                  <button onClick={() => onApprove(logs.task_id)} disabled={busy} className="dy-btn dy-btn-primary">
-                    ✓ Approve
-                  </button>
-                  <button onClick={() => onReject(logs.task_id)} disabled={busy} className="dy-btn dy-btn-danger">
-                    ✕ Reject
-                  </button>
-                </>
-              )}
-              {(logs.status === "failed" || logs.status === "cancelled") && (
-                <button onClick={() => onRetry(logs.task_id)} disabled={busy} className="dy-btn dy-btn-primary">
-                  Retry task
-                </button>
-              )}
-              {CLEARABLE.has(logs.status) && (
-                <button
-                  onClick={() => onClear(logs.task_id, logs.name)}
-                  disabled={busy}
-                  className="dy-btn"
-                  title="Reset this task and everything downstream of it, then re-run"
-                >
-                  ↺ Clear + downstream
-                </button>
-              )}
-            </>
+            <TaskActions runId={id} task={logs} disabled={busy} onDone={refetch} onError={setError} />
           )}
         />
       </div>

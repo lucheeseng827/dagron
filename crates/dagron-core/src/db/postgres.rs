@@ -43,6 +43,14 @@ use crate::{
 use crate::models::TaskAttempt;
 use super::Woken;
 
+// Conversations, their inbox and their step journal (`crate::conversation`).
+mod conversation;
+pub use conversation::*;
+
+// The agents registry, and the runs a conversation starts (`crate::agent`).
+mod agent;
+pub use agent::*;
+
 /// NOTIFY channel the reconcile loop listens on for early wakeups.
 const EVENT_CHANNEL: &str = "task_events";
 
@@ -359,7 +367,7 @@ pub async fn invalid_indexes(pool: &Pool) -> Result<Vec<String>> {
 /// in a single transaction, then NOTIFYs so any idle scheduler wakes to advance
 /// the root tasks. Returns the new run_id.
 pub async fn create_run(pool: &Pool, dag: &DagGraph, yaml_spec: &str) -> Result<String> {
-    create_run_inner(pool, dag, yaml_spec, None, None, None, None, None).await
+    create_run_inner(pool, dag, yaml_spec, None, None, None, None, None, None).await
 }
 
 /// [`create_run`] that records what started the run (`run_triggers`), in the
@@ -371,7 +379,7 @@ pub async fn create_run_triggered(
     yaml_spec: &str,
     trigger: &crate::models::RunTrigger,
 ) -> Result<String> {
-    create_run_inner(pool, dag, yaml_spec, None, None, None, Some(trigger), None).await
+    create_run_inner(pool, dag, yaml_spec, None, None, None, Some(trigger), None, None).await
 }
 
 /// [`create_run_triggered`] for a run a gateway's caller submitted: who that
@@ -383,7 +391,7 @@ pub async fn create_run_triggered_by(
     triggered_by: &str,
     trigger: &crate::models::RunTrigger,
 ) -> Result<String> {
-    create_run_inner(pool, dag, yaml_spec, None, None, Some(triggered_by), Some(trigger), None).await
+    create_run_inner(pool, dag, yaml_spec, None, None, Some(triggered_by), Some(trigger), None, None).await
 }
 
 /// [`create_run_triggered_by`] for a submit made under an
@@ -416,7 +424,7 @@ pub async fn create_run_claimed(
     trigger: Option<&crate::models::RunTrigger>,
     claim: &super::IdempotencyClaim<'_>,
 ) -> Result<Option<String>> {
-    match create_run_inner(pool, dag, yaml_spec, None, None, triggered_by, trigger, Some(claim)).await {
+    match create_run_inner(pool, dag, yaml_spec, None, None, triggered_by, trigger, Some(claim), None).await {
         Ok(run_id) => Ok(Some(run_id)),
         Err(e) if e.is::<super::IdempotencyClaimLost>() => Ok(None),
         Err(e) => Err(e),
@@ -438,7 +446,7 @@ pub async fn create_run_with_offset(
     position: &str,
     trigger: Option<&crate::models::RunTrigger>,
 ) -> Result<String> {
-    create_run_inner(pool, dag, yaml_spec, Some((source_name, position)), None, None, trigger, None).await
+    create_run_inner(pool, dag, yaml_spec, Some((source_name, position)), None, None, trigger, None, None).await
 }
 
 /// [`create_run`] that deletes the dead letter `dead_letter_id` **in the same
@@ -461,19 +469,45 @@ pub async fn create_run_from_dead_letter(
     dead_letter_id: &str,
     trigger: Option<&crate::models::RunTrigger>,
 ) -> Result<Option<String>> {
-    match create_run_inner(pool, dag, yaml_spec, None, Some(dead_letter_id), None, trigger, None).await {
+    match create_run_inner(pool, dag, yaml_spec, None, Some(dead_letter_id), None, trigger, None, None).await {
         Ok(run_id) => Ok(Some(run_id)),
         Err(e) if e.is::<super::DeadLetterGone>() => Ok(None),
         Err(e) => Err(e),
     }
 }
 
+/// [`create_run_triggered`] for a schedule's fire: the schedule moves past the
+/// slot (`fire`) in the run's own transaction, and the run is stamped with
+/// the schedule. The run and the advance commit together or not at all, so an
+/// engine stopped between them cannot leave the slot due with its run made.
+/// `Ok(None)` when the slot is no longer due at `fire.due_at` (fired already,
+/// or the schedule changed since it was read): then nothing is created.
+///
+/// A run refused (its workflow's cap, any error) rolls the advance back with
+/// it; the caller then moves the schedule on by itself, as it does for a
+/// skipped fire.
+#[cfg(feature = "ops")]
+pub async fn create_run_for_schedule(
+    pool: &Pool,
+    dag: &DagGraph,
+    yaml_spec: &str,
+    trigger: &crate::models::RunTrigger,
+    fire: &super::ScheduleFire<'_>,
+) -> Result<Option<String>> {
+    match create_run_inner(pool, dag, yaml_spec, None, None, None, Some(trigger), None, Some(fire)).await {
+        Ok(run_id) => Ok(Some(run_id)),
+        Err(e) if e.is::<super::ScheduleSlotGone>() => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// The run writer behind [`create_run`], [`create_run_with_offset`],
-/// `create_run_from_dead_letter` and [`create_run_claimed`]. Besides the run,
-/// `offset` commits a source cursor, `dead_letter` deletes that dead letter
-/// first, as the claim, `trigger` records what started the run, and `claim`
-/// resolves the caller's `Idempotency-Key` to the run, all in the one
-/// transaction.
+/// `create_run_from_dead_letter`, [`create_run_claimed`] and
+/// `create_run_for_schedule`. Besides the run, `offset` commits a source
+/// cursor, `dead_letter` deletes that dead letter first, as the claim,
+/// `trigger` records what started the run, `claim` resolves the caller's
+/// `Idempotency-Key` to the run, and `schedule` moves a schedule past the slot
+/// it fires, as the claim, all in the one transaction.
 #[allow(clippy::too_many_arguments)]
 async fn create_run_inner(
     pool: &Pool,
@@ -484,6 +518,7 @@ async fn create_run_inner(
     triggered_by: Option<&str>,
     trigger: Option<&crate::models::RunTrigger>,
     claim: Option<&super::IdempotencyClaim<'_>>,
+    schedule: Option<&super::ScheduleFire<'_>>,
 ) -> Result<String> {
     // A run that is not trusted is confined (`crate::confine`). What such a
     // run may not use is refused here, where every run is made, before
@@ -568,6 +603,28 @@ async fn create_run_inner(
         }
     }
 
+    // A schedule's fire (`create_run_for_schedule`): the schedule moves past
+    // the slot as the transaction's first statement, and only if the slot is
+    // still the one the sweep read. The row stays locked to commit, so a second
+    // fire of it waits here and then finds the slot moved; a refusal below
+    // rolls the move back with the run.
+    if let Some(fire) = schedule {
+        let moved = sqlx::query(
+            "UPDATE schedules SET next_fire_at = $3, last_fired_at = $4, updated_at = $4
+              WHERE id = $1 AND next_fire_at = $2",
+        )
+        .bind(fire.id)
+        .bind(fire.due_at)
+        .bind(fire.next_fire_at)
+        .bind(fire.fired_at)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if moved == 0 {
+            return Err(anyhow::Error::new(super::ScheduleSlotGone));
+        }
+    }
+
     // Per-workflow concurrency cap (#21): refuse to start a run if this workflow
     // (by name) already has `max_active_runs` runs in flight. The count filters
     // the small set of `running` runs and PK-joins their definitions.
@@ -634,6 +691,12 @@ async fn create_run_inner(
             }
         }
     }
+    // Its team's cap on runs in flight (SCALE_ROADMAP 1.5), where the door
+    // that admitted it gave one: of the team it is written with, which for a
+    // confined run is the default team, its own withheld above.
+    if let Some(cap) = dag.team_cap() {
+        hold_to_team_cap(&mut tx, dag.spec.team(), cap).await?;
+    }
     // And the installation's own cap on the runs running at once, where it
     // has one: over it, the run waits as it would for its workflow's. It
     // waits behind the runs that wait already, so a place a run's end frees
@@ -675,8 +738,8 @@ async fn create_run_inner(
         "INSERT INTO workflow_runs
            (id, definition_id, status, created_at, deadline_at, alert_deadline_at, result_from, environment,
             clock_confidence, clock_offset_ms, clock_source, concurrency_key, triggered_by, parameters,
-            start_pending_at, queued_at)
-         VALUES ($1, $2, 'running', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+            start_pending_at, queued_at, team)
+         VALUES ($1, $2, 'running', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
     )
     .bind(&run_id)
     .bind(&def_id)
@@ -693,8 +756,19 @@ async fn create_run_inner(
     .bind(&parameters)
     .bind(start_pending_at)
     .bind(waits.then_some(&now))
+    // The team it is counted against (migration 109).
+    .bind(dag.spec.team())
     .execute(&mut *tx)
     .await?;
+
+    // The schedule it was fired by, counted by its `stopStrategy`.
+    if let Some(fire) = schedule {
+        sqlx::query("UPDATE workflow_runs SET schedule_id = $1 WHERE id = $2")
+            .bind(fire.id)
+            .bind(&run_id)
+            .execute(&mut *tx)
+            .await?;
+    }
 
     // What started the run (migrations 072, 077), with it or not at all.
     if let Some(t) = trigger {
@@ -1917,6 +1991,45 @@ pub async fn mark_task_succeeded_cached(
     mark_task_succeeded_inner(pool, task_id, worker_id, fence, output, true).await
 }
 
+/// A task a cancel asked to stop whose work then succeeded by itself, just
+/// settled `cancelled` ([`settle_stopping`]): its output is kept, with
+/// [`super::COMPLETED_BEFORE_STOP`] after it, the same note is a line of its
+/// log, and its run's output where the run has none. What it did is done, and
+/// is said; it is not run again, and its dependents stay called off.
+async fn note_completed_before_stop(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    task_id: &str,
+    output: Option<&str>,
+) -> Result<()> {
+    let note = super::COMPLETED_BEFORE_STOP;
+    // What the work printed, or, where it printed nothing, what the row
+    // already says (a gang's cancel says why): the note after either.
+    let kept = output
+        .map(str::trim_end)
+        .filter(|o| !o.is_empty())
+        .map(|output| format!("{output}\n{note}"));
+    let run_id: String = sqlx::query_scalar(
+        "UPDATE task_runs
+         SET output = COALESCE($1, CASE WHEN COALESCE(output, '') = '' THEN $4
+                                          ELSE output || $5 END),
+             log = COALESCE(log, '') || $2
+         WHERE id = $3 RETURNING run_id",
+    )
+    .bind(&kept)
+    .bind(format!("{note}\n"))
+    .bind(task_id)
+    .bind(note)
+    .bind(format!("\n{note}"))
+    .fetch_one(&mut **tx)
+    .await?;
+    sqlx::query("UPDATE workflow_runs SET output = COALESCE(output, $2) WHERE id = $1")
+        .bind(&run_id)
+        .bind(note)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 async fn mark_task_succeeded_inner(
     pool: &Pool,
     task_id: &str,
@@ -1945,8 +2058,10 @@ async fn mark_task_succeeded_inner(
     .await?;
 
     let Some(updated) = updated else {
-        // Asked to stop, and over by itself first: cancelled, not succeeded.
+        // Asked to stop, and over by itself first: cancelled, not succeeded,
+        // and saying what it did.
         if settle_stopping(&mut tx, task_id, worker_id, fence, &now).await? {
+            note_completed_before_stop(&mut tx, task_id, output.as_deref()).await?;
             tx.commit().await?;
             tracing::info!(task_id, "the task ended after it was asked to stop: cancelled");
             return Ok(false);
@@ -2047,8 +2162,41 @@ pub async fn mark_task_failed(
     fence: i64,
     error: Option<String>,
 ) -> Result<bool> {
-    let now = chrono::Utc::now().to_rfc3339();
     let mut tx = pool.begin().await?;
+    let failed = fail_in(&mut tx, task_id, worker_id, fence, error).await?;
+    tx.commit().await?;
+    Ok(failed)
+}
+
+/// As [`mark_task_failed`], for a task failed outside an engine's own
+/// completion (dagron-api refusing a remote runner's job): its end is queued
+/// to be counted ([`queue_finish`]) in the fail's own transaction, so neither
+/// lands without the other.
+pub async fn mark_task_failed_counted(
+    pool: &Pool,
+    task_id: &str,
+    worker_id: &str,
+    fence: i64,
+    error: Option<String>,
+) -> Result<bool> {
+    let mut tx = pool.begin().await?;
+    let failed = fail_in(&mut tx, task_id, worker_id, fence, error).await?;
+    if failed {
+        queue_finish(&mut *tx, task_id, false).await?;
+    }
+    tx.commit().await?;
+    Ok(failed)
+}
+
+/// [`mark_task_failed`]'s writes, in the caller's transaction.
+async fn fail_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    task_id: &str,
+    worker_id: &str,
+    fence: i64,
+    error: Option<String>,
+) -> Result<bool> {
+    let now = chrono::Utc::now().to_rfc3339();
 
     let updated = sqlx::query(
         "UPDATE task_runs
@@ -2061,17 +2209,15 @@ pub async fn mark_task_failed(
     .bind(task_id)
     .bind(worker_id)
     .bind(fence)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
 
     let Some(updated) = updated else {
         // Asked to stop, and over by itself first: cancelled, not failed.
-        if settle_stopping(&mut tx, task_id, worker_id, fence, &now).await? {
-            tx.commit().await?;
+        if settle_stopping(tx, task_id, worker_id, fence, &now).await? {
             tracing::info!(task_id, "the task ended after it was asked to stop: cancelled");
             return Ok(false);
         }
-        tx.commit().await?;
         tracing::warn!(task_id, "stale failure ignored — task already reclaimed");
         return Ok(false);
     };
@@ -2088,11 +2234,10 @@ pub async fn mark_task_failed(
          ) AND status = 'pending'",
     )
     .bind(task_id)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
 
-    notify(&mut *tx, &run_id).await?;
-    tx.commit().await?;
+    notify(&mut **tx, &run_id).await?;
     Ok(true)
 }
 
@@ -3240,6 +3385,9 @@ pub async fn resolve_approval(
         tx.commit().await?;
         return Ok(false);
     }
+    // Counted by an engine's `finishes` sweep, whoever resolved it: a person
+    // through dagron-api, or the engine's own timeout sweep.
+    queue_finish(&mut *tx, task_id, approve).await?;
     sqlx::query(
         "UPDATE task_runs SET remaining_deps = remaining_deps - 1
          WHERE id IN (
@@ -3262,7 +3410,9 @@ pub async fn resolve_approval(
 /// every tick in every build.
 pub async fn resolve_expired_approvals(pool: &Pool) -> Result<Vec<(String, bool, String)>> {
     let now = chrono::Utc::now();
-    let candidates: Vec<(String, String, Option<String>, i64, Option<String>)> = sqlx::query_as(
+    // id, run_id, scheduled_at, approval_timeout_secs, approval_on_timeout
+    type Candidate = (String, String, Option<String>, i64, Option<String>);
+    let candidates: Vec<Candidate> = sqlx::query_as(
         "SELECT id, run_id, scheduled_at, approval_timeout_secs, approval_on_timeout
          FROM task_runs
          WHERE status = 'awaiting_approval' AND approval_timeout_secs IS NOT NULL",
@@ -3560,6 +3710,43 @@ pub(crate) const PARKED_SUBWORKFLOWS: &str =
            AND c.status IN ('succeeded', 'failed', 'cancelled')
          LIMIT $1";
 
+/// [`PARKED_SUBWORKFLOWS`] for the triggers parked on the runs named, by
+/// `task_runs.sub_run_id`'s index (migrations_pg/041) rather than a pass over
+/// every parked trigger: what [`reconcile_subworkflows_of`] reads.
+const PARKED_SUBWORKFLOWS_OF: &str =
+    "SELECT t.id, t.run_id, t.sub_run_id, c.status, c.output
+         FROM task_runs t JOIN workflow_runs c ON c.id = t.sub_run_id
+         WHERE t.sub_run_id = ANY($1) AND t.status = 'running'
+           AND c.status IN ('succeeded', 'failed', 'cancelled')";
+
+/// Resolve, at once, the triggers parked on `child_runs`, runs a reconcile
+/// tick has just seen end: what [`reconcile_subworkflows`] would do for them
+/// when its interval next came round.
+///
+/// The sweep runs on `SWEEP_INTERVAL_MS` (500 ms by default, and in the
+/// low-latency profile), so a child that ended waited up to that long for its
+/// parent to notice, and a `repeat:` loop paid it once a turn. The runs a
+/// tick ended are the only ones whose triggers can have become resolvable,
+/// so they are asked about by key, the way [`reap_woken`] finalizes the runs
+/// a tick was told of. The sweep stays the net under it, for a run that
+/// ended where no tick saw it (a cancel, a peer's reap). The resolution is
+/// the sweep's own, under the same parked-shape guards, so a peer resolving
+/// the same trigger at once lands it once.
+pub async fn reconcile_subworkflows_of(
+    pool: &Pool,
+    child_runs: &[String],
+) -> Result<super::Settled> {
+    if child_runs.is_empty() {
+        return Ok(super::Settled::default());
+    }
+    let parked: Vec<(String, String, String, String, Option<String>)> =
+        sqlx::query_as(PARKED_SUBWORKFLOWS_OF)
+            .bind(child_runs)
+            .fetch_all(pool)
+            .await?;
+    resolve_parked_subworkflows(pool, parked).await
+}
+
 /// Sweep parked sub-workflow tasks (#23): for each `running` task holding a
 /// `sub_run_id`, if its child run is terminal, decide what happens to the
 /// trigger.
@@ -3593,8 +3780,20 @@ pub async fn reconcile_subworkflows(pool: &Pool) -> Result<super::Pass<(String, 
             .fetch_all(pool)
             .await?;
     let full = parked.len() as i64 >= super::SWEEP_BATCH;
+    Ok(super::Pass {
+        done: resolve_parked_subworkflows(pool, parked).await?.done,
+        full,
+    })
+}
 
-    let mut resolved = Vec::new();
+/// Decide and resolve each parked trigger read, each
+/// `(task_id, run_id, child_run_id, child_status, child_output)`: the body
+/// of [`reconcile_subworkflows`] and [`reconcile_subworkflows_of`] alike.
+async fn resolve_parked_subworkflows(
+    pool: &Pool,
+    parked: Vec<(String, String, String, String, Option<String>)>,
+) -> Result<super::Settled> {
+    let (mut resolved, mut again) = (Vec::new(), 0);
     for (task_id, run_id, child_run_id, child_status, child_output) in parked {
         let succeeded = match child_status.as_str() {
             "succeeded" => true,
@@ -3639,6 +3838,7 @@ pub async fn reconcile_subworkflows(pool: &Pool) -> Result<super::Pass<(String, 
                                 // later — the next turn should start now, not
                                 // after a wait the conversation pays every turn.
                                 notify(pool, &run_id).await?;
+                                again += 1;
                             }
                             continue;
                         }
@@ -3677,9 +3877,9 @@ pub async fn reconcile_subworkflows(pool: &Pool) -> Result<super::Pass<(String, 
             resolved.push((task_id, succeeded));
         }
     }
-    Ok(super::Pass {
+    Ok(super::Settled {
         done: resolved,
-        full,
+        again,
     })
 }
 
@@ -5764,7 +5964,7 @@ pub async fn retry_task_from_ui_by(pool: &Pool, task_id: &str, who: Option<&str>
              attempt_base = attempt_base
                  + CASE WHEN attempt = 0 AND is_approval = 1 AND status IN ('succeeded', 'failed')
                         THEN 1 ELSE 0 END,
-             sub_run_id = NULL, wake_at = NULL, wait_url = NULL,
+             sub_run_id = NULL, wake_at = NULL, wait_url = NULL, agent_conversation = NULL,
              wait_dataset = NULL, wait_dataset_cursor = NULL,
              decided_by = NULL, decision_comment = NULL, cache_hit = FALSE,
              reset_by = $2,
@@ -5923,7 +6123,7 @@ pub async fn rerun_from_failed_in(
              external_epoch = external_epoch + 1,
              -- What parked the row last time, and who decided it, as a whole
              -- rerun's reset has them go (see the clear's).
-             sub_run_id = NULL, wake_at = NULL, wait_url = NULL,
+             sub_run_id = NULL, wake_at = NULL, wait_url = NULL, agent_conversation = NULL,
              wait_dataset = NULL, wait_dataset_cursor = NULL,
              decided_by = NULL, decision_comment = NULL, cache_hit = FALSE,
              reset_by = $3,
@@ -6056,7 +6256,7 @@ pub async fn rerun_all_in(
              external_deadline_at = NULL, next_poll_at = NULL,
              external_epoch = external_epoch + 1,
              fault_class = NULL, fault_detail = NULL, fault_confidence = NULL,
-             sub_run_id = NULL, wake_at = NULL, wait_url = NULL,
+             sub_run_id = NULL, wake_at = NULL, wait_url = NULL, agent_conversation = NULL,
              wait_dataset = NULL, wait_dataset_cursor = NULL,
              decided_by = NULL, decision_comment = NULL, cache_hit = FALSE,
              reset_by = $3
@@ -6192,7 +6392,7 @@ pub async fn clear_task_with_downstream_by(
              -- row is parked again, and a gate asks again, from nothing. Left,
              -- a sweep could resolve the row from its last child run or its
              -- last deadline between its claim and its park.
-             sub_run_id = NULL, wake_at = NULL, wait_url = NULL,
+             sub_run_id = NULL, wake_at = NULL, wait_url = NULL, agent_conversation = NULL,
              wait_dataset = NULL, wait_dataset_cursor = NULL,
              decided_by = NULL, decision_comment = NULL, cache_hit = FALSE,
              reset_by = $4
@@ -6276,32 +6476,56 @@ pub async fn claim_due_schedules(pool: &Pool, now: &str) -> Result<Vec<crate::mo
     Ok(rows)
 }
 
-/// Advance a schedule after firing: set the next fire time + last-fired stamp.
+/// Advance a schedule past the slot `due_at` when its fire made no run (the
+/// run was refused, or could not be made): set the next fire time and the
+/// last-fired stamp. Only while the schedule is still at `due_at`: a schedule
+/// another fire moved on since is left where it is, rather than moved back to
+/// a slot already fired. Returns whether it moved.
 #[cfg(feature = "ops")]
-pub async fn advance_schedule(pool: &Pool, id: &str, next_fire_at: &str, fired_at: &str) -> Result<()> {
-    sqlx::query(
-        "UPDATE schedules SET next_fire_at = $2, last_fired_at = $3, updated_at = $3 WHERE id = $1",
+pub async fn advance_schedule(
+    pool: &Pool,
+    id: &str,
+    due_at: &str,
+    next_fire_at: &str,
+    fired_at: &str,
+) -> Result<bool> {
+    let moved = sqlx::query(
+        "UPDATE schedules SET next_fire_at = $3, last_fired_at = $4, updated_at = $4
+          WHERE id = $1 AND next_fire_at = $2",
     )
     .bind(id)
+    .bind(due_at)
     .bind(next_fire_at)
     .bind(fired_at)
     .execute(pool)
-    .await?;
-    Ok(())
+    .await?
+    .rows_affected();
+    Ok(moved > 0)
 }
 
 /// Advance only `next_fire_at` (not `last_fired_at`) — used when a `when:` gate
 /// skips a fire: the slot is consumed so the schedule doesn't re-evaluate it,
-/// but `last_fired_at` stays put because nothing actually fired.
+/// but `last_fired_at` stays put because nothing actually fired. Only while
+/// the schedule is still at `due_at`, as [`advance_schedule`].
 #[cfg(feature = "ops")]
-pub async fn advance_schedule_gated(pool: &Pool, id: &str, next_fire_at: &str, now: &str) -> Result<()> {
-    sqlx::query("UPDATE schedules SET next_fire_at = $2, updated_at = $3 WHERE id = $1")
-        .bind(id)
-        .bind(next_fire_at)
-        .bind(now)
-        .execute(pool)
-        .await?;
-    Ok(())
+pub async fn advance_schedule_gated(
+    pool: &Pool,
+    id: &str,
+    due_at: &str,
+    next_fire_at: &str,
+    now: &str,
+) -> Result<bool> {
+    let moved = sqlx::query(
+        "UPDATE schedules SET next_fire_at = $3, updated_at = $4 WHERE id = $1 AND next_fire_at = $2",
+    )
+    .bind(id)
+    .bind(due_at)
+    .bind(next_fire_at)
+    .bind(now)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(moved > 0)
 }
 
 /// Outcome counts for a schedule's runs — `(succeeded, failed, total)` — the
@@ -6646,6 +6870,47 @@ pub async fn count_active_runs(pool: &Pool) -> Result<i64> {
         .await?;
     Ok(n)
 }
+
+/// The runs of a team still `running`: what `MAX_INFLIGHT_RUNS_PER_TEAM`
+/// holds a team's runs to ([`hold_to_team_cap`]). Read among the running
+/// runs, by the indexes of `status` (048, 063).
+const TEAM_RUNS_COUNT: &str =
+    "SELECT COUNT(*) FROM workflow_runs WHERE status = 'running' AND team = $1";
+
+/// Refuse the run being made in `tx`, [`crate::inflight::Refused::TeamRuns`],
+/// where `cap` runs of `team` are in flight already (SCALE_ROADMAP 1.5). The
+/// count is held as a workflow's `max_active_runs` is: under the admission
+/// lock, narrowed to the team and kept to the commit, so the row this
+/// transaction writes is counted by the next submit of the team, and two
+/// cannot each count a place free and both take it. Teams lock apart.
+async fn hold_to_team_cap(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    team: &str,
+    cap: i64,
+) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
+        .bind(RUN_ADMISSION_LOCK)
+        .bind(format!("{TEAM_ADMISSION_SCOPE}{team}"))
+        .execute(&mut **tx)
+        .await?;
+    let active: i64 = sqlx::query_scalar(TEAM_RUNS_COUNT)
+        .bind(team)
+        .fetch_one(&mut **tx)
+        .await?;
+    if active >= cap {
+        return Err(anyhow::Error::new(crate::inflight::Refused::TeamRuns {
+            team: team.to_string(),
+            active,
+            cap,
+        }));
+    }
+    Ok(())
+}
+
+/// What the admission lock's scope for a team begins with: `\u{1f}` begins no
+/// workflow's name, so no team's scope is a workflow's, and none is the
+/// installation's (`\u{1f}installation`).
+const TEAM_ADMISSION_SCOPE: &str = "\u{1f}team\u{1f}";
 
 /// Tasks currently in flight across every active run.
 ///
@@ -8100,44 +8365,39 @@ fn row_to_task(row: &sqlx::postgres::PgRow) -> Result<TaskRun> {
     })
 }
 
-/// List runs newest-first, optionally filtered by status. Joins the definition
-/// for the DAG `name`. Backs `GET /runs` on the management API.
+/// List runs newest-first, optionally filtered by status and by team
+/// (SCALE_ROADMAP 1.5), and within `window`'s bounds (SCALE_ROADMAP 0.2).
+/// Joins the definition for the DAG `name`. Backs `GET /runs` on the
+/// management API.
 #[cfg(feature = "ops")]
 pub async fn list_runs(
     pool: &Pool,
     status: Option<&str>,
+    team: Option<&str>,
     limit: i64,
+    window: &crate::runlist::Window,
 ) -> Result<Vec<crate::models::RunSummary>> {
     use crate::models::RunSummary;
-    let base = "SELECT wr.id AS id, wd.name AS name, wr.status AS status,
-                       wr.created_at AS created_at, wr.finished_at AS finished_at,
-                       wr.stopping_as AS stopping_as,
-                       wr.queued_at AS queued_at, wr.admitted_at AS admitted_at
-                FROM workflow_runs wr
-                JOIN workflow_definitions wd ON wd.id = wr.definition_id";
-    let rows = match status {
-        Some(s) => {
-            // The status is bound as a parameter below (never interpolated), so
-            // this is not injectable; validate against the enum anyway to reject
-            // garbage early and satisfy SQL-injection scanners on the format!.
-            let _: RunStatus = s
-                .parse()
-                .map_err(|_| anyhow::anyhow!("invalid run status filter '{s}'"))?;
-            sqlx::query(&format!(
-                "{base} WHERE wr.status = $1 ORDER BY wr.created_at DESC LIMIT $2"
-            ))
-            .bind(s)
-            .bind(limit)
-            .fetch_all(pool)
-            .await?
-        }
-        None => {
-            sqlx::query(&format!("{base} ORDER BY wr.created_at DESC LIMIT $1"))
-                .bind(limit)
-                .fetch_all(pool)
-                .await?
-        }
-    };
+    if let Some(s) = status {
+        // The status is bound as a parameter below (never interpolated), so
+        // this is not injectable; validate against the enum anyway to reject
+        // garbage early and satisfy SQL-injection scanners on the format!.
+        let _: RunStatus = s
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid run status filter '{s}'"))?;
+    }
+    let sql = list_runs_sql(status.is_some(), team.is_some(), window);
+    let mut read = sqlx::query(&sql.text);
+    if let Some(s) = status {
+        read = read.bind(s);
+    }
+    if let Some(t) = team {
+        read = read.bind(t);
+    }
+    for value in sql.values {
+        read = read.bind(value);
+    }
+    let rows = read.bind(limit).fetch_all(pool).await?;
     let mut out = Vec::with_capacity(rows.len());
     for row in &rows {
         let status: String = row.try_get("status")?;
@@ -8150,9 +8410,61 @@ pub async fn list_runs(
             stopping_as: row.try_get("stopping_as")?,
             queued_at: row.try_get("queued_at")?,
             admitted_at: row.try_get("admitted_at")?,
+            team: row.try_get("team")?,
         });
     }
     Ok(out)
+}
+
+/// [`list_runs`]' read: its text, of one status where `by_status` (bound
+/// first) and of one team where `by_team` (bound next), and the values
+/// `window` binds after them. The page size is bound last.
+#[cfg(feature = "ops")]
+pub(crate) struct ListRunsSql {
+    pub(crate) text: String,
+    pub(crate) values: Vec<String>,
+}
+
+/// [`ListRunsSql`] for a list of one status where `by_status`, of one team
+/// where `by_team`, within `window`. A team is a filter on the rows the
+/// `created_at` index reads, as the status is: no index of its own.
+#[cfg(feature = "ops")]
+pub(crate) fn list_runs_sql(
+    by_status: bool,
+    by_team: bool,
+    window: &crate::runlist::Window,
+) -> ListRunsSql {
+    let mut n = 0;
+    let mut param = || {
+        n += 1;
+        format!("${n}")
+    };
+    let mut conditions = Vec::new();
+    if by_status {
+        conditions.push(format!("wr.status = {}", param()));
+    }
+    if by_team {
+        conditions.push(format!("wr.team = {}", param()));
+    }
+    let (bounds, values) = window.predicates(&mut param);
+    conditions.extend(bounds);
+    let filter = if conditions.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", conditions.join(" AND "))
+    };
+    let text = format!(
+        "SELECT wr.id AS id, wd.name AS name, wr.status AS status,
+                wr.created_at AS created_at, wr.finished_at AS finished_at,
+                wr.stopping_as AS stopping_as,
+                wr.queued_at AS queued_at, wr.admitted_at AS admitted_at,
+                wr.team AS team
+         FROM workflow_runs wr
+         JOIN workflow_definitions wd ON wd.id = wr.definition_id{filter} {} LIMIT {}",
+        crate::runlist::ORDER,
+        param()
+    );
+    ListRunsSql { text, values }
 }
 
 /// Fetch one run by id (or `None`). Backs `GET /runs/:id`.
@@ -8162,7 +8474,7 @@ pub async fn get_run(pool: &Pool, run_id: &str) -> Result<Option<crate::models::
     let row = sqlx::query(
         "SELECT id, definition_id, status, input, output, created_at, finished_at,
                 clock_confidence, clock_offset_ms, clock_source,
-                stopping_as, stop_requested_at, queued_at, admitted_at
+                stopping_as, stop_requested_at, queued_at, admitted_at, team
          FROM workflow_runs WHERE id = $1",
     )
     .bind(run_id)
@@ -8190,6 +8502,7 @@ pub async fn get_run(pool: &Pool, run_id: &str) -> Result<Option<crate::models::
                 stop_requested_at: row.try_get("stop_requested_at").ok().flatten(),
                 queued_at: row.try_get("queued_at").ok().flatten(),
                 admitted_at: row.try_get("admitted_at").ok().flatten(),
+                team: row.try_get("team").ok(),
             }))
         }
     }
@@ -8300,7 +8613,9 @@ pub async fn list_tasks(pool: &Pool, run_id: &str) -> Result<Vec<TaskRun>> {
 /// what the commit should show. A second cancel of a run still stopping
 /// changes nothing and answers with what is still stopping. dagron-api cancels
 /// through this function too, so a cancel from either API is the same one.
-#[cfg(feature = "ops")]
+///
+/// Not behind `ops`: the engine cancels through it in every build, when a
+/// sub-workflow trigger could not park on the child run it had just made.
 pub async fn cancel_run(pool: &Pool, run_id: &str) -> Result<Option<crate::models::Cancelled>> {
     let now = chrono::Utc::now().to_rfc3339();
     let mut tx = pool.begin().await?;
@@ -8622,6 +8937,87 @@ async fn stop_run_tasks(
     run_id: &str,
     now: &str,
 ) -> Result<crate::models::Cancelled> {
+    let (did, children) = stop_own_tasks(tx, run_id, now).await?;
+    stop_child_runs(tx, run_id, children, now).await?;
+    Ok(did)
+}
+
+/// The child runs that `run_id`'s parked sub-workflow triggers wait on.
+async fn parked_children(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    run_id: &str,
+) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT sub_run_id FROM task_runs
+         WHERE run_id = $1 AND status = 'running' AND claimed_by IS NULL
+           AND sub_run_id IS NOT NULL",
+    )
+    .bind(run_id)
+    .fetch_all(&mut **tx)
+    .await?)
+}
+
+/// Stop the child runs a stopped run's sub-workflow triggers were waiting on,
+/// and theirs in turn, in the caller's transaction.
+///
+/// A parked `type: workflow` trigger is cancelled with the rest of its run's
+/// parked tasks, but its child is a run of its own: nothing else would ever
+/// stop it, and the sweep that resolves triggers looks only at running ones,
+/// so the child would run to its end with no one waiting for it. For the
+/// durable agent loop that is a cancelled conversation whose current turn
+/// keeps calling its model.
+///
+/// Each child is stopped as [`cancel_run`] stops a run: its row first, then
+/// its tasks, then ended if nothing of it is still stopping. That is the
+/// order the parent was taken in, so the tree is locked top down. A child
+/// is cancelled whatever its parent is ending as: a parent that missed its
+/// deadline failed, its child did not. A child already over is left alone.
+async fn stop_child_runs(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    parent: &str,
+    children: Vec<String>,
+    now: &str,
+) -> Result<()> {
+    let mut queue: Vec<(String, String)> =
+        children.into_iter().map(|c| (c, parent.to_string())).collect();
+    let mut seen = std::collections::HashSet::new();
+    while let Some((child, parent)) = queue.pop() {
+        if !seen.insert(child.clone()) {
+            continue;
+        }
+        let asked = sqlx::query(
+            "UPDATE workflow_runs
+             SET stopping_as = COALESCE(stopping_as, 'cancelled'),
+                 stop_requested_at = COALESCE(stop_requested_at, $1),
+                 start_pending_at = NULL,
+                 output = COALESCE(output, $3)
+             WHERE id = $2 AND status = 'running'",
+        )
+        .bind(now)
+        .bind(&child)
+        .bind(format!("cancelled with its parent run {parent}"))
+        .execute(&mut **tx)
+        .await?
+        .rows_affected();
+        if asked == 0 {
+            continue;
+        }
+        let (_, grandchildren) = stop_own_tasks(tx, &child, now).await?;
+        finish_stopped_run(tx, &child, now).await?;
+        notify(&mut **tx, &child).await?;
+        queue.extend(grandchildren.into_iter().map(|g| (g, child.clone())));
+    }
+    Ok(())
+}
+
+/// [`stop_run_tasks`] for one run's own tasks; also returns the child runs
+/// its parked sub-workflow triggers waited on, read before they are cancelled.
+async fn stop_own_tasks(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    run_id: &str,
+    now: &str,
+) -> Result<(crate::models::Cancelled, Vec<String>)> {
+    let children = parked_children(tx, run_id).await?;
     let lease = stop_lease();
     let cancelled = sqlx::query(
         "UPDATE task_runs
@@ -8648,7 +9044,7 @@ async fn stop_run_tasks(
     .execute(&mut **tx)
     .await?
     .rows_affected();
-    Ok(crate::models::Cancelled { cancelled, stopping })
+    Ok((crate::models::Cancelled { cancelled, stopping }, children))
 }
 
 /// When the lease given to a task that is asked to stop runs out: a whole
@@ -8761,6 +9157,46 @@ pub async fn settle_stopped_task(
     Ok(settled)
 }
 
+/// A task that was asked to stop, and whose worker could not confirm its work
+/// stopped within the bound it waits for that (the task's grace and
+/// `STOP_CONFIRM_SECS` past it): `cancelled` all the same, so that no
+/// cancel waits for good on a stop nobody can see, and its run ended if it
+/// was the last one stopping. Not called clean: `note` says the stop was not
+/// confirmed and why, as the task's output, and as the run's where the run
+/// says nothing else. Its worker goes on stopping the work in the background.
+/// `false`, and nothing written, for a row that is not such a task under
+/// this claim.
+pub async fn settle_unconfirmed_stop(
+    pool: &Pool,
+    task_id: &str,
+    worker_id: &str,
+    fence: i64,
+    note: &str,
+) -> Result<bool> {
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut tx = pool.begin().await?;
+    // The run's row and the task's are this transaction's once it is settled,
+    // in the order a cancel takes them.
+    if !settle_stopping(&mut tx, task_id, worker_id, fence, &now).await? {
+        tx.commit().await?;
+        return Ok(false);
+    }
+    let run_id: String = sqlx::query_scalar(
+        "UPDATE task_runs SET output = $2 WHERE id = $1 RETURNING run_id",
+    )
+    .bind(task_id)
+    .bind(note)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE workflow_runs SET output = COALESCE(output, $2) WHERE id = $1")
+        .bind(&run_id)
+        .bind(note)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
 /// A task that was asked to stop, and whose worker could not say its work is
 /// gone: left `running` and asked, with a lease that lapses in `retry_secs`,
 /// so that [`claim_teardowns`] takes it and its work is looked for again.
@@ -8856,7 +9292,9 @@ pub async fn tasks_to_stop(
         return Ok(Vec::new());
     }
     let ids: Vec<&str> = held.iter().map(|(id, _)| id.as_str()).collect();
-    let rows: Vec<(String, i64, Option<String>, String, Option<String>)> = sqlx::query_as(
+    // id, version, claimed_by, status, stop_requested_at
+    type Held = (String, i64, Option<String>, String, Option<String>);
+    let rows: Vec<Held> = sqlx::query_as(
         "SELECT id, version, claimed_by, status, stop_requested_at
          FROM task_runs WHERE id = ANY($1)",
     )
@@ -9139,6 +9577,20 @@ fn row_to_json(row: &sqlx::postgres::PgRow) -> serde_json::Value {
     serde_json::Value::Object(obj)
 }
 
+/// [`archivable_runs`]' batch: the oldest runs past the cutoff, by the
+/// predicate migrations_pg/108's index is made on, in its order. A run that
+/// owes a teardown is not one, as [`purge`] would keep it: archived again
+/// each sweep, it would never leave.
+#[cfg(feature = "ops")]
+pub(crate) const ARCHIVABLE_RUNS: &str = "SELECT wr.id FROM workflow_runs wr
+         WHERE wr.status IN ('succeeded','failed','cancelled')
+           AND wr.finished_at IS NOT NULL AND wr.finished_at < $1
+           AND NOT EXISTS (
+             SELECT 1 FROM task_runs owing
+             WHERE owing.run_id = wr.id AND owing.external_handle IS NOT NULL
+           )
+         ORDER BY wr.finished_at LIMIT $2";
+
 /// Terminal runs finished before `cutoff`, each as a self-contained archive
 /// document (`dagron.run-archive.v1`): the run row (+ its definition's
 /// name/spec), every task row, and the run's outbox events. The archive-
@@ -9151,16 +9603,11 @@ pub async fn archivable_runs(
     cutoff: &str,
     limit: i64,
 ) -> Result<Vec<(String, serde_json::Value)>> {
-    let ids: Vec<String> = sqlx::query_scalar(
-        "SELECT id FROM workflow_runs
-         WHERE status IN ('succeeded','failed','cancelled')
-           AND finished_at IS NOT NULL AND finished_at < $1
-         ORDER BY finished_at LIMIT $2",
-    )
-    .bind(cutoff)
-    .bind(limit)
-    .fetch_all(pool)
-    .await?;
+    let ids: Vec<String> = sqlx::query_scalar(ARCHIVABLE_RUNS)
+        .bind(cutoff)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?;
 
     let mut out = Vec::with_capacity(ids.len());
     for id in ids {
@@ -9282,127 +9729,150 @@ pub async fn mark_runs_compacted(
     Ok(stamped)
 }
 
-/// Purge exactly these runs (dependency edges → tasks → run, then orphaned
-/// definitions) in one transaction. Only still-terminal runs are touched, and a
-/// run's children go only when the run itself goes. Outbox rows are left for
-/// the delivery worker (they are archived, not owned, by the GC). Returns the
-/// number of `workflow_runs` removed.
+/// Purge exactly these runs, with their tasks and edges, through [`purge`]:
+/// only the ones still terminal, and owing no remote teardown, go. Outbox
+/// rows are left for the delivery worker (they are archived, not owned, by
+/// the GC).
 #[cfg(feature = "ops")]
-pub async fn purge_runs_by_id(pool: &Pool, run_ids: &[String]) -> Result<u64> {
+pub async fn purge_runs_by_id(pool: &Pool, run_ids: &[String]) -> Result<super::Purged> {
     if run_ids.is_empty() {
-        return Ok(0);
+        return Ok(super::Purged::default());
     }
+    purge(pool, super::Doomed::Ids(run_ids)).await
+}
+
+/// Whether a task of `run_id` still owes a remote teardown: what keeps the
+/// run from [`purge`] until the teardown settles. A run that has finished
+/// takes on no new debt, so the answer can only go from yes to no.
+#[cfg(feature = "ops")]
+pub async fn run_owes_teardown(pool: &Pool, run_id: &str) -> Result<bool> {
+    let owing: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM task_runs WHERE run_id = $1 AND external_handle IS NOT NULL",
+    )
+    .bind(run_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(owing > 0)
+}
+
+/// Delete terminal runs finished before `cutoff` (an RFC-3339 timestamp),
+/// with their tasks and edges, through [`purge`]. Gated behind the
+/// leadership singleton so only one scheduler reclaims at a time.
+#[cfg(feature = "ops")]
+pub async fn gc_old_runs(pool: &Pool, cutoff: &str) -> Result<super::Purged> {
+    purge(pool, super::Doomed::FinishedBefore(cutoff)).await
+}
+
+/// The one deleter of runs (SCALE_ROADMAP 0.5): the runs `doomed` names that
+/// may go, their tasks and the tasks' edges, and then the definitions no run
+/// refers to any more, in one transaction so a partial purge is impossible.
+/// Retention, archive-before-purge and an archive on request all come
+/// through here, so the rule for what may be deleted is written once.
+#[cfg(feature = "ops")]
+async fn purge(pool: &Pool, doomed: super::Doomed<'_>) -> Result<super::Purged> {
     let mut tx = pool.begin().await?;
-    let mut purged = 0u64;
-    for id in run_ids {
-        let terminal: Option<i64> = sqlx::query_scalar(
-            "SELECT 1::bigint FROM workflow_runs
-             WHERE id = $1 AND status IN ('succeeded','failed','cancelled')",
-        )
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if terminal.is_none() {
-            continue;
-        }
-        sqlx::query(
-            "DELETE FROM task_dependencies
-             WHERE dependent_id IN (SELECT id FROM task_runs WHERE run_id = $1)",
-        )
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query("DELETE FROM task_runs WHERE run_id = $1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        purged += sqlx::query("DELETE FROM workflow_runs WHERE id = $1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-    }
-    sqlx::query(
+    let [deps, tasks, runs] = purge_sql(match doomed {
+        super::Doomed::FinishedBefore(_) => FINISHED_BEFORE,
+        super::Doomed::Ids(_) => THESE_IDS,
+    });
+    // Children first to respect the FK edges (dependencies → tasks → run).
+    let dependencies = purge_step(&mut tx, &deps, doomed).await?;
+    let tasks = purge_step(&mut tx, &tasks, doomed).await?;
+    let runs = purge_step(&mut tx, &runs, doomed).await?;
+    let definitions = sqlx::query(
         "DELETE FROM workflow_definitions
          WHERE id NOT IN (SELECT DISTINCT definition_id FROM workflow_runs)",
     )
     .execute(&mut *tx)
-    .await?;
+    .await?
+    .rows_affected();
     tx.commit().await?;
-    Ok(purged)
+    Ok(super::Purged {
+        runs,
+        tasks,
+        dependencies,
+        definitions,
+    })
 }
 
-/// Delete terminal runs finished before `cutoff` (an RFC-3339 timestamp), along
-/// with their task rows, dependency edges, and any now-unreferenced definitions.
-/// Returns the number of `workflow_runs` removed. Single transaction so a partial
-/// purge is impossible. Gated behind the leadership singleton so only one
-/// scheduler reclaims at a time.
+/// One of [`purge`]'s deletes, with `doomed` bound as its `$1`: what it
+/// removed.
 #[cfg(feature = "ops")]
-pub async fn gc_old_runs(pool: &Pool, cutoff: &str) -> Result<u64> {
-    // A run whose tasks still owe a remote teardown is NOT collectable: deleting
-    // it drops the only record of a job still running on someone's cluster, and
-    // turns the visible leak the orphan counter advertises into a silent one.
-    // The debt settles itself once the teardown sweep gives up, so this defers
-    // collection by that window and no longer.
-    const OWES_TEARDOWN: &str = "EXISTS (
+async fn purge_step(
+    conn: &mut sqlx::PgConnection,
+    sql: &str,
+    doomed: super::Doomed<'_>,
+) -> Result<u64> {
+    let step = sqlx::query(sql);
+    let step = match doomed {
+        super::Doomed::FinishedBefore(cutoff) => step.bind(cutoff.to_string()),
+        super::Doomed::Ids(ids) => step.bind(ids.to_vec()),
+    };
+    Ok(step.execute(conn).await?.rows_affected())
+}
+
+/// The runs retention purges: those finished before `$1`, read by the
+/// predicate migrations_pg/108's index is made on.
+#[cfg(feature = "ops")]
+const FINISHED_BEFORE: &str = "wr.finished_at IS NOT NULL AND wr.finished_at < $1";
+
+/// The runs an archive purges: exactly those `$1` names.
+#[cfg(feature = "ops")]
+const THESE_IDS: &str = "wr.id = ANY($1)";
+
+/// A run whose tasks still owe a remote teardown is NOT collectable: deleting
+/// it drops the only record of a job still running on someone's cluster, and
+/// turns the visible leak the orphan counter advertises into a silent one.
+/// The debt settles itself once the teardown sweep gives up, so this defers
+/// collection by that window and no longer. Archived or not, it waits.
+#[cfg(feature = "ops")]
+const OWES_TEARDOWN: &str = "EXISTS (
              SELECT 1 FROM task_runs owing
              WHERE owing.run_id = wr.id AND owing.external_handle IS NOT NULL
          )";
-    let mut tx = pool.begin().await?;
 
-    sqlx::query(
-        &format!(
-        "DELETE FROM task_dependencies
+/// [`gc_old_runs`]' three deletes: the dependencies, the tasks and the runs.
+/// Each reads the runs past the cutoff by the predicate migrations_pg/108's
+/// index is made on.
+#[cfg(all(test, feature = "ops"))]
+pub(crate) fn gc_old_runs_sql() -> [String; 3] {
+    purge_sql(FINISHED_BEFORE)
+}
+
+/// [`purge`]'s three deletes, of the runs `which` picks among the terminal
+/// runs that owe no teardown.
+#[cfg(feature = "ops")]
+fn purge_sql(which: &str) -> [String; 3] {
+    [
+        format!(
+            "DELETE FROM task_dependencies
          WHERE dependent_id IN (
              SELECT tr.id FROM task_runs tr
              JOIN workflow_runs wr ON wr.id = tr.run_id
              WHERE wr.status IN ('succeeded','failed','cancelled')
-               AND wr.finished_at IS NOT NULL AND wr.finished_at < $1
+               AND {which}
                AND NOT {OWES_TEARDOWN}
          )"
-    ))
-    .bind(cutoff)
-    .execute(&mut *tx)
-    .await?;
-
-    sqlx::query(
-        &format!(
-        "DELETE FROM task_runs
+        ),
+        format!(
+            "DELETE FROM task_runs
          WHERE run_id IN (
              SELECT wr.id FROM workflow_runs wr
              WHERE wr.status IN ('succeeded','failed','cancelled')
-               AND wr.finished_at IS NOT NULL AND wr.finished_at < $1
+               AND {which}
                AND NOT {OWES_TEARDOWN}
          )"
-    ))
-    .bind(cutoff)
-    .execute(&mut *tx)
-    .await?;
-
-    let deleted = sqlx::query(
-        &format!(
-        "DELETE FROM workflow_runs
+        ),
+        format!(
+            "DELETE FROM workflow_runs
          WHERE id IN (
              SELECT wr.id FROM workflow_runs wr
              WHERE wr.status IN ('succeeded','failed','cancelled')
-               AND wr.finished_at IS NOT NULL AND wr.finished_at < $1
+               AND {which}
                AND NOT {OWES_TEARDOWN}
          )"
-    ))
-    .bind(cutoff)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-
-    sqlx::query(
-        "DELETE FROM workflow_definitions
-         WHERE id NOT IN (SELECT DISTINCT definition_id FROM workflow_runs)",
-    )
-    .execute(&mut *tx)
-    .await?;
-
-    tx.commit().await?;
-    Ok(deleted)
+        ),
+    ]
 }
 
 // ── Sweep slots ────────────────────────────────────────────────────────────────
@@ -9672,10 +10142,16 @@ impl Waker {
     }
 
     /// Keep the run a notification names: its payload, up to a `:` should
-    /// one ever say more than the run (a run's id holds none).
-    fn heard(&mut self, payload: &str) {
+    /// one ever say more than the run (a run's id holds none). Whether it
+    /// was the engine's at all: a conversation's inbox notifies on the same
+    /// channel for a runner's waiting claim, and no run of the engine's
+    /// changed, so it is no reason to tick.
+    fn heard(&mut self, payload: &str) -> bool {
+        if payload.starts_with(crate::conversation::WAKE_PREFIX) {
+            return false;
+        }
         if self.all {
-            return;
+            return true;
         }
         let run = payload.split(':').next().unwrap_or(payload);
         self.runs.insert(run.to_string());
@@ -9683,6 +10159,7 @@ impl Waker {
             self.runs.clear();
             self.all = true;
         }
+        true
     }
 
     /// Wait for a reason to tick, and return how many notifications were
@@ -9698,31 +10175,36 @@ impl Waker {
         // where `recv` connects again and says nothing. What was sent while
         // there was no connection is gone, and a tick must not take the runs
         // it has heard of for all that changed.
-        tokio::select! {
-            recv = self.listener.try_recv() => match recv {
-                // The first of a burst wakes the wait, and the rest of what
-                // has arrived with it is taken before the caller ticks.
-                Ok(Some(first)) => {
-                    self.heard(first.payload());
-                    Ok(1 + self.take_waiting().await)
-                }
-                // The connection was lost, and is made again by the next
-                // asking. Tick now, and look at everything.
-                Ok(None) => {
-                    self.all = true;
-                    Ok(0)
-                }
-                // A transient listener/connection blip must not stop scheduling:
-                // log and fall back to a timer tick. PgListener auto-reconnects,
-                // and the next tick's queries run against the live pool regardless.
-                Err(err) => {
-                    self.all = true;
-                    tracing::warn!(error = ?err, "listener recv failed; timer fallback for this tick");
-                    tokio::time::sleep(interval).await;
-                    Ok(0)
-                }
-            },
-            _ = tokio::time::sleep(interval) => Ok(0),
+        let until = tokio::time::Instant::now() + interval;
+        loop {
+            tokio::select! {
+                recv = self.listener.try_recv() => match recv {
+                    // The first of a burst wakes the wait, and the rest of what
+                    // has arrived with it is taken before the caller ticks. A
+                    // conversation's notification wakes no tick: wait on.
+                    Ok(Some(first)) => {
+                        if self.heard(first.payload()) {
+                            return Ok(1 + self.take_waiting().await);
+                        }
+                    }
+                    // The connection was lost, and is made again by the next
+                    // asking. Tick now, and look at everything.
+                    Ok(None) => {
+                        self.all = true;
+                        return Ok(0);
+                    }
+                    // A transient listener/connection blip must not stop scheduling:
+                    // log and fall back to a timer tick. PgListener auto-reconnects,
+                    // and the next tick's queries run against the live pool regardless.
+                    Err(err) => {
+                        self.all = true;
+                        tracing::warn!(error = ?err, "listener recv failed; timer fallback for this tick");
+                        tokio::time::sleep(interval).await;
+                        return Ok(0);
+                    }
+                },
+                _ = tokio::time::sleep_until(until) => return Ok(0),
+            }
         }
     }
 
@@ -9738,16 +10220,20 @@ impl Waker {
     /// nothing waiting meets it again, says so, and falls back to the timer.
     /// Either way what was heard is no longer known to be everything.
     async fn take_waiting(&mut self) -> usize {
-        let mut taken = 0;
-        while taken < NOTIFICATIONS_PER_WAIT {
+        // `read` bounds the work, so that a flood of conversations'
+        // notifications ends it too; `taken` counts the engine's own.
+        let (mut read, mut taken) = (0, 0);
+        while read < NOTIFICATIONS_PER_WAIT {
             let next = {
                 let mut recv = std::pin::pin!(self.listener.try_recv());
                 std::future::poll_fn(|cx| Poll::Ready(recv.as_mut().poll(cx))).await
             };
             match next {
                 Poll::Ready(Ok(Some(one))) => {
-                    self.heard(one.payload());
-                    taken += 1;
+                    read += 1;
+                    if self.heard(one.payload()) {
+                        taken += 1;
+                    }
                 }
                 Poll::Ready(Ok(None)) | Poll::Ready(Err(_)) => {
                     self.all = true;
@@ -10451,7 +10937,9 @@ pub enum RunnerResultRecorded {
 /// ([`take_runner_results`]). Kept only while the task is still held under
 /// the session's claim (`holder`) and `fence`; a word on an older claim of
 /// the same task, never applied, is replaced. The run is told, so that an
-/// engine wakes for it.
+/// engine wakes for it. `retryable` is the runner's word on whether a failure
+/// may be tried again ([`crate::runner::Report::retryable`]).
+#[allow(clippy::too_many_arguments)]
 pub async fn record_runner_result(
     pool: &Pool,
     task_id: &str,
@@ -10460,6 +10948,7 @@ pub async fn record_runner_result(
     outcome: crate::runner::Outcome,
     exit_code: Option<i32>,
     output: &str,
+    retryable: bool,
 ) -> Result<RunnerResultRecorded> {
     let now = chrono::Utc::now().to_rfc3339();
     let row: Option<(String, i64)> = sqlx::query_as(
@@ -10469,12 +10958,13 @@ pub async fn record_runner_result(
                AND status = 'running' AND session_id IS NOT NULL
          ), kept AS (
              INSERT INTO runner_results
-                 (task_id, fence, claimed_by, status, exit_code, output, created_at)
-             SELECT id, version, claimed_by, $4, $5, $6, $7 FROM t
+                 (task_id, fence, claimed_by, status, exit_code, output, created_at, retryable)
+             SELECT id, version, claimed_by, $4, $5, $6, $7, $8 FROM t
              ON CONFLICT (task_id) DO UPDATE
                  SET fence = EXCLUDED.fence, claimed_by = EXCLUDED.claimed_by,
                      status = EXCLUDED.status, exit_code = EXCLUDED.exit_code,
                      output = EXCLUDED.output, created_at = EXCLUDED.created_at,
+                     retryable = EXCLUDED.retryable,
                      taken_by = NULL, taken_at = NULL
                  WHERE runner_results.fence < EXCLUDED.fence
              RETURNING task_id
@@ -10488,6 +10978,7 @@ pub async fn record_runner_result(
     .bind(exit_code)
     .bind(output)
     .bind(&now)
+    .bind(retryable)
     .fetch_optional(pool)
     .await?;
     match row {
@@ -10739,6 +11230,7 @@ pub async fn take_runner_results(
         Option<String>,
         Option<i64>,
         Option<String>,
+        bool,
     )> = sqlx::query_as(
         "WITH taken AS (
              UPDATE runner_results SET taken_by = $1, taken_at = $2
@@ -10749,10 +11241,11 @@ pub async fn take_runner_results(
                  LIMIT $4
                  FOR UPDATE SKIP LOCKED
              )
-             RETURNING task_id, fence, claimed_by, status, exit_code, output
+             RETURNING task_id, fence, claimed_by, status, exit_code, output, retryable
          )
          SELECT taken.task_id, taken.fence, taken.claimed_by, taken.status,
-                taken.exit_code, taken.output, t.run_id, t.attempt, t.input
+                taken.exit_code, taken.output, t.run_id, t.attempt, t.input,
+                taken.retryable
          FROM taken LEFT JOIN task_runs t ON t.id = taken.task_id",
     )
     .bind(taker)
@@ -10764,7 +11257,18 @@ pub async fn take_runner_results(
     Ok(rows
         .into_iter()
         .map(
-            |(task_id, fence, claimed_by, outcome, exit_code, output, run_id, attempt, input)| {
+            |(
+                task_id,
+                fence,
+                claimed_by,
+                outcome,
+                exit_code,
+                output,
+                run_id,
+                attempt,
+                input,
+                retryable,
+            )| {
                 crate::models::RunnerResult {
                     task_id,
                     claimed_by,
@@ -10772,6 +11276,7 @@ pub async fn take_runner_results(
                     outcome,
                     exit_code,
                     output,
+                    retryable,
                     run_id,
                     attempt: attempt.unwrap_or(1).saturating_sub(1).max(0),
                     input,
@@ -10799,6 +11304,295 @@ pub async fn drop_runner_results(pool: &Pool, applied: &[(String, i64)]) -> Resu
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// Queue `task_id`'s end, `succeeded` or not, to be counted by an engine
+/// ([`claim_finishes`]). For an end written outside an engine's own
+/// completion: an agent's answer, an approval a person resolves, a job
+/// dagron-api refuses a remote runner. An engine counts what it marks itself,
+/// and queues nothing. In the writer's transaction where it has one, so that
+/// the end and its count are one write.
+pub async fn queue_finish<'e, E>(ex: E, task_id: &str, succeeded: bool) -> Result<()>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    sqlx::query("INSERT INTO task_finishes (task_id, succeeded, created_at) VALUES ($1, $2, $3)")
+        .bind(task_id)
+        .bind(succeeded)
+        .bind(chrono::Utc::now().to_rfc3339())
+        .execute(ex)
+        .await?;
+    Ok(())
+}
+
+/// Record the isolation envelope `task_id` goes out under, at `fence`, after
+/// every floor, in its canonical spelling ([`crate::isolation::IsolationSpec::canonical`]):
+/// what its run's attestation digests. Fenced: `false` where the claim is no
+/// longer `fence`'s, and nothing is written.
+pub async fn record_dispatched_isolation(pool: &Pool, task_id: &str, fence: i64, envelope: &str) -> Result<bool> {
+    let rows = sqlx::query(
+        "UPDATE task_runs SET dispatched_isolation = $1, dispatched_fence = $2
+         WHERE id = $3 AND version = $2 AND status = 'running'",
+    )
+    .bind(envelope)
+    .bind(fence)
+    .bind(task_id)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(rows == 1)
+}
+
+/// The envelope `task_id` went out under ([`record_dispatched_isolation`]) at
+/// the claim it holds or ended under: `None` where that claim went out with
+/// none, though an earlier one of the task's did.
+pub async fn dispatched_isolation(pool: &Pool, task_id: &str) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT dispatched_isolation FROM task_runs WHERE id = $1 AND dispatched_fence = version",
+    )
+    .bind(task_id)
+    .fetch_optional(pool)
+    .await?
+    .flatten())
+}
+
+/// What `run_id`'s attestation is built from, or `None` for a run there is
+/// none of: the run, the spec it was made from (its own definition row), and
+/// its tasks by name, each with the envelope its last claim went out under.
+/// Read in one snapshot, so the run's status and `finished_at` say which end
+/// the tasks read are of.
+pub async fn attestation_material(pool: &Pool, run_id: &str) -> Result<Option<crate::models::RunMaterial>> {
+    let mut tx = pool.begin().await?;
+    // One snapshot for the run and its tasks: a rerun between two reads would
+    // pair this end's run row with the next attempt's tasks.
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    let run: Option<(String, String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT d.name, d.spec, r.status, r.created_at, r.finished_at
+           FROM workflow_runs r JOIN workflow_definitions d ON d.id = r.definition_id
+          WHERE r.id = $1",
+    )
+    .bind(run_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((workflow, spec, status, created_at, finished_at)) = run else { return Ok(None) };
+    let tasks: Vec<crate::models::TaskMaterial> = sqlx::query_as(
+        "SELECT name, status, attempt, input, output, finished_at,
+                CASE WHEN dispatched_fence = version THEN dispatched_isolation END AS dispatched_isolation
+           FROM task_runs WHERE run_id = $1 ORDER BY name",
+    )
+    .bind(run_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some(crate::models::RunMaterial { workflow, spec, status, created_at, finished_at, tasks }))
+}
+
+/// Append the attestation of `run_id`'s end `end_id` to `key_id`'s chain.
+/// `sign` is given the digest of the chain's last record (`None` for its
+/// first) and builds and signs the record that follows it, inside the append's
+/// transaction. The chain's head is locked first, so two engines attesting at
+/// once append in turn and never fork it. An end attested already, by
+/// whichever engine, is [`crate::models::AttestationAppended::Already`], and
+/// nothing is signed.
+pub async fn append_attestation<F>(
+    pool: &Pool,
+    key_id: &str,
+    end_id: &str,
+    run_id: &str,
+    sign: F,
+) -> Result<crate::models::AttestationAppended>
+where
+    F: FnOnce(Option<&str>) -> Result<crate::models::SignedAttestation>,
+{
+    let mut tx = pool.begin().await?;
+    // A write first: SQLite's transaction takes its lock here, and a chain's
+    // first append makes the head row the others then lock.
+    sqlx::query(
+        "INSERT INTO attestation_heads (key_id, seq, digest) VALUES ($1, 0, NULL)
+         ON CONFLICT (key_id) DO NOTHING",
+    )
+    .bind(key_id)
+    .execute(&mut *tx)
+    .await?;
+    let (seq, head): (i64, Option<String>) =
+        sqlx::query_as("SELECT seq, digest FROM attestation_heads WHERE key_id = $1 FOR UPDATE")
+            .bind(key_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let attested: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM run_attestations WHERE end_id = $1)")
+        .bind(end_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if attested {
+        tx.commit().await?;
+        return Ok(crate::models::AttestationAppended::Already);
+    }
+    let signed = sign(head.as_deref())?;
+    let next = seq + 1;
+    // The head lock is this key's alone: another key's attester can append
+    // the same end at once, past the check above. Its row wins, and this end
+    // is attested already.
+    let inserted = sqlx::query(
+        "INSERT INTO run_attestations (key_id, seq, run_id, end_id, digest, prev, bytes, signature, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         ON CONFLICT (end_id) DO NOTHING",
+    )
+    .bind(key_id)
+    .bind(next)
+    .bind(run_id)
+    .bind(end_id)
+    .bind(&signed.digest)
+    .bind(head.as_deref())
+    .bind(&signed.bytes)
+    .bind(&signed.signature)
+    .bind(chrono::Utc::now().to_rfc3339())
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if inserted == 0 {
+        tx.rollback().await?;
+        return Ok(crate::models::AttestationAppended::Already);
+    }
+    sqlx::query("UPDATE attestation_heads SET seq = $2, digest = $3 WHERE key_id = $1")
+        .bind(key_id)
+        .bind(next)
+        .bind(&signed.digest)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(crate::models::AttestationAppended::New { seq: next, digest: signed.digest })
+}
+
+/// `run_id`'s attestations, each key's in chain order.
+pub async fn run_attestations(pool: &Pool, run_id: &str) -> Result<Vec<crate::models::StoredAttestation>> {
+    Ok(sqlx::query_as(
+        "SELECT key_id, seq, run_id, end_id, digest, prev, bytes, signature, created_at
+           FROM run_attestations WHERE run_id = $1 ORDER BY key_id, seq",
+    )
+    .bind(run_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Record `seq` of `key_id`'s chain, where it is kept: what a record's `prev`
+/// is checked against.
+pub async fn attestation_at(pool: &Pool, key_id: &str, seq: i64) -> Result<Option<crate::models::StoredAttestation>> {
+    Ok(sqlx::query_as(
+        "SELECT key_id, seq, run_id, end_id, digest, prev, bytes, signature, created_at
+           FROM run_attestations WHERE key_id = $1 AND seq = $2",
+    )
+    .bind(key_id)
+    .bind(seq)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// Up to `limit` records of `key_id`'s chain after `after_seq`, in order:
+/// the chain, a page at a time, for a verifier to walk whole.
+pub async fn attestation_chain(
+    pool: &Pool,
+    key_id: &str,
+    after_seq: i64,
+    limit: i64,
+) -> Result<Vec<crate::models::StoredAttestation>> {
+    Ok(sqlx::query_as(
+        "SELECT key_id, seq, run_id, end_id, digest, prev, bytes, signature, created_at
+           FROM run_attestations WHERE key_id = $1 AND seq > $2 ORDER BY seq LIMIT $3",
+    )
+    .bind(key_id)
+    .bind(after_seq)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// How long a claimed end ([`claim_finishes`]) is its engine's before another
+/// may claim it: an engine that claimed and died is not waited on for longer.
+pub const FINISH_RETAKE_SECS: i64 = 60;
+
+/// A queued end ([`queue_finish`]), claimed to be counted.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct Finish {
+    pub id: i64,
+    pub task_id: String,
+    pub succeeded: bool,
+}
+
+/// Claim up to `limit` queued ends for `taker` to count, oldest first:
+/// those no engine holds, and those whose claim is older than
+/// [`FINISH_RETAKE_SECS`]. Each is the taker's until it drops it
+/// ([`drop_finishes`]) once counted. An end claimed again after its engine
+/// died is told again with the same key (`finish:<id>`), which a meter
+/// keeping a ledger keeps once. Two engines claiming at once claim different rows.
+pub async fn claim_finishes(pool: &Pool, taker: &str, limit: i64) -> Result<Vec<Finish>> {
+    let now = chrono::Utc::now();
+    let stale = (now - chrono::TimeDelta::seconds(FINISH_RETAKE_SECS)).to_rfc3339();
+    Ok(sqlx::query_as(
+        "UPDATE task_finishes SET taken_by = $1, taken_at = $2
+         WHERE id IN (
+             SELECT id FROM task_finishes WHERE taken_at IS NULL OR taken_at < $3
+             ORDER BY id LIMIT $4 FOR UPDATE SKIP LOCKED
+         )
+         RETURNING id, task_id, succeeded",
+    )
+    .bind(taker)
+    .bind(now.to_rfc3339())
+    .bind(&stale)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Drop the ends counted ([`claim_finishes`]): each once, whoever drops it.
+pub async fn drop_finishes(pool: &Pool, counted: &[i64]) -> Result<()> {
+    if counted.is_empty() {
+        return Ok(());
+    }
+    sqlx::query("DELETE FROM task_finishes WHERE id = ANY($1)").bind(counted).execute(pool).await?;
+    Ok(())
+}
+
+/// Claim and drop up to `limit` queued ends at once, as `(task_id,
+/// succeeded)`: what a test reads of the queue.
+#[cfg(test)]
+pub async fn take_finishes(pool: &Pool, limit: i64) -> Result<Vec<(String, bool)>> {
+    let taken = claim_finishes(pool, "test", limit).await?;
+    drop_finishes(pool, &taken.iter().map(|f| f.id).collect::<Vec<_>>()).await?;
+    Ok(taken.into_iter().map(|f| (f.task_id, f.succeeded)).collect())
+}
+
+#[cfg(test)]
+#[path = "attest_gates.rs"]
+mod attest_gates;
+
+/// The queue of ends to count, live: claims are an engine's own.
+#[cfg(test)]
+mod finishes_tests {
+    use super::*;
+
+    /// M3: two engines claiming at once claim different ends; an end claimed
+    /// is no other engine's while its claim holds; one dropped is gone.
+    #[tokio::test]
+    async fn two_engines_claim_different_ends() {
+        let Some(db) = super::migration_lock_tests::OwnDatabase::new().await else { return };
+        let pool = crate::db::init_pool(&db.url).await.unwrap();
+        for task in ["a", "b", "c"] {
+            queue_finish(&pool, task, true).await.unwrap();
+        }
+        let (x, y) = tokio::join!(claim_finishes(&pool, "engine-a", 1), claim_finishes(&pool, "engine-b", 1));
+        let (x, y) = (x.unwrap(), y.unwrap());
+        assert_eq!((x.len(), y.len()), (1, 1));
+        assert_ne!(x[0].id, y[0].id, "different ends");
+        let rest = claim_finishes(&pool, "engine-a", 10).await.unwrap();
+        assert_eq!(rest.len(), 1, "the one no engine holds: {rest:?}");
+        assert!(claim_finishes(&pool, "engine-c", 10).await.unwrap().is_empty(), "each is held");
+        drop_finishes(&pool, &[x[0].id, y[0].id, rest[0].id]).await.unwrap();
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM task_finishes").fetch_one(&pool).await.unwrap();
+        assert_eq!(left, 0);
+        pool.close().await;
+    }
 }
 
 #[cfg(test)]
@@ -10957,6 +11751,249 @@ mod migration_lock_tests {
         sqlx_s.unlock().await.unwrap();
         let _ = sqlx_s.close().await;
         let _ = ours.close().await;
+    }
+
+    /// Retention GC's reads of the runs past the cutoff can take
+    /// migrations_pg/108's index (SCALE_ROADMAP 0.1): each is planned with
+    /// sequential scans off, as a table too big to read whole would plan it.
+    /// In the enterprise build, 900's (status, finished_at) may serve them
+    /// as well.
+    #[cfg(feature = "ops")]
+    #[tokio::test]
+    async fn gc_reads_take_the_gc_index() {
+        let Some(db) = OwnDatabase::new().await else {
+            return;
+        };
+        let pool = init_pool(&db.url).await.unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        sqlx::query("SET enable_seqscan = off")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        let [deps, tasks, runs] = gc_old_runs_sql();
+        for (what, sql) in [
+            ("GC's dependencies", deps),
+            ("GC's tasks", tasks),
+            ("GC's runs", runs),
+            ("the runs to archive", ARCHIVABLE_RUNS.to_string()),
+        ] {
+            let explained = sql
+                .replace("$1", "'2026-01-01T00:00:00Z'")
+                .replace("$2", "100");
+            let plan: Vec<String> = sqlx::query_scalar(&format!("EXPLAIN {explained}"))
+                .fetch_all(&mut *conn)
+                .await
+                .unwrap();
+            let takes = |index: &str| plan.iter().any(|line| line.contains(index));
+            assert!(
+                takes("idx_workflow_runs_gc")
+                    || (cfg!(feature = "enterprise")
+                        && takes("idx_workflow_runs_status_finished_at")),
+                "{what}: {plan:#?}"
+            );
+        }
+        drop(conn);
+        pool.close().await;
+    }
+
+    /// A page past a cursor reads `created_at`'s index from the cursor down
+    /// (SCALE_ROADMAP 0.2): the cursor is the index's range, not a filter
+    /// over every row before it, with a status or a team or without.
+    #[cfg(feature = "ops")]
+    #[tokio::test]
+    async fn a_page_past_a_cursor_reads_the_index_as_a_range() {
+        let Some(db) = OwnDatabase::new().await else {
+            return;
+        };
+        let pool = init_pool(&db.url).await.unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        sqlx::query("SET enable_seqscan = off")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        let window = crate::runlist::Window {
+            since: Some("2026-01-01T00:00:00+00:00".into()),
+            until: None,
+            cursor: Some(crate::runlist::Cursor::past(
+                "2026-10-27T08:00:00+00:00",
+                "some-run",
+            )),
+        };
+        for (by_status, by_team) in [(false, false), (true, false), (false, true), (true, true)] {
+            let sql = list_runs_sql(by_status, by_team, &window);
+            let mut explained = sql.text.clone();
+            let mut values: Vec<String> = Vec::new();
+            if by_status {
+                values.push("failed".into());
+            }
+            if by_team {
+                values.push("data".into());
+            }
+            values.extend(sql.values.iter().cloned());
+            values.push("100".into());
+            // Highest first, so `$1` does not rewrite the head of `$10`.
+            for (i, value) in values.iter().enumerate().rev() {
+                explained = explained.replace(&format!("${}", i + 1), &format!("'{value}'"));
+            }
+            let plan: Vec<String> = sqlx::query_scalar(&format!("EXPLAIN {explained}"))
+                .fetch_all(&mut *conn)
+                .await
+                .unwrap();
+            assert!(
+                plan.iter()
+                    .any(|line| line.contains("Index Cond") && line.contains("created_at <=")),
+                "by status {by_status}, by team {by_team}: {plan:#?}"
+            );
+        }
+        drop(conn);
+        pool.close().await;
+    }
+
+    /// Retention, an archive's purge and the archive's batch hold one rule
+    /// (SCALE_ROADMAP 0.5): a run whose task owes a remote teardown stays,
+    /// whichever asks, and once it is settled the one deleter takes it and
+    /// says what went from each table.
+    #[cfg(feature = "ops")]
+    #[tokio::test]
+    async fn the_one_deleter_counts_each_table_and_keeps_what_owes_a_teardown() {
+        let Some(db) = OwnDatabase::new().await else {
+            return;
+        };
+        let pool = init_pool(&db.url).await.unwrap();
+        let yaml = "name: p\ntasks:\n  - name: a\n    command: [\"true\"]\n  - name: b\n    command: [\"true\"]\n    depends_on: [\"a\"]\n";
+        let dag = crate::dag::DagGraph::from_yaml(yaml).unwrap();
+        let run = create_run(&pool, &dag, yaml).await.unwrap();
+        for (sql, bind) in [
+            (
+                "UPDATE workflow_runs SET status = 'succeeded',
+                        finished_at = '2020-01-01T00:00:00+00:00' WHERE id = $1",
+                run.as_str(),
+            ),
+            ("UPDATE task_runs SET status = 'succeeded' WHERE run_id = $1", &run),
+            (
+                "UPDATE task_runs SET external_handle = 'job-1'
+                 WHERE id = (SELECT id FROM task_runs WHERE run_id = $1 LIMIT 1)",
+                &run,
+            ),
+        ] {
+            sqlx::query(sql).bind(bind).execute(&pool).await.unwrap();
+        }
+        let future = (chrono::Utc::now() + chrono::TimeDelta::days(1)).to_rfc3339();
+        let ids = std::slice::from_ref(&run);
+        assert_eq!(gc_old_runs(&pool, &future).await.unwrap().runs, 0);
+        assert_eq!(purge_runs_by_id(&pool, ids).await.unwrap().runs, 0);
+        assert!(archivable_runs(&pool, &future, 10).await.unwrap().is_empty());
+        assert!(run_owes_teardown(&pool, &run).await.unwrap());
+
+        sqlx::query("UPDATE task_runs SET external_handle = NULL WHERE run_id = $1")
+            .bind(&run)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(archivable_runs(&pool, &future, 10).await.unwrap().len(), 1);
+        assert!(!run_owes_teardown(&pool, &run).await.unwrap());
+        assert_eq!(
+            purge_runs_by_id(&pool, ids).await.unwrap(),
+            crate::db::Purged {
+                runs: 1,
+                tasks: 2,
+                dependencies: 1,
+                definitions: 1,
+            }
+        );
+        pool.close().await;
+    }
+
+    /// Paged by its cursor, the run list is every run once, newest first and
+    /// by id among runs made in one instant; `since` and `until` bound it.
+    #[cfg(feature = "ops")]
+    #[tokio::test]
+    async fn the_run_list_pages_by_its_cursor() {
+        use crate::runlist::{Cursor, Window};
+        let Some(db) = OwnDatabase::new().await else {
+            return;
+        };
+        let pool = init_pool(&db.url).await.unwrap();
+        let yaml = "name: demo\ntasks:\n  - name: a\n    command: [\"true\"]\n";
+        let dag = crate::dag::DagGraph::from_yaml(yaml).unwrap();
+        for at in [
+            "2026-10-20T08:00:00+00:00",
+            "2026-10-21T08:00:00+00:00",
+            "2026-10-21T08:00:00+00:00",
+            "2026-10-21T08:00:00.5+00:00",
+            "2026-10-22T08:00:00+00:00",
+        ] {
+            let id = create_run(&pool, &dag, yaml).await.unwrap();
+            sqlx::query("UPDATE workflow_runs SET created_at = $1 WHERE id = $2")
+                .bind(at)
+                .bind(&id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let order: Vec<(String, String)> = list_runs(&pool, None, None, 50, &Window::default())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.created_at, r.id))
+            .collect();
+        let mut expected = order.clone();
+        expected.sort_by(|a, b| b.cmp(a));
+        assert_eq!(order, expected, "newest first, then by id");
+
+        let mut paged = Vec::new();
+        let mut window = Window::default();
+        loop {
+            let page = list_runs(&pool, None, None, 2, &window).await.unwrap();
+            let last = page.last().map(|r| (r.created_at.clone(), r.id.clone()));
+            let next = Window::next(2, page.len(), last.as_ref().map(|(a, i)| (a.as_str(), i.as_str())));
+            paged.extend(page.into_iter().map(|r| (r.created_at, r.id)));
+            match next {
+                Some(next) => window.cursor = Cursor::decode(&next),
+                None => break,
+            }
+        }
+        assert_eq!(paged, order, "each run once, the two of one instant included");
+
+        let day = Window::read(
+            Some("2026-10-21"),
+            Some("2026-10-22"),
+            None,
+            None,
+            0,
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        assert_eq!(list_runs(&pool, None, None, 50, &day).await.unwrap().len(), 3);
+        assert_eq!(
+            list_runs(&pool, Some("running"), None, 50, &day).await.unwrap().len(),
+            3
+        );
+
+        // Each run is listed with its team, and the list narrows to one
+        // team's (SCALE_ROADMAP 1.5): these are `default`'s, and one of
+        // `data`'s is made beside them.
+        let named = "name: demo\nteam: data\ntasks:\n  - name: a\n    command: [\"true\"]\n";
+        let data = create_run(&pool, &crate::dag::DagGraph::from_yaml(named).unwrap(), named)
+            .await
+            .unwrap();
+        let teams: Vec<String> = list_runs(&pool, None, None, 50, &Window::default())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.team)
+            .collect();
+        assert_eq!(teams.iter().filter(|t| *t == "default").count(), 5, "{teams:?}");
+        let datas = list_runs(&pool, Some("running"), Some("data"), 50, &Window::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            datas.iter().map(|r| (r.id.as_str(), r.team.as_str())).collect::<Vec<_>>(),
+            [(data.as_str(), "data")]
+        );
+        assert!(list_runs(&pool, None, Some("ml"), 50, &Window::default()).await.unwrap().is_empty());
+        assert_eq!(get_run(&pool, &data).await.unwrap().unwrap().team.as_deref(), Some("data"));
+        pool.close().await;
     }
 
     /// What became of a concurrent index build that the migration lock's
@@ -11142,6 +12179,266 @@ mod migration_lock_tests {
                 .unwrap();
         assert_eq!(applied, vec![(1, true), (2, true)]);
         let _ = conn.close().await;
+    }
+}
+
+#[cfg(test)]
+mod team_cap_tests {
+    //! A team's cap on runs in flight (SCALE_ROADMAP 1.5), held where the run
+    //! is written, live on TEST_DATABASE_URL's database. Each test names a
+    //! team of its own, so no other test's runs are its team's.
+
+    use super::*;
+
+    /// Submits of one team made at once take no more places than its cap
+    /// gives: each counts under the team's lock, to its commit, so none
+    /// counts a place another is taking. Each one refused is told the cap,
+    /// and another team's run is not held by them.
+    #[tokio::test]
+    async fn submits_of_a_team_at_once_take_no_more_than_its_cap() {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+            eprintln!("TEST_DATABASE_URL unset - skipping a live-datastore test");
+            return;
+        };
+        let pool = init_pool(&url).await.unwrap();
+        let team = format!("race-{}", Uuid::new_v4().simple());
+        let caps = std::sync::Arc::new(
+            crate::inflight::TeamCaps::parse(&format!("{team}:3")).unwrap(),
+        );
+        let of = |team: &str| {
+            let yaml = format!("name: race\nteam: {team}\ntasks:\n  - name: a\n    command: [\"true\"]\n");
+            (DagGraph::from_yaml(&yaml).unwrap().within_team_caps(caps.clone()), yaml)
+        };
+
+        let mut submits = tokio::task::JoinSet::new();
+        for _ in 0..12 {
+            let (pool, (dag, yaml)) = (pool.clone(), of(&team));
+            submits.spawn(async move { create_run(&pool, &dag, &yaml).await });
+        }
+        let (mut made, mut refused) = (0, 0);
+        while let Some(done) = submits.join_next().await {
+            match done.unwrap() {
+                Ok(_) => made += 1,
+                Err(e) => {
+                    assert_eq!(
+                        e.downcast_ref::<crate::inflight::Refused>(),
+                        Some(&crate::inflight::Refused::TeamRuns { team: team.clone(), active: 3, cap: 3 }),
+                        "{e}"
+                    );
+                    refused += 1;
+                }
+            }
+        }
+        assert_eq!((made, refused), (3, 9));
+        let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM workflow_runs WHERE team = $1")
+            .bind(&team)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, 3);
+
+        let other = format!("calm-{}", Uuid::new_v4().simple());
+        let (dag, yaml) = of(&other);
+        assert_eq!(dag.team_cap(), None);
+        create_run(&pool, &dag, &yaml).await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod child_cancel_tests {
+    //! A stop reaches the child runs a run's parked sub-workflow triggers wait
+    //! on, live. Each test on a database of its own: `claim_ready` and the
+    //! deadline sweep take every run there is, and the shared database holds
+    //! other tests'.
+
+    use super::migration_lock_tests::OwnDatabase;
+    use super::*;
+
+    /// `(status, stopping_as, output)` of a run.
+    async fn run_state(pool: &Pool, id: &str) -> (String, Option<String>, Option<String>) {
+        sqlx::query_as("SELECT status, stopping_as, output FROM workflow_runs WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// The SQLite twin's tree: a conversation parked on a turn, the turn
+    /// holding `think` under a claim and parked on a grandchild.
+    async fn conversation_mid_turn(pool: &Pool) -> (String, String, String) {
+        let parent_yaml = "name: conversation\ntasks:\n  - { name: turn, type: workflow, workflow: turn, repeat: { until: \"{{ output }} == done\", max_iterations: 9 } }\n";
+        let child_yaml = "name: turn\ntasks:\n  - { name: think, command: [\"true\"] }\n  - { name: nested, type: workflow, workflow: leaf }\n";
+        let leaf_yaml = "name: leaf\ntasks:\n  - { name: g, command: [\"true\"] }\n";
+
+        let parent = create_run(pool, &DagGraph::from_yaml(parent_yaml).unwrap(), parent_yaml)
+            .await
+            .unwrap();
+        advance_ready_tasks(pool).await.unwrap();
+        let claimed = claim_ready(pool, "w", 10).await.unwrap();
+        let turn = claimed.iter().find(|t| t.name == "turn").expect("trigger claimed");
+        let child = create_run(pool, &DagGraph::from_yaml(child_yaml).unwrap(), child_yaml)
+            .await
+            .unwrap();
+        assert!(park_subworkflow(pool, &turn.id, turn.version + 1, &child).await.unwrap());
+
+        advance_ready_tasks(pool).await.unwrap();
+        let claimed = claim_ready(pool, "w", 10).await.unwrap();
+        assert!(claimed.iter().any(|t| t.name == "think"), "think is held by a worker");
+        let nested = claimed.iter().find(|t| t.name == "nested").expect("nested claimed");
+        let grandchild = create_run(pool, &DagGraph::from_yaml(leaf_yaml).unwrap(), leaf_yaml)
+            .await
+            .unwrap();
+        assert!(park_subworkflow(pool, &nested.id, nested.version + 1, &grandchild).await.unwrap());
+        advance_ready_tasks(pool).await.unwrap();
+        (parent, child, grandchild)
+    }
+
+    #[tokio::test]
+    async fn a_cancel_reaches_the_whole_tree() {
+        let Some(db) = OwnDatabase::new().await else {
+            return;
+        };
+        let pool = init_pool(&db.url).await.unwrap();
+        let (parent, child, grandchild) = conversation_mid_turn(&pool).await;
+
+        cancel_run(&pool, &parent).await.unwrap().expect("the parent was running");
+
+        let (status, stopping, _) = run_state(&pool, &parent).await;
+        assert_eq!((status.as_str(), stopping), ("cancelled", None));
+        assert_eq!(
+            run_state(&pool, &child).await,
+            (
+                "running".into(),
+                Some("cancelled".into()),
+                Some(format!("cancelled with its parent run {parent}"))
+            ),
+            "the child is stopping: one of its tasks is held"
+        );
+        let asked: bool = sqlx::query_scalar(
+            "SELECT stop_requested_at IS NOT NULL FROM task_runs WHERE run_id = $1 AND name = 'think'",
+        )
+        .bind(&child)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(asked, "the held task is asked to stop");
+        assert_eq!(
+            run_state(&pool, &grandchild).await,
+            (
+                "cancelled".into(),
+                None,
+                Some(format!("cancelled with its parent run {child}"))
+            )
+        );
+        assert!(reconcile_subworkflows(&pool).await.unwrap().done.is_empty());
+        pool.close().await;
+    }
+
+    /// The by-key resolution a tick runs for the runs it saw end (the SQLite
+    /// twin covers the cases): here, that `ANY($1)` binds, that a loop that
+    /// goes on is counted and notified, and that an ended child resolves.
+    #[tokio::test]
+    async fn the_runs_that_ended_settle_what_waited_on_them_by_key() {
+        let Some(db) = OwnDatabase::new().await else {
+            return;
+        };
+        let pool = init_pool(&db.url).await.unwrap();
+        let child_yaml = "name: turn\ntasks:\n  - { name: c, command: [\"true\"] }\n";
+        let child_dag = DagGraph::from_yaml(child_yaml).unwrap();
+        let loop_yaml = "name: conversation\ntasks:\n  - { name: turn, type: workflow, workflow: turn, repeat: { until: \"{{ output }} == done\", max_iterations: 5 } }\n";
+        create_run(&pool, &DagGraph::from_yaml(loop_yaml).unwrap(), loop_yaml).await.unwrap();
+        advance_ready_tasks(&pool).await.unwrap();
+        let claimed = claim_ready(&pool, "w", 10).await.unwrap();
+        let turn = claimed.iter().find(|t| t.name == "turn").unwrap();
+
+        let first = create_run(&pool, &child_dag, child_yaml).await.unwrap();
+        assert!(park_subworkflow(&pool, &turn.id, turn.version + 1, &first).await.unwrap());
+        assert_eq!(
+            reconcile_subworkflows_of(&pool, std::slice::from_ref(&first)).await.unwrap(),
+            super::super::Settled::default(),
+            "a child still running settles nothing"
+        );
+        sqlx::query("UPDATE workflow_runs SET status = 'succeeded', output = 'continue' WHERE id = $1")
+            .bind(&first)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            reconcile_subworkflows_of(&pool, std::slice::from_ref(&first)).await.unwrap(),
+            super::super::Settled { done: vec![], again: 1 }
+        );
+
+        let claimed = claim_ready(&pool, "w", 10).await.unwrap();
+        let turn = claimed.iter().find(|t| t.name == "turn").expect("re-armed, claimed again");
+        let second = create_run(&pool, &child_dag, child_yaml).await.unwrap();
+        assert!(park_subworkflow(&pool, &turn.id, turn.version + 1, &second).await.unwrap());
+        sqlx::query("UPDATE workflow_runs SET status = 'succeeded', output = 'done' WHERE id = $1")
+            .bind(&second)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            reconcile_subworkflows_of(&pool, &[first, second]).await.unwrap(),
+            super::super::Settled { done: vec![(turn.id.clone(), true)], again: 0 }
+        );
+        pool.close().await;
+    }
+
+    /// The SQLite twin's race: a stop between the trigger's claim and its
+    /// park. The park is refused; the engine's answer (cancel the child,
+    /// settle the claim) leaves nothing running.
+    #[tokio::test]
+    async fn a_park_refused_by_a_stop_leaves_no_child_running() {
+        let Some(db) = OwnDatabase::new().await else {
+            return;
+        };
+        let pool = init_pool(&db.url).await.unwrap();
+        let parent_yaml = "name: conversation\ntasks:\n  - { name: turn, type: workflow, workflow: turn }\n";
+        let child_yaml = "name: turn\ntasks:\n  - { name: c, command: [\"true\"] }\n";
+        let parent = create_run(&pool, &DagGraph::from_yaml(parent_yaml).unwrap(), parent_yaml)
+            .await
+            .unwrap();
+        advance_ready_tasks(&pool).await.unwrap();
+        let claimed = claim_ready(&pool, "w", 10).await.unwrap();
+        let turn = claimed.iter().find(|t| t.name == "turn").expect("trigger claimed");
+        let child = create_run(&pool, &DagGraph::from_yaml(child_yaml).unwrap(), child_yaml)
+            .await
+            .unwrap();
+
+        cancel_run(&pool, &parent).await.unwrap().expect("the parent was running");
+        assert!(!park_subworkflow(&pool, &turn.id, turn.version + 1, &child).await.unwrap());
+        cancel_run(&pool, &child).await.unwrap().expect("the child was running");
+        assert!(settle_stopped_task(&pool, &turn.id, "w", turn.version + 1).await.unwrap());
+
+        assert_eq!(run_state(&pool, &child).await.0, "cancelled");
+        assert_eq!(run_state(&pool, &parent).await.0, "cancelled");
+        pool.close().await;
+    }
+
+    /// A parent that misses its deadline fails; its children did not fail,
+    /// they were stopped, so they end cancelled.
+    #[tokio::test]
+    async fn a_missed_deadline_fails_the_parent_and_cancels_its_children() {
+        let Some(db) = OwnDatabase::new().await else {
+            return;
+        };
+        let pool = init_pool(&db.url).await.unwrap();
+        let (parent, child, grandchild) = conversation_mid_turn(&pool).await;
+        sqlx::query("UPDATE workflow_runs SET deadline_at = '2000-01-01T00:00:00+00:00' WHERE id = $1")
+            .bind(&parent)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let overdue = cancel_overdue_runs(&pool).await.unwrap();
+        assert_eq!(overdue.iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(), vec![parent.as_str()]);
+
+        let (status, _, output) = run_state(&pool, &parent).await;
+        assert_eq!(status, "failed");
+        assert_eq!(output.as_deref(), Some("run deadline exceeded (run_timeout_secs)"));
+        assert_eq!(run_state(&pool, &child).await.1.as_deref(), Some("cancelled"));
+        assert_eq!(run_state(&pool, &grandchild).await.0, "cancelled");
+        pool.close().await;
     }
 }
 
@@ -11444,6 +12741,34 @@ mod run_end_notify_tests {
         );
     }
 
+    /// A conversation's inbox notifies on the engine's channel, for a
+    /// runner's waiting claim: it wakes no tick of the engine's and names no
+    /// run, and a run's notification after it still does both.
+    #[tokio::test]
+    async fn a_conversations_notification_wakes_no_tick() {
+        let Some((_db, pool)) = fresh().await else {
+            return;
+        };
+        let mut waker = Waker::connect(&pool).await.unwrap();
+        assert_eq!(waker.take_woken().await, Woken::All);
+        let (c, _) = create_conversation(&pool, "triage", None, None, None).await.unwrap();
+        append_event(&pool, &c.id, "message", &serde_json::json!("hi"), None, None)
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(waker.wait(Duration::from_millis(400)).await.unwrap(), 0, "the interval passed");
+        assert!(started.elapsed() >= Duration::from_millis(350), "it waited the interval out");
+        assert_eq!(waker.take_woken().await, Woken::Runs(Vec::new()));
+
+        append_event(&pool, &c.id, "message", &serde_json::json!("again"), None, None)
+            .await
+            .unwrap();
+        sqlx::query("SELECT pg_notify('task_events', 'run-1')").execute(&pool).await.unwrap();
+        assert_eq!(waker.wait(Duration::from_secs(5)).await.unwrap(), 1, "the run's alone counted");
+        assert_eq!(waker.take_woken().await, Woken::Runs(vec!["run-1".to_string()]));
+        pool.close().await;
+    }
+
     /// With 107, each quiet end is heard of, and the slice finds nothing.
     #[tokio::test]
     async fn each_quiet_end_wakes_its_run() {
@@ -11593,5 +12918,150 @@ mod run_end_notify_tests {
         for t in TRIGGERS {
             assert!(sql.contains(&format!("CREATE TRIGGER {t} ")), "{t}");
         }
+    }
+}
+
+#[cfg(all(test, feature = "ops"))]
+mod schedule_fire_tests {
+    //! A schedule's fire, live on TEST_DATABASE_URL's database: the run and
+    //! the schedule's move past the slot in one transaction. Each test makes a
+    //! workflow and a schedule of its own.
+
+    use super::*;
+
+    /// Fires of one slot made at once, as by an engine restarted on a sweep
+    /// read before another's fire committed, make one run: each waits on the
+    /// schedule's row, and those after the first find the slot moved on.
+    #[tokio::test]
+    async fn fires_of_one_slot_at_once_make_one_run() {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+            eprintln!("TEST_DATABASE_URL unset - skipping a live-datastore test");
+            return;
+        };
+        let pool = init_pool(&url).await.unwrap();
+        let wf = format!("wf-{}", Uuid::new_v4().simple());
+        let sch = format!("sch-{}", Uuid::new_v4().simple());
+        let now = chrono::Utc::now().to_rfc3339();
+        let due = "2026-11-21T06:00:00+00:00";
+        let next = "2026-11-21T07:00:00+00:00";
+        sqlx::query("INSERT INTO workflows (id, name, spec, created_at, updated_at) VALUES ($1, $1, 'name: w', $2, $2)")
+            .bind(&wf)
+            .bind(&now)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO schedules (id, workflow_id, cron_expr, enabled, next_fire_at, created_at, updated_at)
+             VALUES ($1, $2, '0 0 * * * *', 1, $3, $4, $4)",
+        )
+        .bind(&sch)
+        .bind(&wf)
+        .bind(due)
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let yaml = "name: fire\ntasks:\n  - name: a\n    command: [\"true\"]\n".to_string();
+        let mut fires = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let (pool, yaml, sch, now) = (pool.clone(), yaml.clone(), sch.clone(), now.clone());
+            fires.spawn(async move {
+                let dag = DagGraph::from_yaml(&yaml).unwrap();
+                let trigger = crate::models::RunTrigger::engine(
+                    crate::models::trigger_kind::SCHEDULE,
+                    format!("schedule:{sch}"),
+                )
+                .of_event(due);
+                let fire = super::super::ScheduleFire { id: &sch, due_at: due, next_fire_at: next, fired_at: &now };
+                create_run_for_schedule(&pool, &dag, &yaml, &trigger, &fire).await
+            });
+        }
+        let mut made = 0;
+        while let Some(done) = fires.join_next().await {
+            if done.unwrap().unwrap().is_some() {
+                made += 1;
+            }
+        }
+        assert_eq!(made, 1);
+        let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM workflow_runs WHERE schedule_id = $1")
+            .bind(&sch)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, 1);
+        let moved: Option<String> = sqlx::query_scalar("SELECT next_fire_at FROM schedules WHERE id = $1")
+            .bind(&sch)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(moved.as_deref(), Some(next));
+    }
+
+    /// A fire whose run is refused (its workflow's cap) keeps nothing: no run,
+    /// and the schedule still at the slot. The loop's own advance then moves
+    /// it only from that slot, never back from a later one.
+    #[tokio::test]
+    async fn a_refused_fire_leaves_the_slot_due() {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+            eprintln!("TEST_DATABASE_URL unset - skipping a live-datastore test");
+            return;
+        };
+        let pool = init_pool(&url).await.unwrap();
+        let wf = format!("wf-{}", Uuid::new_v4().simple());
+        let sch = format!("sch-{}", Uuid::new_v4().simple());
+        let name = format!("capped-{}", Uuid::new_v4().simple());
+        let now = chrono::Utc::now().to_rfc3339();
+        let (due, next, later) =
+            ("2026-11-21T06:00:00+00:00", "2026-11-21T07:00:00+00:00", "2026-11-21T08:00:00+00:00");
+        sqlx::query("INSERT INTO workflows (id, name, spec, created_at, updated_at) VALUES ($1, $1, 'name: w', $2, $2)")
+            .bind(&wf)
+            .bind(&now)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO schedules (id, workflow_id, cron_expr, enabled, next_fire_at, created_at, updated_at)
+             VALUES ($1, $2, '0 0 * * * *', 1, $3, $4, $4)",
+        )
+        .bind(&sch)
+        .bind(&wf)
+        .bind(due)
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let yaml = format!("name: {name}\nmax_active_runs: 1\ntasks:\n  - name: a\n    command: [\"true\"]\n");
+        let dag = DagGraph::from_yaml(&yaml).unwrap();
+        let trigger_of = |at: &str| {
+            crate::models::RunTrigger::engine(crate::models::trigger_kind::SCHEDULE, format!("schedule:{sch}"))
+                .of_event(at)
+        };
+        let slot = || async {
+            sqlx::query_scalar::<_, Option<String>>("SELECT next_fire_at FROM schedules WHERE id = $1")
+                .bind(&sch)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+
+        let first = super::super::ScheduleFire { id: &sch, due_at: due, next_fire_at: next, fired_at: &now };
+        assert!(create_run_for_schedule(&pool, &dag, &yaml, &trigger_of(due), &first).await.unwrap().is_some());
+        let second = super::super::ScheduleFire { id: &sch, due_at: next, next_fire_at: later, fired_at: &now };
+        let err = create_run_for_schedule(&pool, &dag, &yaml, &trigger_of(next), &second).await.unwrap_err();
+        assert!(err.is::<crate::models::MaxActiveRunsReached>(), "{err:#}");
+        let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM workflow_runs WHERE schedule_id = $1")
+            .bind(&sch)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(runs, 1);
+        assert_eq!(slot().await.as_deref(), Some(next));
+
+        // From the slot it left, no advance; from the slot it is at, one.
+        assert!(!advance_schedule(&pool, &sch, due, "2026-11-21T06:30:00+00:00", &now).await.unwrap());
+        assert_eq!(slot().await.as_deref(), Some(next));
+        assert!(advance_schedule(&pool, &sch, next, later, &now).await.unwrap());
+        assert_eq!(slot().await.as_deref(), Some(later));
     }
 }

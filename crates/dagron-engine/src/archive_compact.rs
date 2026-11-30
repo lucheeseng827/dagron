@@ -293,8 +293,11 @@ mod tests {
         }
         let sink = crate::gc::ArchiveSink::Dir(dir.clone());
         let cutoff = chrono::Utc::now().to_rfc3339();
-        let swept = crate::gc::sweep_archive(&pool, &cutoff, &sink).await.unwrap();
-        assert_eq!(swept, (2, 2));
+        let mut purged = crate::db::Purged::default();
+        let archived = crate::gc::sweep_archive(&pool, &cutoff, &sink, &mut purged)
+            .await
+            .unwrap();
+        assert_eq!((archived, purged.runs), (2, 2));
 
         // Compact with min_age 0 (fresh mtimes are eligible immediately).
         let store: Arc<dyn ObjectStore> = Arc::new(

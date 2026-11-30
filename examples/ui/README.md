@@ -1,7 +1,12 @@
 # UI starter workflows
 
-The same specs offered behind **Workflows → New → “Start from an example…”** in
-the console, as standalone files you can also submit by API or file source.
+Some of the specs offered in the example gallery on **Workflows → New**
+in the console, as standalone files you can also submit by API or file source.
+The gallery itself holds more, grouped by what each shows (basics, composition,
+control flow, reliability, people and time, data, operations, steps): the full
+list is [`frontend/src/lib/starters.ts`](../../frontend/src/lib/starters.ts),
+and `crates/dagron-core/tests/ui_starters.rs` parses every one of them with
+dagron's own parser, but a chained one, which it checks names another starter.
 Walkthrough: [`../../docs/WORKFLOW_UI_GUIDE.md`](../../docs/WORKFLOW_UI_GUIDE.md).
 
 | File | Pattern |

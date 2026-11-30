@@ -4,13 +4,13 @@ Define dagron DAGs in code (instead of writing YAML) and drive `dagron-api` from
 your language of choice. The SDKs emit JSON — valid dagron input, since dagron
 parses YAML and JSON is a YAML subset — and submit it through the gateway.
 
-Both cover the same ground, method for method: a builder over the engine's whole
+Both cover the same ground, method for method: a builder over the engine's authoring
 `TaskSpec` — every task kind, fan-out, sensors, approval gates, templates — and a
-`Client` over the whole `dagron-api` surface (runs, workflows and their
+`Client` over the client-facing `dagron-api` surface (runs, workflows and their
 lifecycle, schedules and backfills, environments and secrets, datasets,
 artifacts, archive, triage, access tokens, dead-letters, GitOps, settings,
-metrics). Their versions track the API version they speak to, so `0.9.x` in both
-means "covers the 0.9 gateway".
+metrics). Their versions track the API version they speak to, so `0.12.x` in both
+means "covers the 0.12 gateway".
 
 - [`python/`](python) — `dagron-sdk` (standard-library only). See
   [`python/README.md`](python/README.md) and the endpoint-by-endpoint

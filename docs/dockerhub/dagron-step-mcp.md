@@ -17,7 +17,7 @@ So you usually do **not** deploy this image. You copy the binary into whatever i
 
 ```dockerfile
 FROM your-task-image:1.2.3
-COPY --from=mancube/dagron-step-mcp:0.11 \
+COPY --from=mancube/dagron-step-mcp:0.12 \
      /usr/local/bin/dagron-step-mcp /usr/local/bin/dagron-step-mcp
 ```
 
@@ -36,6 +36,7 @@ Entirely by environment, like every other dagron step:
 | `DAGRON_MCP_STEP_ARGS_FILE` | read them from a file instead (`-` = stdin) |
 | `DAGRON_MCP_STEP_OUTPUT` | write the result here instead of stdout |
 | `DAGRON_MCP_STEP_TIMEOUT_SECS` | whole-exchange deadline (default 300) |
+| `LOG_LEVEL` / `RUST_LOG` | how much the step logs, to stderr (default `warn`: stdout is the task's output, and the Docker and Kubernetes executors keep stderr in it too, a warning included). A spawned server's own stderr is the step's, and is there too, whatever the level |
 
 ## Use it in a DAG
 
@@ -61,7 +62,7 @@ Secrets resolve at dispatch and are masked in task output.
 | Tag | Notes |
 |---|---|
 | `latest` | newest release |
-| `0.11` | floating minor — newest `0.11.x` |
+| `0.12` | floating minor — newest `0.12.x` |
 
 Pin in production — pick the newest published tag rather than copying a version from this page, which ages.
 

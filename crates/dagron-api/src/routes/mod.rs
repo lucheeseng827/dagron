@@ -14,6 +14,7 @@ pub mod audit;
 pub mod backfills;
 #[cfg(feature = "postgres")]
 pub mod bundles;
+pub mod ci_runs;
 #[cfg(feature = "postgres")]
 pub mod environments;
 #[cfg(feature = "postgres")]
@@ -21,7 +22,10 @@ pub mod fleet;
 pub mod health;
 #[cfg(feature = "postgres")]
 pub mod badge;
+pub mod agents;
+pub mod attestations;
 pub mod control;
+pub mod conversations;
 #[cfg(feature = "postgres")]
 pub mod datasets;
 pub mod lifecycle;
@@ -49,6 +53,7 @@ pub mod schedules;
 pub mod search;
 #[cfg(feature = "postgres")]
 pub mod settings;
+pub mod steps;
 pub mod stream;
 #[cfg(feature = "postgres")]
 pub mod task_artifacts;

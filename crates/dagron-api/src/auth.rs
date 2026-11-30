@@ -406,7 +406,9 @@ pub async fn agent_gate(
 }
 
 /// Who an audit line names: the caller's email, or, for an agent, its name,
-/// which names the person whose agent it is.
+/// which names the person whose agent it is. The audit forwarding that uses
+/// it is enterprise.
+#[cfg(any(test, feature = "enterprise"))]
 pub fn audit_who(claims: &SessionClaims) -> &str {
     if claims.email.is_empty() {
         &claims.name
@@ -427,7 +429,7 @@ fn decode_session(token: &str, jwt_secret: &str) -> Option<SessionClaims> {
 
 /// The presented credential, from the `Authorization` header or the session
 /// cookie, whichever is present.
-fn bearer_or_cookie(headers: &axum::http::HeaderMap) -> Option<&str> {
+pub(crate) fn bearer_or_cookie(headers: &axum::http::HeaderMap) -> Option<&str> {
     headers
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -472,49 +474,6 @@ impl FromRequestParts<AppState> for SessionAuth {
             .map(SessionAuth)
             .ok_or((StatusCode::UNAUTHORIZED, "not authenticated".to_string()))
     }
-}
-
-/// Decode the session claims straight from request headers, without going
-/// through the extractor.
-///
-/// **JWT only**, and kept only for callers with no async context. Anything that
-/// makes an authorization decision must use [`authenticate`] instead, or a
-/// personal access token reads as "unauthenticated" and skips the check.
-pub fn claims_from_request(
-    headers: &axum::http::HeaderMap,
-    jwt_secret: &str,
-) -> Option<SessionClaims> {
-    let from_bearer = headers
-        .get(AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(extract_bearer);
-    let from_cookie = headers.get(COOKIE).and_then(|v| v.to_str().ok()).and_then(|header| {
-        header.split(';').find_map(|kv| {
-            kv.trim()
-                .strip_prefix(SESSION_COOKIE)
-                .and_then(|rest| rest.strip_prefix('='))
-                .filter(|v| !v.is_empty())
-        })
-    });
-    let token = from_bearer.or(from_cookie)?;
-    decode::<SessionClaims>(
-        token,
-        &DecodingKey::from_secret(jwt_secret.as_bytes()),
-        &Validation::new(Algorithm::HS256),
-    )
-    .ok()
-    .map(|d| d.claims)
-}
-
-/// Pull the session JWT out of the `dagron_session` cookie, if present.
-fn token_from_cookie(parts: &Parts) -> Option<&str> {
-    let header = parts.headers.get(COOKIE)?.to_str().ok()?;
-    header.split(';').find_map(|kv| {
-        kv.trim()
-            .strip_prefix(SESSION_COOKIE)
-            .and_then(|rest| rest.strip_prefix('='))
-            .filter(|v| !v.is_empty())
-    })
 }
 
 /// Pull the token out of a `Bearer <token>` header value (scheme case-insensitive).

@@ -8,11 +8,19 @@
 //!
 //! What counts as a secret:
 //!   * any task env var whose **name** matches a sensitive pattern
-//!     (`TOKEN`/`PASSWORD`/`SECRET`/`KEY`/… — case-insensitive substring),
-//!     overridable via `DAGRON_SENSITIVE_ENV_PATTERNS` (comma-separated; empty
-//!     disables name-based masking);
-//!   * the value of any engine-process env var explicitly listed in
-//!     `DAGRON_REDACT_ENV` (e.g. `DATABASE_URL,MY_APP_SECRET`).
+//!     (`TOKEN`/`PASSWORD`/`SECRET`/`API_KEY`/… — case-insensitive
+//!     substring), overridable via `DAGRON_SENSITIVE_ENV_PATTERNS`
+//!     (comma-separated; empty disables name-based masking);
+//!   * any var of the engine's own process whose name matches one too: a
+//!     task the local executor runs unisolated inherits them all, and prints
+//!     one as easily as its own. Not one that names a secret and holds none,
+//!     as the engine's own settings of that kind do ([`inherited_by_name`]),
+//!     nor one whose value is a flag or a number;
+//!   * the value of any var named in `DAGRON_REDACT_ENV` (e.g.
+//!     `DATABASE_URL,MY_APP_SECRET`), the engine's and the task's alike;
+//!   * in any value of the task's or the engine's, whatever its name, the
+//!     password of a URL in it, and a query parameter that names a secret
+//!     (`postgres://app:***@db/app`, `?sslpassword=***`): [`url_secrets`].
 //!
 //! Only values of at least [`MIN_LEN`] characters are masked, so a
 //! `DEBUG=1`-style flag named `..._KEY` isn't turned into noise.
@@ -55,9 +63,213 @@ const DEFAULT_PATTERNS: &[&str] = &[
     "PWD",
     "CREDENTIAL",
     "APIKEY",
+    "API_KEY",
     "ACCESS_KEY",
     "PRIVATE_KEY",
+    "PASSPHRASE",
+    // A key-encryption key (`DAGRON_ENV_KEK`), and a registry's credentials
+    // (`DOCKER_AUTH_CONFIG`).
+    "KEK",
+    "AUTH_CONFIG",
 ];
+
+/// Names of the engine's process environment that hold one of the default
+/// patterns and no secret: the shell's working directories, and the
+/// engine's own settings that name a secret (`DAGRON_TASK_SECRET_ENV=secret`
+/// would mask every `secret` a task prints). A task's own var of one of
+/// these names is masked as any other.
+const NOT_SECRETS: &[&str] = &[
+    "PWD",
+    "OLDPWD",
+    "DAGRON_CHECKOUT_TOKEN_URL",
+    "DAGRON_ENV_KEK_PROVIDER",
+    "DAGRON_ENV_KEK_PROVIDER_OLD",
+    "DAGRON_IMAGE_PULL_SECRETS",
+    "DAGRON_TASK_AUTOMOUNT_SA_TOKEN",
+    "DAGRON_TASK_SECRET_ENV",
+];
+
+/// Ends of a name of the engine's process environment that say where a
+/// secret is kept, not what it is (`CI_GITHUB_TOKEN_FILE`,
+/// `DAGRON_SECRETS_DIR`).
+const WHERE_KEPT: &[&str] = &["_FILE", "_DIR", "_PATH"];
+
+/// Whether a var of the engine's own process environment is masked by its
+/// name, with the default patterns: one whose name holds one, unless it is
+/// one of [`NOT_SECRETS`] or ends in one of [`WHERE_KEPT`]. Its value is
+/// masked where it is not a flag or a number besides. The engine's registry
+/// of its settings is held to this: none of them that is not a secret is
+/// masked.
+pub fn inherited_by_name(name: &str) -> bool {
+    let patterns: Vec<String> = DEFAULT_PATTERNS.iter().map(|s| s.to_string()).collect();
+    names_a_secret(name, &patterns) && !named_a_setting(name)
+}
+
+/// Whether `name` holds one of `patterns`, case-insensitively.
+fn names_a_secret(name: &str, patterns: &[String]) -> bool {
+    let name = name.to_uppercase();
+    patterns.iter().any(|p| name.contains(p.as_str()))
+}
+
+/// Whether a name of the engine's process environment is one of
+/// [`NOT_SECRETS`], or ends in one of [`WHERE_KEPT`].
+fn named_a_setting(name: &str) -> bool {
+    let name = name.to_uppercase();
+    NOT_SECRETS.contains(&name.as_str()) || WHERE_KEPT.iter().any(|end| name.ends_with(end))
+}
+
+/// Whether a value of the engine's process environment is a flag or a
+/// number (`true`, `off`, `3600`), which no secret is, and which masked
+/// would be every one of it a task prints.
+fn a_flag(value: &str) -> bool {
+    value.chars().all(|c| c.is_ascii_digit())
+        || ["true", "false", "yes", "no", "on", "off"]
+            .iter()
+            .any(|flag| value.eq_ignore_ascii_case(flag))
+}
+
+/// Passwords of examples and local setups. Each is the word itself as often
+/// as a password, and masked alone would be masked wherever a task prints
+/// the word: a URL that holds one is masked by its `user:password` instead.
+const PLACEHOLDERS: &[&str] = &[
+    "password",
+    "passwd",
+    "pass",
+    "secret",
+    "changeme",
+    "change_me",
+    "example",
+    "test",
+    "admin",
+    "root",
+    "postgres",
+    "guest",
+    "user",
+    "default",
+];
+
+/// Whether a credential read out of a URL is masked alone, wherever a task
+/// prints it, as the value of a sensitive env var is: one of [`MIN_LEN`]
+/// characters or more that is not the user's name, nor one of
+/// [`PLACEHOLDERS`], nor a character over and over (`xxxx`, `****`), nor a
+/// template (`${DB_PASS}`, `<password>`, `{{ pw }}`).
+fn masked_alone(secret: &str, user: &str) -> bool {
+    let mut chars = secret.chars();
+    let first = chars.next();
+    secret.chars().count() >= MIN_LEN
+        && !secret.eq_ignore_ascii_case(user)
+        && !PLACEHOLDERS.iter().any(|p| secret.eq_ignore_ascii_case(p))
+        && !chars.all(|c| Some(c) == first)
+        && !secret.starts_with(['$', '<', '{'])
+}
+
+/// `s` with its `%XX` escapes decoded, where it has any and they decode to
+/// UTF-8.
+fn percent_decoded(s: &str) -> Option<String> {
+    if !s.contains('%') {
+        return None;
+    }
+    let hex = |b: Option<&u8>| b.and_then(|&b| (b as char).to_digit(16));
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if let (Some(high), Some(low)) = (hex(bytes.get(i + 1)), hex(bytes.get(i + 2))) {
+                out.push((high * 16 + low) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok().filter(|decoded| decoded != s)
+}
+
+/// What is secret in each URL in `value` (`scheme://…`), whatever the
+/// value's name, so that a URL a task prints keeps all but it:
+///
+/// - **Its password** (`postgres://app:***@db:5432/app`), as it is and
+///   percent-decoded, where it is masked alone ([`masked_alone`]): a task
+///   that prints the password alone, or a URL it built again from its parts,
+///   shows it no more than the URL.
+/// - **Its `user:password`**, where the password is not masked alone (`x`,
+///   `pass`, the user's own name): the URL is masked to `scheme://***@host`,
+///   and the word it is is not masked wherever else it is printed.
+/// - **The value of a query parameter whose name names a secret**, as an env
+///   var's would (`?sslpassword=…`, `?access_token=…`), on the same terms,
+///   or the `name=value` where it is not masked alone.
+///
+/// A user with no password (`user@host`) or an empty one (`user:@host`) is
+/// no secret, and a URL with neither credentials nor such a parameter has
+/// nothing masked.
+fn url_secrets(value: &str, patterns: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(found) = value[from..].find("://") {
+        let at = from + found;
+        from = at + 3;
+        // Bytes, not chars: the character before a scheme can be several bytes
+        // long (`“https://…`), and one past its first byte is inside it. Any
+        // byte of it ends the scheme, so one past the last is a boundary.
+        let scheme_from = value.as_bytes()[..at]
+            .iter()
+            .rposition(|b| !(b.is_ascii_alphanumeric() || b"+.-".contains(b)))
+            .map_or(0, |i| i + 1);
+        if !value[scheme_from..at].starts_with(|c: char| c.is_ascii_alphabetic()) {
+            continue;
+        }
+        let rest = &value[from..];
+        // A quote ends a URL, a typographic one too (`“https://…?token=…”`):
+        // were it read into the URL, its last value would be masked only where
+        // the quote follows it.
+        let url = &rest[..rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '“' | '”' | '‘' | '’'))
+            .unwrap_or(rest.len())];
+        let authority_end = url.find(['/', '?', '#']).unwrap_or(url.len());
+        let authority = &url[..authority_end];
+        if let Some((user, password)) = authority
+            .rfind('@')
+            .and_then(|i| authority[..i].split_once(':'))
+        {
+            if !password.is_empty() {
+                let alone: Vec<String> = std::iter::once(password.to_string())
+                    .chain(percent_decoded(password))
+                    .filter(|p| masked_alone(p, user))
+                    .collect();
+                if alone.is_empty() {
+                    out.push(format!("{user}:{password}"));
+                }
+                out.extend(alone);
+            }
+        }
+        let Some(query) = url[authority_end..].split_once('?').map(|(_, q)| q) else {
+            continue;
+        };
+        let query = query.split('#').next().unwrap_or_default();
+        for (name, secret) in query.split('&').filter_map(|pair| pair.split_once('=')) {
+            if secret.is_empty() || !names_a_secret(name, patterns) {
+                continue;
+            }
+            // The last value of a URL in prose can take in what closes it
+            // (`(…?token=…)`, `<…>`, a sentence's `.`): it is masked as read,
+            // and without that, as a task prints it alone.
+            let bare = secret.trim_end_matches([')', ']', '}', '>', ',', '.', ';', ':', '!', '?']);
+            let alone: Vec<String> = [secret, bare]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .flat_map(|s| std::iter::once(s.to_string()).chain(percent_decoded(s)))
+                .filter(|s| masked_alone(s, ""))
+                .collect();
+            if alone.is_empty() {
+                out.push(format!("{name}={secret}"));
+            }
+            out.extend(alone);
+        }
+    }
+    out
+}
 
 /// A set of secret literals to mask out of task output. Cheap to build
 /// per-dispatch; a no-op (borrows its input) when nothing sensitive is present.
@@ -69,22 +281,26 @@ pub struct Redactor {
 }
 
 impl Redactor {
-    /// Build a redactor for one task from its declared `env` plus the process
-    /// env vars named in `DAGRON_REDACT_ENV`.
+    /// Build a redactor for one task from its declared `env` and the
+    /// engine's own process environment, which a task may inherit.
     pub fn from_task_env(task_env: &[EnvVar]) -> Self {
+        let process: Vec<(String, String)> = std::env::vars_os()
+            .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+            .collect();
         Self::build(
             task_env,
-            |k| std::env::var(k).ok(),
+            &process,
             std::env::var("DAGRON_SENSITIVE_ENV_PATTERNS").ok(),
             std::env::var("DAGRON_REDACT_ENV").ok(),
         )
     }
 
-    /// Testable core: `lookup` resolves a process env var, and the two config
-    /// strings are the raw `DAGRON_SENSITIVE_ENV_PATTERNS` / `DAGRON_REDACT_ENV`.
+    /// Testable core: `process` is the engine's process environment, and
+    /// the two config strings are the raw `DAGRON_SENSITIVE_ENV_PATTERNS` /
+    /// `DAGRON_REDACT_ENV`.
     fn build(
         task_env: &[EnvVar],
-        lookup: impl Fn(&str) -> Option<String>,
+        process: &[(String, String)],
         patterns_cfg: Option<String>,
         redact_env_cfg: Option<String>,
     ) -> Self {
@@ -99,22 +315,37 @@ impl Redactor {
             None => DEFAULT_PATTERNS.iter().map(|s| s.to_string()).collect(),
         };
 
+        let redact_env: Vec<&str> = redact_env_cfg
+            .as_deref()
+            .map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|k| !k.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let mut values: Vec<String> = Vec::new();
-        // 1. Task env vars whose name looks sensitive, and any var resolved from a
+        // 1. Task env vars whose name looks sensitive, any var resolved from a
         //    secret (`value_from`) — explicitly a secret, so masked whatever its
-        //    name.
+        //    name — and any `DAGRON_REDACT_ENV` names.
         for e in task_env {
-            let name = e.name.to_uppercase();
-            if e.value_from.is_some() || patterns.iter().any(|p| name.contains(p.as_str())) {
+            if e.value_from.is_some()
+                || names_a_secret(&e.name, &patterns)
+                || redact_env.contains(&e.name.as_str())
+            {
                 values.push(e.value.clone());
             }
         }
-        // 2. Explicitly-named process env values (always masked).
-        if let Some(raw) = redact_env_cfg {
-            for key in raw.split(',').map(str::trim).filter(|k| !k.is_empty()) {
-                if let Some(v) = lookup(key) {
-                    values.push(v);
-                }
+        // 2. The engine's own vars, which a task the local executor runs
+        //    unisolated inherits: those `DAGRON_REDACT_ENV` names (always
+        //    masked), and those whose name looks sensitive, but for a setting
+        //    that names a secret and holds none, a flag or a number.
+        for (name, value) in process {
+            if redact_env.contains(&name.as_str())
+                || (names_a_secret(name, &patterns) && !named_a_setting(name) && !a_flag(value))
+            {
+                values.push(value.clone());
             }
         }
         // 3. In a value of several lines, the value of each line whose key
@@ -126,6 +357,16 @@ impl Redactor {
             .map(str::to_string)
             .collect();
         values.extend(named);
+        // 4. What is secret in a URL, in any value of the task's or the
+        //    engine's, whatever its name: a `DATABASE_URL`'s password.
+        let in_urls: Vec<String> = task_env
+            .iter()
+            .map(|e| e.value.as_str())
+            .chain(process.iter().map(|(_, value)| value.as_str()))
+            .filter(|value| value.contains("://"))
+            .flat_map(|value| url_secrets(value, &patterns))
+            .collect();
+        values.extend(in_urls);
 
         Self {
             values: masked(values),
@@ -354,7 +595,7 @@ mod tests {
     #[test]
     fn each_line_of_a_secret_of_several_is_masked() {
         let key = "-----BEGIN KEY-----\r\nMIIBOgIBAAJBAKj34\nGkxF0d==\nab==\n-----END KEY-----";
-        let output = Redactor::build(&env(&[("TLS_PRIVATE_KEY", key)]), |_| None, None, None);
+        let output = Redactor::build(&env(&[("TLS_PRIVATE_KEY", key)]), &[], None, None);
         let r = output.clone().with_lines();
         let log = format!("before\n{}\nafter\n", key.replace("\r\n", "\n"));
         let by_line: String = log
@@ -385,7 +626,7 @@ mod tests {
         let kubeconfig = "apiVersion: v1\nkind: Config\nclusters:\n- name: default\n  cluster:\n    server: https://10.0.0.1:6443";
         let r = Redactor::build(
             &env(&[("GCP_CREDENTIAL", credential), ("KUBE_TOKEN", kubeconfig)]),
-            |_| None,
+            &[],
             None,
             None,
         )
@@ -443,7 +684,7 @@ mod tests {
                 ("DOTENV_SECRET", dotenv),
                 ("GCP_CREDENTIAL", json),
             ]),
-            |_| None,
+            &[],
             None,
             None,
         );
@@ -484,7 +725,7 @@ mod tests {
                 optional: false,
             }),
         };
-        let r = Redactor::build(&[secret], |_| None, Some(String::new()), None);
+        let r = Redactor::build(&[secret], &[], Some(String::new()), None);
         assert_eq!(r.redact("abcdefghijkl"), "abcdefghijkl");
     }
 
@@ -585,7 +826,7 @@ mod tests {
                 ("REGION", "us-east-1"),
                 ("DB_PASSWORD", "hunter2!!"),
             ]),
-            |_| None,
+            &[],
             None,
             None,
         );
@@ -597,7 +838,7 @@ mod tests {
     fn short_values_and_nonsensitive_names_are_left_alone() {
         let r = Redactor::build(
             &env(&[("APP_KEY", "1"), ("REGION", "us-east-1")]),
-            |_| None,
+            &[],
             None,
             None,
         );
@@ -614,7 +855,7 @@ mod tests {
                 ("MY_TOKEN", "tok-longvalue"),
                 ("WITCHCRAFT_VAL", "abracadabra"),
             ]),
-            |_| None,
+            &[],
             Some("WITCHCRAFT".to_string()),
             None,
         );
@@ -625,7 +866,10 @@ mod tests {
     fn empty_patterns_disable_name_masking_but_redact_env_still_works() {
         let r = Redactor::build(
             &env(&[("API_TOKEN", "tok-longvalue")]),
-            |k| (k == "DATABASE_URL").then(|| "postgres://u:p@host/db".to_string()),
+            &[(
+                "DATABASE_URL".to_string(),
+                "postgres://u:p@host/db".to_string(),
+            )],
             Some(String::new()), // disable name-based masking
             Some("DATABASE_URL".to_string()),
         );
@@ -647,7 +891,7 @@ mod tests {
                 optional: false,
             }),
         };
-        let r = Redactor::build(&[e], |_| None, None, None);
+        let r = Redactor::build(&[e], &[], None, None);
         assert_eq!(r.redact("key=file-secret-xyz"), "key=***");
     }
 
@@ -656,10 +900,408 @@ mod tests {
         // A secret that is a superstring of another must not leave a dangling tail.
         let r = Redactor::build(
             &env(&[("A_TOKEN", "abcdef"), ("B_TOKEN", "abcdefghij")]),
-            |_| None,
+            &[],
             None,
             None,
         );
         assert_eq!(r.redact("x abcdefghij y"), "x *** y");
+    }
+
+    fn process(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// An API key is masked by its name, `API_KEY` alone or at the end of
+    /// one, in any case; and a passphrase. Dummy values only.
+    #[test]
+    fn an_api_key_is_masked_by_its_name() {
+        let r = Redactor::build(
+            &env(&[
+                ("ANTHROPIC_API_KEY", "sk-ant-dummy-0001"),
+                ("OPENAI_API_KEY", "sk-dummy-0002"),
+                ("API_KEY", "dummy-0003"),
+                ("google_api_key", "dummy-0004"),
+                ("GPG_PASSPHRASE", "dummy-0005"),
+            ]),
+            &[],
+            None,
+            None,
+        );
+        assert_eq!(
+            r.redact("sk-ant-dummy-0001 sk-dummy-0002 dummy-0003 dummy-0004 dummy-0005"),
+            "*** *** *** *** ***"
+        );
+    }
+
+    /// The siblings a secret's name is said with were masked before, and
+    /// still are.
+    #[test]
+    fn a_token_a_secret_and_a_password_are_masked_by_their_name() {
+        let r = Redactor::build(
+            &env(&[
+                ("GITHUB_TOKEN", "dummy-token"),
+                ("CLIENT_SECRET", "dummy-secret"),
+                ("PGPASSWORD", "dummy-password"),
+                ("AWS_ACCESS_KEY_ID", "dummy-access"),
+                ("TLS_PRIVATE_KEY", "dummy-private"),
+                ("STRIPE_APIKEY", "dummy-apikey"),
+            ]),
+            &[],
+            None,
+            None,
+        );
+        assert_eq!(
+            r.redact(
+                "dummy-token dummy-secret dummy-password dummy-access dummy-private dummy-apikey"
+            ),
+            "*** *** *** *** *** ***"
+        );
+    }
+
+    /// A name that holds `KEY` and says nothing of a secret is not masked,
+    /// nor a value too short to be one.
+    #[test]
+    fn a_key_that_is_no_secret_and_a_short_value_are_left_alone() {
+        let r = Redactor::build(
+            &env(&[
+                ("PUBLIC_KEY", "ssh-ed25519 AAAAdummy"),
+                ("KEY_PATH", "/etc/keys/deploy"),
+                ("SSH_KEY_PATH", "/home/u/.ssh/id"),
+                ("SORT_KEY", "created_at"),
+                ("ANTHROPIC_API_KEY", "abc"),
+                ("OPENAI_API_KEY", ""),
+            ]),
+            &process(&[("ANTHROPIC_API_KEY", "xyz"), ("OPENAI_API_KEY", "")]),
+            None,
+            None,
+        );
+        assert!(r.is_empty(), "{r:?}");
+        assert_eq!(r.redact("abc xyz created_at"), "abc xyz created_at");
+    }
+
+    /// A key the engine holds and a task inherits is masked by its name,
+    /// as one the task declares is.
+    #[test]
+    fn an_inherited_api_key_is_masked_by_its_name() {
+        let r = Redactor::build(
+            &[],
+            &process(&[
+                ("ANTHROPIC_API_KEY", "sk-ant-dummy-inherited"),
+                ("DAGRON_JWT_SECRET", "dummy-jwt-secret"),
+                ("DAGRON_ENV_KEK", "dummy-kek-0123456789"),
+                ("DAGRON_ENV_KEK_OLD", "dummy-kek-old-0123"),
+                (
+                    "DOCKER_AUTH_CONFIG",
+                    "{\"auths\":{\"r\":{\"auth\":\"ZHVtbXk=\"}}}",
+                ),
+                ("DAGRON_ENV_KEK_PROVIDER", "local"),
+                ("HOME", "/home/dagron"),
+            ]),
+            None,
+            None,
+        );
+        assert_eq!(
+            r.redact("key sk-ant-dummy-inherited jwt dummy-jwt-secret home /home/dagron"),
+            "key *** jwt *** home /home/dagron"
+        );
+        assert_eq!(
+            r.redact("dummy-kek-0123456789 dummy-kek-old-0123 local"),
+            "*** *** local",
+            "a KEK is masked, its provider is not"
+        );
+        assert_eq!(
+            r.redact("{\"auths\":{\"r\":{\"auth\":\"ZHVtbXk=\"}}}"),
+            "***"
+        );
+        // Not with masking by name off.
+        let r = Redactor::build(
+            &[],
+            &process(&[("ANTHROPIC_API_KEY", "sk-ant-dummy-inherited")]),
+            Some(String::new()),
+            None,
+        );
+        assert!(r.is_empty());
+    }
+
+    /// What of the engine's environment names a secret and holds none is
+    /// not masked: its working directory, its own settings of that kind,
+    /// where a secret is kept, a flag and a number. Each would mask what
+    /// many a task prints that is no secret.
+    #[test]
+    fn an_inherited_setting_that_names_a_secret_is_left_alone() {
+        let r = Redactor::build(
+            &[],
+            &process(&[
+                ("PWD", "/home/dagron"),
+                ("OLDPWD", "/home"),
+                ("DAGRON_TASK_SECRET_ENV", "secret"),
+                ("DAGRON_IMAGE_PULL_SECRETS", "regcred"),
+                ("DAGRON_TASK_AUTOMOUNT_SA_TOKEN", "false"),
+                ("DAGRON_SECRETS_DIR", "/run/dagron/secrets"),
+                ("CI_GITHUB_TOKEN_FILE", "/etc/dagron-ci/token"),
+                ("SERVICE_ACCOUNT_TOKEN_PATH", "/var/run/token"),
+                ("DAGRON_OIDC_TOKEN_SECS", "3600"),
+                ("DAGRON_MCP_ALLOW_PLAINTEXT_TOKEN", "TRUE"),
+            ]),
+            None,
+            None,
+        );
+        assert!(r.is_empty(), "{r:?}");
+        // A task's own var of one of those names is masked as before.
+        let r = Redactor::build(
+            &env(&[("DAGRON_TASK_SECRET_ENV", "dummy-value")]),
+            &[],
+            None,
+            None,
+        );
+        assert_eq!(r.redact("dummy-value"), "***");
+        assert!(inherited_by_name("ANTHROPIC_API_KEY"));
+        assert!(inherited_by_name("db_password"));
+        for name in [
+            "PWD",
+            "DAGRON_TASK_SECRET_ENV",
+            "DAGRON_ENV_KEK_PROVIDER",
+            "CI_GITHUB_TOKEN_FILE",
+            "HOME",
+            "PUBLIC_KEY",
+        ] {
+            assert!(!inherited_by_name(name), "{name}");
+        }
+    }
+
+    /// A name `DAGRON_REDACT_ENV` lists is masked wherever its value comes
+    /// from: the engine's environment, the task's own, or both with values
+    /// of their own. Whatever the name, and a flag too: it was asked for.
+    #[test]
+    fn a_redact_env_name_is_masked_inherited_or_declared() {
+        let only = |task: &[(&str, &str)], engine: &[(&str, &str)]| {
+            Redactor::build(
+                &env(task),
+                &process(engine),
+                None,
+                Some(" ANTHROPIC_API_KEY , MY_DSN".to_string()),
+            )
+        };
+        let declared = only(&[("MY_DSN", "postgres://u:dummy@h/db")], &[]);
+        assert_eq!(declared.redact("dsn postgres://u:dummy@h/db"), "dsn ***");
+        let inherited = only(&[], &[("MY_DSN", "postgres://u:dummy@h/db")]);
+        assert_eq!(inherited.redact("dsn postgres://u:dummy@h/db"), "dsn ***");
+        let both = only(
+            &[("ANTHROPIC_API_KEY", "sk-ant-dummy-task")],
+            &[("ANTHROPIC_API_KEY", "sk-ant-dummy-engine")],
+        );
+        assert_eq!(
+            both.redact("sk-ant-dummy-task sk-ant-dummy-engine"),
+            "*** ***"
+        );
+        // With masking by name off, as it was asked for by name.
+        let r = Redactor::build(
+            &env(&[("MY_DSN", "postgres://u:dummy@h/db")]),
+            &[],
+            Some(String::new()),
+            Some("MY_DSN".to_string()),
+        );
+        assert_eq!(r.redact("postgres://u:dummy@h/db"), "***");
+        let flag = only(&[], &[("MY_DSN", "true")]);
+        assert_eq!(flag.redact("true"), "***");
+    }
+
+    /// A URL's password is masked whatever the value's name, declared or
+    /// inherited, in the URL and alone; the rest of the URL is kept.
+    #[test]
+    fn a_url_s_password_is_masked_whatever_its_name() {
+        let r = Redactor::build(
+            &env(&[("DATABASE_URL", "postgres://app:dummy-pw-0001@db:5432/app")]),
+            &process(&[
+                ("MQTT_URL", "mqtt://broker:dummy-pw-0002@mqtt.local:1883"),
+                ("REDIS_URL", "redis://:dummy-pw-0003@cache:6379/0"),
+                ("HTTPS_PROXY", "http://proxy-user:dummy-pw-0004@proxy:3128"),
+                (
+                    "AZURE_STORE",
+                    "https://acct:dummy-pw-0005@blob.example.net/c",
+                ),
+            ]),
+            None,
+            None,
+        );
+        for (printed, shown) in [
+            (
+                "postgres://app:dummy-pw-0001@db:5432/app",
+                "postgres://app:***@db:5432/app",
+            ),
+            ("pw=dummy-pw-0001", "pw=***"),
+            (
+                "mqtt://broker:dummy-pw-0002@mqtt.local:1883",
+                "mqtt://broker:***@mqtt.local:1883",
+            ),
+            (
+                "redis://:dummy-pw-0003@cache:6379/0",
+                "redis://:***@cache:6379/0",
+            ),
+            ("dummy-pw-0004 dummy-pw-0005", "*** ***"),
+            ("app@db broker proxy-user", "app@db broker proxy-user"),
+        ] {
+            assert_eq!(r.redact(printed), shown, "{printed}");
+        }
+    }
+
+    /// A percent-encoded password is masked as it is and decoded; several
+    /// URLs in one value are each read.
+    #[test]
+    fn a_percent_encoded_password_and_a_list_of_urls() {
+        let r = Redactor::build(
+            &env(&[(
+                "BROKERS",
+                "amqp://u:dummy%40pw%2F01@a:5672/v, amqp://u:dummy-pw-0002@b:5672/v",
+            )]),
+            &[],
+            None,
+            None,
+        );
+        assert_eq!(r.redact("amqp://u:dummy%40pw%2F01@a"), "amqp://u:***@a");
+        assert_eq!(r.redact("it is dummy@pw/01"), "it is ***");
+        assert_eq!(r.redact("dummy-pw-0002"), "***");
+    }
+
+    /// A character of several bytes right before a scheme (a quote of a
+    /// prose value, CJK, an emoji) ends the scheme, and the URL is read: the
+    /// build does not panic on where the scheme starts.
+    #[test]
+    fn a_url_after_a_character_of_several_bytes_is_read() {
+        let r = Redactor::build(
+            &env(&[
+                ("NOTE", "see “https://u:dummy-pw-0001@h/x” for it"),
+                ("CJK", "数据库postgres://app:dummy-pw-0002@db/app"),
+            ]),
+            &process(&[("EMOJI", "🔑redis://:dummy-pw-0003@cache:6379")]),
+            None,
+            None,
+        );
+        assert_eq!(
+            r.redact("“https://u:dummy-pw-0001@h/x”"),
+            "“https://u:***@h/x”"
+        );
+        assert_eq!(r.redact("dummy-pw-0002 dummy-pw-0003"), "*** ***");
+    }
+
+    /// A URL quoted or bracketed in prose: its last value is masked without
+    /// what closes it, so a task that prints the value alone shows `***`.
+    #[test]
+    fn a_url_in_prose_does_not_take_in_what_closes_it() {
+        let r = Redactor::build(
+            &env(&[
+                (
+                    "NOTE",
+                    "see “https://h.example.com/?token=dummy-tok-0001” for it",
+                ),
+                (
+                    "ALSO",
+                    "(see https://h.example.com/x?access_token=dummy-tok-0002).",
+                ),
+            ]),
+            &[],
+            None,
+            None,
+        );
+        assert_eq!(
+            r.redact("“https://h.example.com/?token=dummy-tok-0001”"),
+            "“https://h.example.com/?token=***”"
+        );
+        assert_eq!(r.redact("dummy-tok-0001 dummy-tok-0002"), "*** ***");
+        let prose = r.redact("(see https://h.example.com/x?access_token=dummy-tok-0002).");
+        assert!(!prose.contains("dummy-tok"), "{prose}");
+    }
+
+    /// A URL with no password, an empty one, or no credentials at all has
+    /// nothing masked: neither the URL nor the user's name.
+    #[test]
+    fn a_url_with_no_password_masks_nothing() {
+        let r = Redactor::build(
+            &env(&[
+                ("REPO", "ssh://git@github.com/acme/widgets.git"),
+                ("DB", "postgres://app:@db:5432/app"),
+                ("SITE", "https://example.com/path?q=1#frag"),
+                ("NOT_A_URL", "://dummy:pw@x"),
+            ]),
+            &process(&[(
+                "DAGRON_CHECKOUT_TOKEN_URL",
+                "https://mint.example.com/token",
+            )]),
+            None,
+            None,
+        );
+        assert!(r.is_empty(), "{r:?}");
+    }
+
+    /// A weak password (short, a placeholder, the user's own name, one
+    /// character over and over, a template) is not masked alone, which would
+    /// mask the word wherever it is printed: the URL is masked by its
+    /// `user:password`, and the user with it.
+    #[test]
+    fn a_weak_password_masks_the_url_and_not_the_word() {
+        let r = Redactor::build(
+            &env(&[
+                ("A_URL", "postgres://app:x@db/app"),
+                ("B_URL", "postgres://svc:pass@db/app"),
+                ("C_URL", "postgres://dagron:dagron@postgres:5432/workflow"),
+                ("D_URL", "postgres://ops:xxxxxx@db/app"),
+                ("E_URL", "postgres://ci:${DB_PASS}@db/app"),
+            ]),
+            &[],
+            None,
+            None,
+        );
+        assert_eq!(r.redact("postgres://app:x@db/app"), "postgres://***@db/app");
+        assert_eq!(
+            r.redact("postgres://svc:pass@db/app"),
+            "postgres://***@db/app"
+        );
+        assert_eq!(
+            r.redact("postgres://dagron:dagron@postgres:5432/workflow"),
+            "postgres://***@postgres:5432/workflow"
+        );
+        assert_eq!(r.redact("postgres://ops:xxxxxx@db"), "postgres://***@db");
+        assert_eq!(r.redact("postgres://ci:${DB_PASS}@db"), "postgres://***@db");
+        let words = "x pass a passing dagron run xxxxxx ${DB_PASS}";
+        assert_eq!(r.redact(words), words, "no word is masked alone");
+    }
+
+    /// A query parameter that names a secret is masked, its name kept; one
+    /// that does not is not.
+    #[test]
+    fn a_query_parameter_that_names_a_secret_is_masked() {
+        let r = Redactor::build(
+            &env(&[(
+                "PG_DSN",
+                "postgres://db:5432/app?sslmode=verify-full&sslpassword=dummy-key-pass&application_name=etl",
+            )]),
+            &process(&[
+                ("HOOK", "https://hooks.example.com/x?access_token=dummy-tok-0001#top"),
+                ("WEAK", "https://h.example.com/?password=pass"),
+            ]),
+            None,
+            None,
+        );
+        assert_eq!(
+            r.redact("?sslmode=verify-full&sslpassword=dummy-key-pass&application_name=etl"),
+            "?sslmode=verify-full&sslpassword=***&application_name=etl"
+        );
+        assert_eq!(r.redact("access_token=dummy-tok-0001"), "access_token=***");
+        assert_eq!(r.redact("/?password=pass"), "/?***");
+        assert_eq!(r.redact("pass verify-full etl"), "pass verify-full etl");
+        // With masking by name off, a parameter's name names nothing.
+        let r = Redactor::build(
+            &[],
+            &process(&[(
+                "HOOK",
+                "https://h.example.com/x?access_token=dummy-tok-0001",
+            )]),
+            Some(String::new()),
+            None,
+        );
+        assert!(r.is_empty(), "{r:?}");
     }
 }

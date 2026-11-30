@@ -34,7 +34,11 @@
 //! service gives one, is minted for that attempt alone, reaches the fetch and
 //! nothing else (never the task), and is sent only over https.
 //!
-//! **Tools.** `tools: [node]` installs, with the step runner, the Node.js
+//! **Tools.** `tools: [connector]` installs, with the step runner,
+//! `dagron-step-connector`, the adapter a `step: connector` task runs in a
+//! connector's own image (dagron-core's steps add it to such a task; a task
+//! that asks for a tool where no `DAGRON_CI_EXEC_IMAGE` installs it is
+//! refused). `tools: [node]` installs, with the step runner, the Node.js
 //! a JavaScript action runs on: one build that runs in an image of any
 //! libc, beside `dagron-ci-exec` at `/dagron/bin/node`. It is over 100 MB,
 //! so a task that names it alone is given it.
@@ -81,8 +85,17 @@ pub const ENV_ACTIONS_DIR: &str = "DAGRON_ACTIONS_DIR";
 pub const MAX_ACTIONS: usize = 32;
 
 /// The tools a task may ask to be installed with the step runner: Node.js,
-/// for a step that runs a JavaScript action.
-pub const TOOLS: &[&str] = &["node"];
+/// for a step that runs a JavaScript action; `connector`, the adapter a
+/// `step: connector` task runs in a connector's own image
+/// (`dagron-step-connector`).
+pub const TOOLS: &[&str] = &["node", "connector"];
+
+/// The programs installed at [`TOOLS_DIR`] that a task runs as its own (a step
+/// that runs in the task's image: `step: connector`'s adapter). The Docker
+/// executor runs one as the container's entrypoint, in place of the image's,
+/// as Kubernetes runs any task's command; anything else under [`TOOLS_DIR`]
+/// (the step runner, run by a CI task's shell) is left to the image's.
+pub const STEP_PROGRAMS: &[&str] = &["dagron-step-connector"];
 
 /// `workspace:` on a task. `{}` asks for a workspace of no particular size.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]

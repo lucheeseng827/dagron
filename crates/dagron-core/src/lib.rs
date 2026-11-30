@@ -36,6 +36,7 @@ pub(crate) fn env_lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+pub mod agent;
 pub mod archive;
 /// A task's way into its run's artifacts over dagron-api's API
 /// (`artifact_api: true`), and the credential it is given for it.
@@ -48,6 +49,9 @@ pub mod confine;
 /// A process's connections against its database's, login's and server's
 /// limits.
 pub mod connections;
+/// Conversations, their inbox and their step journal: the shared types
+/// and their contract; the queries are each backend's.
+pub mod conversation;
 pub mod dag;
 pub mod db;
 /// A Docker daemon of a task's own, beside it (`docker_daemon: true`).
@@ -56,6 +60,9 @@ pub mod envpolicy;
 pub mod expand;
 pub mod fault;
 pub mod forge_token;
+/// The in-flight valve every door a run is made through asks
+/// (`MAX_INFLIGHT_RUNS`, `MAX_INFLIGHT_TASKS`).
+pub mod inflight;
 /// The `/metrics` datastore gauges in two tiers, each cached on its own.
 #[cfg(feature = "ops")]
 pub mod gauges;
@@ -69,16 +76,29 @@ pub mod oidc;
 pub mod privileged;
 pub mod protected;
 pub mod quota_wait;
+/// A read of the run history bounded by time and paged by a cursor
+/// (`since`, `until`, `cursor`, `DAGRON_RUN_LIST_MAX_DAYS`).
+#[cfg(feature = "ops")]
+pub mod runlist;
+/// History read from a read replica where one is named
+/// (`DATABASE_REPLICA_URL`), while it is within the horizon of its primary.
+pub mod replica;
 /// The remote runner protocol's wire types.
 pub mod runner;
 /// Which stores a task may read its secrets from, and reading them.
 pub mod secrets;
 /// The containers a task has beside it while it runs (`services:`).
 pub mod service;
+/// Steps dagron knows (`step: csv-clean`, configured by `with:`): checked by
+/// the step's own rules, and made ordinary leaves at expansion.
+pub mod steps;
 /// The reconcile loop's sweeps, by name, scope and default cadence.
 pub mod sweep;
 /// The model tokens a task reports it spent; and, in the enterprise build,
 /// the meter and the budgets held on it (`budget: { tokens }`).
 pub mod tokens;
+/// Template libraries: merging a spec's `use:` imports into its `templates:`,
+/// the same way for every door a spec comes through.
+pub mod uses;
 /// The directory a task starts in, made for each attempt (`workspace:`).
 pub mod workspace;

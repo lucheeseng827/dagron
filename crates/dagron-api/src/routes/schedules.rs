@@ -256,12 +256,12 @@ pub async fn update_schedule(
         .ok_or((StatusCode::NOT_FOUND, format!("schedule '{id}' not found")))?;
 
     let was_enabled = current.enabled != 0;
-    let cron_changed = body.cron_expr.as_ref().map_or(false, |e| e != &current.cron_expr);
+    let cron_changed = body.cron_expr.as_ref().is_some_and(|e| e != &current.cron_expr);
     let cron_expr = body.cron_expr.unwrap_or_else(|| current.cron_expr.clone());
     // Timezone: a present key overrides (normalized, empty → UTC); absent keeps
     // the stored zone. A zone change moves the wall-clock fire, so it recomputes
     // next_fire_at just like a cron change.
-    let tz_changed = body.timezone.as_ref().map_or(false, |t| {
+    let tz_changed = body.timezone.as_ref().is_some_and(|t| {
         let t = t.trim();
         let t = if t.is_empty() { "UTC" } else { t };
         t != current.timezone

@@ -187,6 +187,7 @@ fn a_v2_fan_in_compiles_to_both_edges_without_a_caller_supplied_graph() {
     // still exact. Under v1 this same plan produced a single edge.
     let plan: PlanResponse = serde_json::from_str(CAPTURED_V2_FAN_IN).unwrap();
     let spec = compile(&PlanEnvelope {
+        provenance: None,
         plan,
         graph: None,
         options: CompileOptions {
@@ -256,6 +257,7 @@ fn an_empty_plan_parses_as_success_not_failure() {
 fn the_golden_plan_compiles_end_to_end() {
     let plan: PlanResponse = serde_json::from_str(GOLDEN).unwrap();
     let envelope = PlanEnvelope {
+        provenance: None,
         plan,
         graph: None,
         options: CompileOptions {
@@ -272,7 +274,7 @@ fn the_golden_plan_compiles_end_to_end() {
 
 #[test]
 fn the_contract_version_is_stamped() {
-    assert_eq!(WIRE_CONTRACT_VERSION, "planner-embed/5");
+    assert_eq!(WIRE_CONTRACT_VERSION, "planner-embed/7");
 }
 
 /// Captured verbatim from the real planner, not hand-written:
@@ -314,6 +316,7 @@ fn real_planner_output_compiles_into_a_run_graph() {
         serde_json::from_str(CAPTURED_FROM_PLANNER_CLI).expect("real planner output must parse");
 
     let spec = compile(&PlanEnvelope {
+        provenance: None,
         plan,
         graph: None,
         options: CompileOptions {
@@ -447,6 +450,147 @@ const CAPTURED_V4_COLD_PLAN: &str = r#"{
   ]
 }"#;
 
+/// Captured verbatim from the real planner at contract v6: the same project as
+/// [`CAPTURED_V4_COLD_PLAN`], planned with no state file, now saying it is cold.
+///
+/// ```sh
+/// freshet plan --project ./models --state ./state.json --sql postgres --json
+/// ```
+const CAPTURED_V6_COLD_PLAN: &str = r#"{
+  "models": [
+    {
+      "name": "events",
+      "reason": "directly_changed",
+      "unit": "full_model",
+      "depends_on": [],
+      "sql": {
+        "dialect": "postgres",
+        "statements": [
+          "BEGIN",
+          "DROP TABLE IF EXISTS events",
+          "CREATE TABLE events AS\nselect dt, user_id, n from raw_events",
+          "COMMIT"
+        ],
+        "atomic": true
+      }
+    },
+    {
+      "name": "daily",
+      "reason": "directly_changed",
+      "unit": "full_model",
+      "depends_on": [
+        "events"
+      ],
+      "sql": {
+        "dialect": "postgres",
+        "statements": [
+          "BEGIN",
+          "DROP TABLE IF EXISTS daily",
+          "CREATE TABLE daily AS\nselect dt, sum(n) as total from events group by dt",
+          "COMMIT"
+        ],
+        "atomic": true
+      }
+    }
+  ],
+  "cold": true
+}"#;
+
+/// Captured verbatim from the real planner at contract v7: the same project, with one
+/// run of `events` recorded at 40 seconds, so the effort map `submit` sends carries
+/// `cost.measured`.
+///
+/// ```sh
+/// freshet cost record --project ./models --model events --value 40 --unit seconds
+/// freshet submit --project ./models --state ./state.json --dry-run --no-graph   # its `plan`
+/// ```
+const CAPTURED_V7_MEASURED_PLAN: &str = r#"{
+  "models": [
+    {
+      "name": "events",
+      "reason": "directly_changed",
+      "unit": "full_model",
+      "depends_on": []
+    },
+    {
+      "name": "daily",
+      "reason": "directly_changed",
+      "unit": "full_model",
+      "depends_on": [
+        "events"
+      ]
+    }
+  ],
+  "cost": {
+    "total_millicu": 2000,
+    "per_model": [
+      {
+        "model": "events",
+        "millicu": 1000,
+        "basis": "table_full"
+      },
+      {
+        "model": "daily",
+        "millicu": 1000,
+        "basis": "table_full"
+      }
+    ],
+    "unpruned_millicu": 2000,
+    "measured": {
+      "unit": "seconds",
+      "total": 80.0,
+      "measured": 40.0,
+      "per_cu": 40.0,
+      "unpruned": 80.0,
+      "avoided": 0.0,
+      "per_model": [
+        {
+          "model": "events",
+          "value": 40.0,
+          "source": "measured"
+        },
+        {
+          "model": "daily",
+          "value": 40.0,
+          "source": "extrapolated"
+        }
+      ]
+    }
+  },
+  "cold": true
+}"#;
+
+#[test]
+fn a_v7_plan_priced_from_measured_runs_compiles_as_a_v6_one_did() {
+    // This crate does not mirror `cost`, measured or not: the plan it reads, and the
+    // run it compiles, are the ones a v6 plan of the same project gives.
+    let plan: PlanResponse = serde_json::from_str(CAPTURED_V7_MEASURED_PLAN).expect("v7 parses");
+    assert!(plan.cold);
+    assert_eq!(plan.models.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["events", "daily"]);
+    let spec = compile(&PlanEnvelope {
+        provenance: None,
+        plan,
+        graph: None,
+        options: CompileOptions { command_template: vec!["run".into(), "{{ model }}".into()], ..Default::default() },
+    })
+    .expect("a v7 plan compiles");
+    assert_eq!(spec.tasks[1].depends_on, vec!["events"]);
+}
+
+#[test]
+fn a_v6_plan_says_when_it_was_made_with_no_state() {
+    let cold: PlanResponse = serde_json::from_str(CAPTURED_V6_COLD_PLAN).expect("v6 parses");
+    assert!(cold.cold, "the planner said so");
+    assert_eq!(cold.models.len(), 2);
+    // A plan from before v6, and a warm one, carry no key: both read as not cold.
+    let older: PlanResponse = serde_json::from_str(CAPTURED_V4_COLD_PLAN).unwrap();
+    assert!(!older.cold);
+    // And the key round-trips only when true, as the planner writes it.
+    let again = serde_json::to_value(&cold).unwrap();
+    assert_eq!(again["cold"], true);
+    assert!(serde_json::to_value(&older).unwrap().get("cold").is_none());
+}
+
 #[test]
 fn a_v4_plan_carries_the_statements_that_perform_each_rebuild() {
     let plan: PlanResponse = serde_json::from_str(CAPTURED_V4_RESTATEMENT).expect("v4 parses");
@@ -472,6 +616,7 @@ fn a_v4_plan_compiles_into_dagron_step_sql_tasks() {
     // The recipe the README documents: the statements travel in an env var, never
     // through a shell command line.
     let envelope = PlanEnvelope {
+        provenance: None,
         plan: serde_json::from_str(CAPTURED_V4_COLD_PLAN).unwrap(),
         graph: None,
         options: CompileOptions {

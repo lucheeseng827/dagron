@@ -1,0 +1,28 @@
+[package]
+name = "dagron-recipe"
+version = "0.1.0"
+edition = "2021"
+# MSRV — see the root Cargo.toml for how 1.88 was measured.
+rust-version = "1.88"
+description = "dagron's declarative cleaning language (the recipe dagron-step-csv runs): parsed and checked, no rows and no I/O, so every door a workflow comes through checks a recipe by the step's own rules."
+
+[lib]
+name = "dagron_recipe"
+path = "src/lib.rs"
+
+[dependencies]
+# The YAML parser dagron-core reads workflows with (YAML 1.2: `NO` is a string,
+# not `false`), so a recipe means the same thing as the workflow around it.
+serde_yaml = "0.9"
+# `replace: { pattern }`. Linear time in the input whatever the pattern (no
+# backtracking), which is what makes a pattern safe to take from a recipe's
+# author; compiled under a size limit (`pattern`). Already in the lock.
+regex = "1"
+
+# What the schema is held to (tests/schema.rs): a validator an editor would
+# use, run over a corpus of recipes beside the parser, and the two must agree.
+# Test-only, and without fetching remote references.
+[dev-dependencies]
+jsonschema = { version = "0.61", default-features = false }
+serde_json = "1"
+serde_yaml = "0.9"

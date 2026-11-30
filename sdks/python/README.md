@@ -7,10 +7,10 @@ redrive dead letters, wire up GitOps — without writing REST calls by hand.
 - **Zero dependencies.** Standard library only (`json` + `urllib`).
 - **Two layers:** `Dag` (a validating spec builder) and `Client` (a typed wrapper
   over the authenticated `dagron-api` gateway).
-- **Full coverage.** `0.9.0` covers the whole `dagron-api` HTTP surface and the
-  engine's whole `TaskSpec` — see [`ROADMAP.md`](ROADMAP.md) for the endpoint
-  matrix and what's next. The SDK's version tracks the API version it speaks to,
-  so `0.9.x` means "covers the 0.9 gateway".
+- **Full coverage.** `0.12.0` covers the client-facing `dagron-api` HTTP surface and the
+  engine's authoring `TaskSpec` — see [`ROADMAP.md`](ROADMAP.md) for the endpoint
+  matrix, what is deliberately left out, and what's next. The SDK's version tracks the API version it speaks to,
+  so `0.12.x` means "covers the 0.12 gateway".
 
 ## Install
 
@@ -35,10 +35,14 @@ print(dag.to_json())    # valid dagron input (YAML is a JSON superset)
 (`max_attempts`, `retry_delay_secs`, `retry_max_delay_secs`, `retry_on_timeout`,
 `retry_budgets`, `timeout_secs`), flow control (`when`, `trigger_rule`, `hook`,
 `allow_failure`), fan-out (`with_items`, `with_param`, `instance_key`),
-scheduling (`runner_class`, `pool`, `priority`, `gang`) and the rest
-(`cache`, `repeat`, `produces`, `isolation`). `Dag(...)` takes the spec-level
-block: `parameters`, `tags`, `environment`, `task_defaults`, `run_timeout_secs`,
-`max_active_runs`, `result_from`, `budget`, `deadline`, `notify`, `on_datasets`.
+scheduling (`runner_class`, `pool`, `priority`, `gang`), containers beside the
+task (`services`, secrets included), variables from earlier tasks (`env_from`,
+`with_output_of`), its workspace and image (`workspace`, `image_pull_policy`,
+`docker_daemon`, `privileged`) and the rest (`cache`, `repeat`, `produces`,
+`isolation`). `Dag(...)` takes the spec-level block: `parameters`, `tags`,
+`environment`, `task_defaults`, `run_timeout_secs`, `max_active_runs` (with
+`concurrency_key` and `when_full`), `result_from`, `budget`, `deadline`,
+`notify`, `on_datasets`.
 
 Beyond leaf tasks, a task can be a **call** into a template, a **chain** into
 another saved workflow, or one of the command-less kinds:
@@ -52,6 +56,33 @@ dag.task("run-build", template="build", arguments={"target": "debug"})
 dag.approval("sign-off", depends_on=["run-build"], timeout_secs=3600)
 dag.sensor("settle", duration="5m", depends_on=["sign-off"])
 dag.trigger("publish", "publish-artifacts", depends_on=["settle"])
+```
+
+A **step** task runs a step dagron knows (`csv-clean`, `sql-export`,
+`http-extract`, `file-fetch`, `connector`), which supplies the command and
+image; `with_` configures it (emitted as `with:`). `Client.list_steps()` says
+what a server knows, and `Client.check_step()` checks a `with_` by the step's
+own rules before anything is saved:
+
+```python
+dag = Dag("orders")
+raw = dag.step("extract", "sql-export", with_={
+    "engine": "postgres",
+    "dsn": "postgres://shop@db:5432/shop",   # the password comes from SQL_PASSWORD
+    "query": "SELECT id, email FROM orders",
+    "output": "s3://raw/orders/{{ day }}.csv",
+}, env=[{"name": "SQL_PASSWORD", "value_from": "shop-db-password"}])
+dag.step("clean", "csv-clean@1", depends_on=[raw], with_={
+    "input": "s3://raw/orders/{{ day }}.csv",
+    "output": "s3://clean/orders/{{ day }}.csv",
+    "recipe": {"steps": [{"filter": {"email": "not_null"}}]},
+})
+
+# A database beside a test task, its password a secret:
+dag.task("test", image="rust:1", command=["cargo", "test"], services=[{
+    "name": "db", "image": "postgres:16-alpine", "ready": "pg_isready -h localhost",
+    "env": [{"name": "POSTGRES_PASSWORD", "value_from": "db-password"}],
+}])
 ```
 
 `to_spec()`/`to_json()` validate the graph client-side — unique names, known
@@ -110,7 +141,8 @@ except DagronError as e:
 **Runs** — `submit_run` · `list_runs` · `iter_runs` · `get_run` · `get_run_spec`
 · `get_run_graph` · `get_run_logs` · `get_task_logs` · `cancel_run` · `rerun_run`
 · `resubmit_run` · `retry_task` · `clear_task` · `approve_task` · `reject_task`
-· `list_approvals` · `stream_run` · `stream_events` · `wait_run` · `wait_for_run`
+· `list_approvals` · `stream_run` · `stream_events` · `follow_run_logs`
+· `follow_task_logs` · `get_task_attempts` · `get_task_output` · `read_task_output` · `wait_run` · `wait_for_run`
 · `set_triage` · `clear_triage` · `archive_run` · `list_archived_runs`
 · `get_archived_run`
 
@@ -130,7 +162,9 @@ except DagronError as e:
 · `set_dead_letter_settings`
 
 **Data & artifacts** — `list_datasets` · `list_dataset_events` · `put_artifact`
-· `get_artifact` · `artifact_exists` · `sync_artifacts`
+· `get_artifact` · `artifact_exists` · `list_run_artifacts` · `sync_artifacts`
+
+**Steps** — `list_steps` · `check_step`
 
 **Dead letters & GitOps** — `list_dead_letters` · `redrive_dead_letter`
 · `discard_dead_letter` · `list_git_repos` · `connect_git_repo`

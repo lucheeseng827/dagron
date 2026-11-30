@@ -1,0 +1,124 @@
+# from_fivetran_salesforce: a managed Fivetran connection (Salesforce into a
+# warehouse), moved to dagron. Fivetran runs its connectors on its own
+# platform, so there is no image to carry over: the move is to Airbyte's
+# Salesforce source, run by dagron in your own cluster, its objects landed in
+# your lake. Loading the warehouse from the lake is then a task of your own.
+#
+# The connection it replaces:
+#
+#   Connector    Salesforce, production org acme.my.salesforce.com
+#   Tables       Account, Opportunity
+#   Destination  Snowflake, schema SALESFORCE
+#   Frequency    every 6 hours
+#
+# How each part maps:
+#
+#   the connector's sign-in   → your own External Client App in Salesforce
+#                               (the OAuth 2.0 client credentials flow): its
+#                               consumer key is client_id, its secret a dagron
+#                               secret, and the org's My Domain URL domain_url.
+#                               (`auth_type: Client` is Airbyte's own connected
+#                               app, which only an Airbyte platform has.)
+#   selected tables           → with.streams: the objects' API names, as
+#                               Salesforce's describe gives them (Account,
+#                               Opportunity, My_Object__c)
+#   the destination           → with.output in the lake, then a load of your
+#                               own: Snowflake's COPY INTO from the lake, run
+#                               with dagron-step-sql (SQL_MODE: exec) as an
+#                               ordinary task after the cleans
+#   frequency: 6 hours        → a dagron schedule: "0 0 */6 * * *". Runs on one
+#                               day land under the same ds= prefix, each a full
+#                               read since `since`, the last one whole.
+#   history mode, re-syncs    → not carried over: a re-run of a day reads again
+#
+# Needs: the Docker or Kubernetes executor with DAGRON_CI_EXEC_IMAGE set, and
+# the dagron secrets SALESFORCE_CLIENT_SECRET, LAKE_ACCESS_KEY_ID and
+# LAKE_SECRET_ACCESS_KEY. airbyte/source-salesforce is licensed ELv2.
+name: from-fivetran-salesforce
+tags: [etl, extract, migrate]
+parameters:
+  ds: "2026-11-20"
+  since: "2024-01-01"
+  lake: s3://acme-lake
+param_schema:
+  ds:    { required: true, pattern: '\d{4}-\d{2}-\d{2}', description: "the day this run lands, YYYY-MM-DD" }
+  since: { required: true, pattern: '\d{4}-\d{2}-\d{2}', description: "where Salesforce is read from, YYYY-MM-DD" }
+  lake:  { required: true, enum: ["s3://acme-lake"], description: "the lake (pinned: a run cannot send the data elsewhere)" }
+task_defaults:
+  timeout_secs: 7200
+  max_attempts: 3
+  retry_delay_secs: 600
+  env:
+    - { name: AWS_REGION,            value: us-east-1 }
+    - { name: AWS_ACCESS_KEY_ID,     value_from: { secret: LAKE_ACCESS_KEY_ID } }
+    - { name: AWS_SECRET_ACCESS_KEY, value_from: { secret: LAKE_SECRET_ACCESS_KEY } }
+
+tasks:
+  - name: extract
+    step: connector
+    docker_image: airbyte/source-salesforce:2.11.2
+    env:
+      - { name: SALESFORCE_CLIENT_SECRET, value_from: { secret: SALESFORCE_CLIENT_SECRET } }
+    with:
+      config:
+        auth_type: ClientCredentials
+        domain_url: https://acme.my.salesforce.com
+        client_id: 3MVG9acmeConsumerKeyExample
+        client_secret: { from_env: SALESFORCE_CLIENT_SECRET }
+        is_sandbox: false
+        start_date: "{{ since }}"
+      streams: [Account, Opportunity]
+      output: "{{ lake }}/raw/salesforce/ds={{ ds }}/"
+
+  # Opportunities, typed: the amount a decimal, the close date a date, one row
+  # per Id. Salesforce's own field names, renamed to the warehouse's.
+  - name: clean_opportunities
+    depends_on: [extract]
+    step: csv-clean
+    with:
+      input:
+        url: "{{ lake }}/raw/salesforce/ds={{ ds }}/Opportunity.ndjson"
+        columns: [Id, AccountId, Name, StageName, Amount, CloseDate, IsClosed, IsWon, LastModifiedDate]
+        unknown: ignore
+      output: "{{ lake }}/clean/salesforce/opportunities/ds={{ ds }}/opportunities.parquet"
+      rejects: "{{ lake }}/rejects/salesforce/opportunities/ds={{ ds }}/opportunities.csv"
+      recipe:
+        steps:
+          - rename:
+              Id: id
+              AccountId: account_id
+              Name: name
+              StageName: stage
+              Amount: amount
+              CloseDate: close_date
+              IsClosed: is_closed
+              IsWon: is_won
+              LastModifiedDate: modified_at
+          - transform: { name: trim }
+          - filter:    { id: not_null }
+          - cast:      { amount: decimal(2), close_date: date, modified_at: timestamp }
+          - dedupe:    [id]
+
+  - name: clean_accounts
+    depends_on: [extract]
+    step: csv-clean
+    with:
+      input:
+        url: "{{ lake }}/raw/salesforce/ds={{ ds }}/Account.ndjson"
+        columns: [Id, Name, Industry, BillingCountry, AnnualRevenue, LastModifiedDate]
+        unknown: ignore
+      output: "{{ lake }}/clean/salesforce/accounts/ds={{ ds }}/accounts.parquet"
+      rejects: "{{ lake }}/rejects/salesforce/accounts/ds={{ ds }}/accounts.csv"
+      recipe:
+        steps:
+          - rename:
+              Id: id
+              Name: name
+              Industry: industry
+              BillingCountry: country
+              AnnualRevenue: annual_revenue
+              LastModifiedDate: modified_at
+          - transform: { name: trim }
+          - filter:    { id: not_null }
+          - cast:      { annual_revenue: decimal(2), modified_at: timestamp }
+          - dedupe:    [id]

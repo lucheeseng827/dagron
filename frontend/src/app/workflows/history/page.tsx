@@ -13,7 +13,9 @@ import RunWorkflowDialog from "@/components/RunWorkflowDialog";
 import { getRunGraph, getWorkflow, listWorkflowRuns } from "@/lib/dagron-api";
 import { statusColor, statusLabel } from "@/lib/adapter";
 import { errMsg } from "@/lib/err";
-import { absTime, timeAgo, duration } from "@/lib/time";
+import { absTime, timeAgo, timeCell, duration } from "@/lib/time";
+import { useAbsoluteTimes } from "@/lib/shell-prefs";
+import TimeFormatToggle from "@/components/TimeFormatToggle";
 import type { GraphResponse, RunSummary, TaskStatus, Workflow } from "@/types/dagron";
 
 const GRID_RUNS = 10; // columns in the run × task grid
@@ -44,6 +46,7 @@ function WorkflowHistoryPageInner() {
   const [graphs, setGraphs] = useState<Map<string, GraphResponse>>(new Map());
   const [error, setError] = useState<string | null>(null);
   const [page, setPage] = useState(0);
+  const [absolute] = useAbsoluteTimes();
   const [hasMore, setHasMore] = useState(false);
   // run id → which definition it ran (0 = the oldest on this page), filled in
   // by the Definition changes card once it has fetched the specs. Empty while
@@ -266,8 +269,8 @@ function WorkflowHistoryPageInner() {
             <span className="mono" style={{ color: "var(--blue)" }}>
               {r.id.slice(0, 8)}
             </span>
-            <span style={{ color: "var(--muted)" }} title={absTime(r.created_at)}>
-              {timeAgo(r.created_at)}
+            <span style={{ color: "var(--muted)", whiteSpace: "nowrap" }} title={timeCell(r.created_at, absolute).title}>
+              {timeCell(r.created_at, absolute).text}
             </span>
             <span className="mono" style={{ color: "#c9d1d9" }}>
               {duration(r.created_at, r.finished_at)}
@@ -294,6 +297,9 @@ function WorkflowHistoryPageInner() {
           <button className="dy-btn" disabled={!hasMore} onClick={() => setPage((p) => p + 1)}>
             Next →
           </button>
+          <div style={{ marginLeft: "auto" }}>
+            <TimeFormatToggle />
+          </div>
         </div>
       </div>
     </div>

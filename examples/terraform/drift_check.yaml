@@ -46,14 +46,23 @@ tasks:
       - |
         exec 2>&1
         set -e
+        # A refresh-only plan's text is the live values, secrets among them: it
+        # never goes into the log. The drifted addresses do, and the names (not the
+        # values) of root outputs that changed: a refresh-only plan exits 2 for an
+        # output-only change too, and the log must say why it failed.
+        P=$(mktemp -d); trap 'rm -rf "$P"' EXIT
         terraform -chdir='{{ tf_dir }}' workspace select -or-create '{{ environment }}'
         set +e
-        terraform -chdir='{{ tf_dir }}' plan -refresh-only -input=false -no-color -lock=false -detailed-exitcode -var environment='{{ environment }}'
+        terraform -chdir='{{ tf_dir }}' plan -refresh-only -input=false -no-color -lock=false -detailed-exitcode -var environment='{{ environment }}' -out="$P/tfplan" > /dev/null
         rc=$?
         set -e
         case "$rc" in
           0) echo "RESULT: no drift in {{ environment }}" ;;
-          2) echo "RESULT: DRIFT in {{ environment }}: the real infrastructure differs from state (see above)"; exit 2 ;;
+          2)
+            plan_json=$(terraform -chdir='{{ tf_dir }}' show -json "$P/tfplan")
+            echo "RESULT: DRIFT in {{ environment }}:"
+            printf '%s' "$plan_json" | jq -r '(.resource_drift[]? | "resource \(.address) differs from state"), (.output_changes // {} | to_entries[] | select(.value.actions != ["no-op"]) | "output \(.key) changed (value not shown)")'
+            exit 2 ;;
           *) exit "$rc" ;;
         esac
     timeout_secs: 1800

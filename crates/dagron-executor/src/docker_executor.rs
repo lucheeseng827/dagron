@@ -59,6 +59,9 @@ const STOP_MARGIN_SECS: u64 = 5;
 
 /// How long a service that is not ready yet is left before it is asked again.
 const READY_POLL: Duration = Duration::from_millis(500);
+/// How long a removal the daemon answered with a conflict is waited on
+/// (its `removed` condition) before the container is asked for again.
+const REMOVED_WAIT: Duration = Duration::from_secs(2);
 /// How long one run of a service's `ready` may take before the service is
 /// counted as not ready yet.
 const READY_PROBE_SECS: u64 = 10;
@@ -687,19 +690,145 @@ struct Allowlist {
 }
 
 /// The volumes an init container made, by name, for the task to mount: its
-/// tools, and the workspace when the task has one of its making.
+/// tools, the workspace when the task has one of its making, and the `/tmp`
+/// it shares with its Docker daemon when it has one
+/// ([`dagron_core::docker_daemon::TMP_DIR`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct InitVolumes {
     tools: String,
     workspace: Option<String>,
+    tmp: Option<String>,
+}
+
+/// Where a Docker daemon is, as `DOCKER_HOST` says it, as the Docker CLI
+/// reads it: unset or empty, the local socket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DaemonAt {
+    /// The platform's own default (`/var/run/docker.sock`).
+    Local,
+    /// `unix://<path>`.
+    Unix(String),
+    /// `tcp://<host>:<port>` or `http://…`, without TLS.
+    Http(String),
+}
+
+/// The variable the Docker CLI reads the daemon's address from.
+const ENV_DOCKER_HOST: &str = "DOCKER_HOST";
+
+/// The variables with which the Docker CLI speaks TLS to a daemon: set
+/// to anything at all, `DOCKER_TLS_VERIFY` turns it on (`0` among them, as
+/// the CLI reads it), and `DOCKER_CERT_PATH` names its certificates.
+const ENV_DOCKER_TLS_VERIFY: &str = "DOCKER_TLS_VERIFY";
+const ENV_DOCKER_CERT_PATH: &str = "DOCKER_CERT_PATH";
+
+/// What of the Docker CLI's TLS settings is set, by the variables' values.
+#[derive(Debug, Clone, Copy, Default)]
+struct TlsAsked<'a> {
+    verify: Option<&'a str>,
+    cert_path: Option<&'a str>,
+}
+
+impl TlsAsked<'_> {
+    /// The variable that asks for TLS, where one does.
+    fn asking(&self) -> Option<&'static str> {
+        let set = |v: Option<&str>| v.is_some_and(|v| !v.is_empty());
+        if set(self.verify) {
+            Some(ENV_DOCKER_TLS_VERIFY)
+        } else if set(self.cert_path) {
+            Some(ENV_DOCKER_CERT_PATH)
+        } else {
+            None
+        }
+    }
+}
+
+/// Where `DOCKER_HOST`, as `host`, says the daemon is. An address of a
+/// kind this build cannot reach (TLS, SSH, a named pipe), or one it would
+/// reach other than as written (a TCP address with a path, or with the
+/// CLI's TLS settings, which this build would ignore and so speak to the
+/// daemon in the clear), is an error that names it, not a fall back to the
+/// local socket, which may be another daemon or none.
+fn daemon_at(host: Option<&str>, tls: TlsAsked<'_>) -> Result<DaemonAt> {
+    let host = host.map(str::trim).unwrap_or_default();
+    if host.is_empty() {
+        return Ok(DaemonAt::Local);
+    }
+    if host.starts_with("unix://") {
+        return Ok(DaemonAt::Unix(host.to_string()));
+    }
+    let tcp = ["tcp://", "http://"]
+        .iter()
+        .find_map(|scheme| host.strip_prefix(scheme));
+    if let Some(rest) = tcp {
+        if let Some(var) = tls.asking() {
+            anyhow::bail!(
+                "{ENV_DOCKER_HOST}={host:?} with {var} set: the Docker CLI would speak TLS to \
+                 it, and dagron reaches a daemon over TCP only without TLS. Unset {var}, or \
+                 reach the daemon at unix://<path>"
+            );
+        }
+        let path = rest.find('/').map(|at| &rest[at..]).unwrap_or_default();
+        if !path.is_empty() && path != "/" {
+            anyhow::bail!(
+                "{ENV_DOCKER_HOST}={host:?} has a path ({path}): a daemon over TCP is \
+                 tcp://<host>:<port>, with none"
+            );
+        }
+        return Ok(DaemonAt::Http(host.to_string()));
+    }
+    anyhow::bail!(
+        "{ENV_DOCKER_HOST}={host:?}: dagron reaches a Docker daemon at unix://<path>, \
+         tcp://<host>:<port> or http://…, without TLS"
+    )
+}
+
+/// How long a request to the daemon may take before the client gives up,
+/// as bollard's own defaults have it.
+const DOCKER_CLIENT_TIMEOUT_SECS: u64 = 120;
+
+/// A client of the Docker daemon `DOCKER_HOST` names, as the Docker CLI
+/// finds it, or of the local socket where it names none. A job of
+/// dagron-ci's with a daemon of its own is given one at `tcp://`, and
+/// dagron run in it (a test of dagron's, `dagron-ci run`) reaches that
+/// one, as the job's `docker` does.
+pub fn docker_from_env() -> Result<Docker> {
+    let var = |name| std::env::var(name).ok();
+    let (host, verify, cert_path) = (
+        var(ENV_DOCKER_HOST),
+        var(ENV_DOCKER_TLS_VERIFY),
+        var(ENV_DOCKER_CERT_PATH),
+    );
+    let tls = TlsAsked {
+        verify: verify.as_deref(),
+        cert_path: cert_path.as_deref(),
+    };
+    let made = match daemon_at(host.as_deref(), tls)? {
+        DaemonAt::Local => Docker::connect_with_local_defaults(),
+        #[cfg(unix)]
+        DaemonAt::Unix(path) => Docker::connect_with_unix(
+            &path,
+            DOCKER_CLIENT_TIMEOUT_SECS,
+            bollard::API_DEFAULT_VERSION,
+        ),
+        #[cfg(not(unix))]
+        DaemonAt::Unix(path) => anyhow::bail!(
+            "{ENV_DOCKER_HOST}={path:?}: a unix socket, and this build of dagron is not for \
+             Unix; name the daemon at tcp://<host>:<port>, or unset it for the local one"
+        ),
+        DaemonAt::Http(addr) => Docker::connect_with_http(
+            &addr,
+            DOCKER_CLIENT_TIMEOUT_SECS,
+            bollard::API_DEFAULT_VERSION,
+        ),
+    };
+    made.map_err(|e| anyhow::anyhow!("Docker connect: {e}"))
 }
 
 impl DockerExecutor {
-    /// Connect to the local Docker daemon and verify reachability.
+    /// Connect to the Docker daemon `DOCKER_HOST` names, or the local one
+    /// ([`docker_from_env`]), and verify reachability.
     pub async fn connect(default_image: impl Into<String>) -> Result<Self> {
-        let docker = Docker::connect_with_local_defaults()
-            .map_err(|e| anyhow::anyhow!("Docker connect: {e}"))?;
-        Self::connect_with(docker, default_image).await
+        Self::connect_with(docker_from_env()?, default_image).await
     }
 
     /// [`Self::connect`], through a client of the caller's: the daemon it
@@ -1532,6 +1661,14 @@ impl DockerExecutor {
         if let Some(init) = init {
             mounts.push(named_volume(&init.tools, TOOLS_DIR, true));
         }
+        // Its `/tmp`, which its Docker daemon has at the same place.
+        if let Some(tmp) = init.and_then(|i| i.tmp.as_deref()) {
+            mounts.push(named_volume(
+                tmp,
+                dagron_core::docker_daemon::TMP_DIR,
+                false,
+            ));
+        }
         // Its actions, in a volume of their own that a container of the
         // checkout's image made and filled before this one was made, and that
         // it reads alone. By name, as the tools are: Docker before 29 refuses
@@ -1543,9 +1680,11 @@ impl DockerExecutor {
             .workdir_for(ctx)
             .cloned()
             .or_else(|| ctx.workspace.as_ref().map(|_| WORKSPACE_DIR.to_string()));
+        let (entrypoint, cmd) = task_entrypoint(&ctx.command);
         Config {
             image: Some(image.to_string()),
-            cmd: Some(ctx.command.clone()),
+            entrypoint,
+            cmd: Some(cmd),
             env: if env.is_empty() { None } else { Some(env) },
             labels: identity_labels(ctx),
             working_dir,
@@ -1567,16 +1706,33 @@ impl DockerExecutor {
         }
     }
 
+    /// Whether the task shares its `/tmp` with its Docker daemon
+    /// ([`dagron_core::docker_daemon::TMP_DIR`]): where it has one, and the
+    /// operator mounts nothing there (which the daemon would have already).
+    fn shares_tmp(&self, ctx: &ExecContext) -> bool {
+        let tmp = dagron_core::docker_daemon::TMP_DIR;
+        ctx.services.iter().any(|s| s.daemon)
+            && !self
+                .mounts_for(ctx)
+                .iter()
+                .any(|m| m.target.trim_end_matches('/') == tmp)
+    }
+
     /// The init container that installs `dagron-ci-exec` from `image` into
     /// an anonymous volume at [`TOOLS_DIR`], with another at
     /// [`WORKSPACE_DIR`] when the task's workspace is of this executor's
-    /// making: both take their mode from the image's directories, and the
-    /// task mounts them by name. Labelled as the task is, so the reap and the
-    /// sweep find it as they find the task's container.
+    /// making, and another at `/tmp` when the task shares its own with its
+    /// Docker daemon ([`Self::shares_tmp`]): each takes its mode from the
+    /// image's directory, and the task mounts them by name. Labelled as the
+    /// task is, so the reap and the sweep find it as they find the task's
+    /// container.
     fn init_config(&self, ctx: &ExecContext, image: &str) -> Config<String> {
         let mut mounts = vec![anonymous_volume(TOOLS_DIR)];
         if self.makes_workspace(ctx) {
             mounts.push(anonymous_volume(WORKSPACE_DIR));
+        }
+        if self.shares_tmp(ctx) {
+            mounts.push(anonymous_volume(dagron_core::docker_daemon::TMP_DIR));
         }
         Config {
             image: Some(image.to_string()),
@@ -1613,6 +1769,7 @@ impl DockerExecutor {
                 .remove(TOOLS_DIR)
                 .ok_or_else(|| anyhow::anyhow!("{what} has no volume at {TOOLS_DIR}"))?,
             workspace: volumes.remove(WORKSPACE_DIR),
+            tmp: volumes.remove(dagron_core::docker_daemon::TMP_DIR),
         })
     }
 
@@ -2235,6 +2392,12 @@ impl Executor for DockerExecutor {
         // attempt is over, however it ends: the stop takes them back too.
         let _loan = Loan(Arc::clone(&self.lent), name.clone());
         let attempt = async {
+            // Tools nothing here can install: refused before anything is
+            // pulled or made for the attempt.
+            if let Some(ws) = &ctx.workspace {
+                crate::workspace::tools_need_an_installer(ws, self.ci_exec_image.as_deref())
+                    .map_err(anyhow::Error::msg)?;
+            }
             // The task's image before anything is made for the attempt: one
             // that cannot be had makes nothing, and says why.
             let named = ctx.docker_image.as_deref().unwrap_or(&self.default_image);
@@ -2530,9 +2693,10 @@ impl DockerExecutor {
     /// root, which is what a daemon in a container needs, or runs on the
     /// operator's runtime, which gives it that in a user namespace of its
     /// own and no privileges ([`Self::with_daemon_runtime`]), and has what the
-    /// task has at the task's own paths: the operator's mounts, and the
-    /// workspace volume where an init container made one. So a path the
-    /// task names to it is a path it has. Its network and limits are a
+    /// task has at the task's own paths: the operator's mounts, the
+    /// workspace volume where an init container made one, and the task's
+    /// `/tmp` ([`Self::shares_tmp`]). So a path the task names to it under
+    /// one of those is a path it has. Its network and limits are a
     /// service's.
     fn service_config(
         &self,
@@ -2551,6 +2715,13 @@ impl DockerExecutor {
             );
             if let Some(volume) = init.and_then(|i| i.workspace.as_deref()) {
                 mounts.push(named_volume(volume, WORKSPACE_DIR, false));
+            }
+            if let Some(volume) = init.and_then(|i| i.tmp.as_deref()) {
+                mounts.push(named_volume(
+                    volume,
+                    dagron_core::docker_daemon::TMP_DIR,
+                    false,
+                ));
             }
         }
         let mut host = self.host_config(ctx, Made::Task, mounts);
@@ -2664,6 +2835,11 @@ impl DockerExecutor {
     /// than the task's own timeout. One with no `ready` is asked once
     /// whether it still runs.
     ///
+    /// Timed as a health check where it says how
+    /// ([`dagron_core::service`]): `ready_interval_secs` is waited before
+    /// each run of `ready`, the first among them, as Docker waits a health
+    /// check's interval, and each run is given `ready_probe_timeout_secs`.
+    ///
     /// A service that stops first, or is not ready in time, is an error that
     /// says what it last said: the attempt fails with it, and its task never
     /// starts.
@@ -2684,33 +2860,60 @@ impl DockerExecutor {
         let argv = ready.argv();
         let allowed = service.ready_timeout().min(secs);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(allowed);
+        let probe_secs = service.ready_probe_timeout_secs.unwrap_or(READY_PROBE_SECS);
+        let interval = service.ready_interval_secs.map(Duration::from_secs);
+        let mut runs = 0u32;
+        let mut last = "its `ready` was never run".to_string();
         loop {
+            // A health check's interval comes before its first run: a
+            // server that answers at once may yet stop and start again. It
+            // is waited only where the service's time has room for it, and
+            // a wait that would end past it ends the wait now.
+            if let Some(interval) = interval {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if interval > left {
+                    if runs == 0 {
+                        last = format!(
+                            "its `ready` was never run: its interval, {} s, is longer than \
+                             the time it has",
+                            interval.as_secs()
+                        );
+                    }
+                    break;
+                }
+                tokio::time::sleep(interval).await;
+            }
             if let Some(code) = self.exit_of(container).await? {
                 return Err(stopped(code, self.said(container).await));
             }
-            let probed = timeout(
-                Duration::from_secs(READY_PROBE_SECS),
-                self.run_in(container, &argv),
-            )
-            .await;
-            let last = match probed {
+            // One run is held to the time that is left, and to at least a
+            // second of it.
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let probe = Duration::from_secs(probe_secs).min(left.max(Duration::from_secs(1)));
+            runs += 1;
+            let probed = timeout(probe, self.run_in(container, &argv)).await;
+            last = match probed {
                 Ok(Ok((0, _))) => return Ok(()),
                 Ok(Ok((code, said))) if said.trim().is_empty() => {
                     format!("its `ready` exited {code}")
                 }
                 Ok(Ok((code, said))) => format!("its `ready` exited {code} ({})", said.trim()),
                 Ok(Err(e)) => format!("its `ready` could not be run: {e}"),
-                Err(_) => format!("its `ready` did not end within {READY_PROBE_SECS} s"),
+                Err(_) => format!("its `ready` did not end within {} s", probe.as_secs()),
             };
             if tokio::time::Instant::now() >= deadline {
-                anyhow::bail!(
-                    "the service '{}' was not ready within {allowed} s: {last}; {}",
-                    service.name,
-                    said_or_nothing(&self.said(container).await)
-                );
+                break;
             }
-            tokio::time::sleep(READY_POLL).await;
+            if interval.is_none() {
+                tokio::time::sleep(READY_POLL).await;
+            }
         }
+        anyhow::bail!(
+            "the service '{}' was not ready within {allowed} s ({runs} runs of its `ready`): \
+             {last}; {}",
+            service.name,
+            said_or_nothing(&self.said(container).await)
+        )
     }
 
     /// The exit code of `container` if it has stopped; `None` while it runs.
@@ -2985,7 +3188,7 @@ impl<'a> Taken<'a> {
         // only at `debug`. At `warn`, a job that succeeded drew a warning for
         // every line, and dagron-ci's step markers are stderr lines.
         let redactor = tracing::enabled!(tracing::Level::DEBUG)
-            .then(|| crate::redact::Redactor::from_task_env(&ctx.env));
+            .then(|| crate::redact::Redactor::from_task_env(&ctx.masked_env()));
         Self {
             sink: ctx.log_sink.as_ref(),
             name,
@@ -4305,9 +4508,14 @@ impl DockerExecutor {
     /// [`Self::remove_seen`], asked again while it is not seen gone, for
     /// [`CLEANUP_TIMEOUT_SECS`] at most: a removal the caller gave up waiting
     /// for, or one an attempt dropped by a stop had asked for, goes on in the
-    /// daemon, which answers another with a conflict until it is done. `Err`
-    /// says what the daemon last said, where it never said the container
-    /// was gone.
+    /// daemon, which answers another with a conflict until it is done. That
+    /// is waited for as the daemon tells of it (its wait, on the condition
+    /// `removed`), not asked about again and again; a daemon that will not
+    /// wait on it is asked again after a moment. The wait is a short one
+    /// ([`REMOVED_WAIT`]): where the ask failed short of the daemon, no
+    /// removal is under way to end it, and the container is asked for again
+    /// within the bound. `Err` says what the daemon last said, where it never
+    /// said the container was gone.
     async fn removed_within(&self, name: &str) -> std::result::Result<(), String> {
         let mut why = None;
         let removed = timeout(Duration::from_secs(CLEANUP_TIMEOUT_SECS), async {
@@ -4316,7 +4524,25 @@ impl DockerExecutor {
                     Ok(()) => return,
                     Err(e) => why = Some(e),
                 }
-                tokio::time::sleep(READY_POLL).await;
+                let waited = timeout(
+                    REMOVED_WAIT,
+                    self.docker
+                        .wait_container(name, Some(WaitContainerOptions { condition: "removed" }))
+                        .try_next(),
+                )
+                .await;
+                match waited {
+                    // Removed, or gone already: the next ask says so. Or no
+                    // removal ended within the wait: ask again.
+                    Ok(Ok(_))
+                    | Ok(Err(bollard::errors::Error::DockerResponseServerError {
+                        status_code: 404,
+                        ..
+                    }))
+                    | Ok(Err(bollard::errors::Error::DockerContainerWaitError { .. }))
+                    | Err(_) => {}
+                    Ok(Err(_)) => tokio::time::sleep(READY_POLL).await,
+                }
             }
         })
         .await;
@@ -4356,6 +4582,26 @@ impl DockerExecutor {
             there,
             Ok(Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }))
         )
+    }
+}
+
+/// The entrypoint and command a task's container is given for its `command`.
+/// A step program dagron installed into the task
+/// ([`dagron_core::workspace::STEP_PROGRAMS`] at [`TOOLS_DIR`]: a `step:
+/// connector` task's adapter) is run as the entrypoint, whatever the image's
+/// own, as Kubernetes runs a task's command: an Airbyte image's entrypoint is
+/// its connector, which would otherwise be handed the adapter's path as an
+/// argument. Any other command (the step runner too) is the image's command,
+/// after its entrypoint, as it always was.
+fn task_entrypoint(command: &[String]) -> (Option<Vec<String>>, Vec<String>) {
+    let step_program = |p: &str| {
+        p.strip_prefix(TOOLS_DIR)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .is_some_and(|name| dagron_core::workspace::STEP_PROGRAMS.contains(&name))
+    };
+    match command.split_first() {
+        Some((program, args)) if step_program(program) => (Some(vec![program.clone()]), args.to_vec()),
+        _ => (None, command.to_vec()),
     }
 }
 
@@ -4996,6 +5242,59 @@ line 2
         }
     }
 
+    /// A tool dagron installed is run as the entrypoint, the image's own set
+    /// aside; any other command keeps the image's entrypoint before it.
+    #[test]
+    fn an_installed_tool_runs_as_the_entrypoint_whatever_the_image_s() {
+        let exec = bare_executor(Docker::connect_with_local_defaults().unwrap());
+        let mut ctx = workspace_ctx();
+        ctx.command = vec!["/dagron/bin/dagron-step-connector".into()];
+        let config = exec.container_config(&ctx, "airbyte/source-faker:7.2.4", None, None, &[]);
+        assert_eq!(
+            config.entrypoint,
+            Some(vec!["/dagron/bin/dagron-step-connector".to_string()])
+        );
+        assert_eq!(config.cmd, Some(vec![]));
+        assert_eq!(
+            task_entrypoint(&["/dagron/bin/dagron-step-connector".into(), "-v".into()]),
+            (Some(vec!["/dagron/bin/dagron-step-connector".to_string()]), vec!["-v".to_string()])
+        );
+        // Only a step program: the step runner, called directly or by a
+        // shell, keeps the image's entrypoint before it, as before.
+        for ordinary in [
+            vec!["make".to_string()],
+            vec!["sh".into(), "-c".into(), "/dagron/bin/dagron-ci-exec".into()],
+            vec!["/dagron/bin/dagron-ci-exec".into()],
+            vec!["/dagron/bin/node".into(), "x.js".into()],
+            vec!["/dagron/bin/../bin/dagron-step-connector".into()],
+            vec!["/dagron/binary".into()],
+            vec![],
+        ] {
+            assert_eq!(task_entrypoint(&ordinary), (None, ordinary.clone()));
+        }
+        let config = exec.container_config(&workspace_ctx(), "rust:1", None, None, &[]);
+        assert_eq!((config.entrypoint, config.cmd), (None, Some(vec!["make".to_string()])));
+    }
+
+    /// The init container installs each tool the task asks for: a connector
+    /// task's adapter beside the step runner.
+    #[test]
+    fn the_init_container_installs_the_tools_the_task_asks_for() {
+        let exec = bare_executor(Docker::connect_with_local_defaults().unwrap());
+        let mut ctx = workspace_ctx();
+        ctx.workspace.as_mut().unwrap().tools = vec!["connector".into()];
+        let init = exec.init_config(&ctx, "mancube/dagron-ci-exec:0.11");
+        assert_eq!(
+            init.cmd,
+            Some(["install", "/dagron/bin", "--with", "connector"].map(String::from).to_vec())
+        );
+        // And with none to install from, such a task is refused, saying so.
+        let ws = ctx.workspace.as_ref().unwrap();
+        let e = crate::workspace::tools_need_an_installer(ws, None).unwrap_err();
+        assert!(e.contains("connector") && e.contains("DAGRON_CI_EXEC_IMAGE"), "{e}");
+        assert!(crate::workspace::tools_need_an_installer(ws, Some("img")).is_ok());
+    }
+
     fn workspace_ctx() -> ExecContext {
         let mut ctx = ExecContext::new(vec!["make".into()], None, None);
         ctx.workspace = Some(dagron_core::workspace::WorkspaceSpec::default());
@@ -5020,6 +5319,7 @@ line 2
         let init = InitVolumes {
             tools: "v-tools".into(),
             workspace: Some("v-ws".into()),
+            tmp: None,
         };
         let config = exec.container_config(&workspace_ctx(), "rust:1", Some(&init), None, &[]);
         let host = config.host_config.unwrap();
@@ -5265,6 +5565,7 @@ line 2
         let init = InitVolumes {
             tools: "v-tools".into(),
             workspace: Some("v-ws".into()),
+            tmp: None,
         };
         for config in [
             exec.container_config(&ctx, "rust:1", Some(&init), Some("v-actions"), &[]),
@@ -5386,6 +5687,7 @@ line 2
         let init = InitVolumes {
             tools: "v-tools".into(),
             workspace: Some("v-ws".into()),
+            tmp: None,
         };
         let (first, second) = ("sched-1", "sched-2");
         exec.lend(&ctx, first, Some(&init), None).await;
@@ -5445,6 +5747,7 @@ line 2
         let init = InitVolumes {
             tools: "v-tools".into(),
             workspace: Some("v-ws".into()),
+            tmp: None,
         };
         let mut ctx = workspace_ctx();
         ctx.identity = Some(claim(2));
@@ -5478,6 +5781,7 @@ line 2
         let init = InitVolumes {
             tools: "v-tools".into(),
             workspace: Some("v-ws".into()),
+            tmp: None,
         };
         let mut ctx = workspace_ctx();
         ctx.identity = Some(claim(1));
@@ -5530,6 +5834,7 @@ line 2
         let init = InitVolumes {
             tools: "v-tools".into(),
             workspace: Some("v-ws".into()),
+            tmp: None,
         };
         let mut ctx = workspace_ctx();
         ctx.identity = Some(claim(1));
@@ -5559,6 +5864,7 @@ line 2
         let init = InitVolumes {
             tools: "v-tools".into(),
             workspace: Some("v-ws".into()),
+            tmp: None,
         };
         exec.lend(&ctx, "sched-1", Some(&init), None).await;
         // The share a step's create holds while its request is under way.
@@ -5950,6 +6256,88 @@ line 2
         }
     }
 
+    /// The daemon is found where `DOCKER_HOST` says, as the Docker CLI
+    /// finds it: a job's own daemon is at `tcp://`, which bollard's local
+    /// defaults pass over for the local socket. Unset or empty, the local
+    /// socket; an address this build cannot reach is refused by name.
+    #[test]
+    fn the_daemon_is_found_where_docker_host_says() {
+        let at = |host: Option<&str>| daemon_at(host, TlsAsked::default());
+        assert_eq!(at(None).unwrap(), DaemonAt::Local);
+        assert_eq!(at(Some("  ")).unwrap(), DaemonAt::Local);
+        for tcp in [
+            "tcp://127.0.0.1:2375",
+            "tcp://127.0.0.1:2375/",
+            "http://docker:2375",
+        ] {
+            assert_eq!(at(Some(tcp)).unwrap(), DaemonAt::Http(tcp.into()), "{tcp}");
+        }
+        assert_eq!(
+            at(Some("unix:///dind/docker.sock")).unwrap(),
+            DaemonAt::Unix("unix:///dind/docker.sock".into())
+        );
+        for other in [
+            "ssh://me@host",
+            "https://host:2376",
+            "npipe:////./pipe/docker",
+            "host:2375",
+        ] {
+            let err = at(Some(other)).unwrap_err().to_string();
+            assert!(err.contains("DOCKER_HOST") && err.contains(other), "{err}");
+        }
+        // A TCP address with a path is not one the CLI would reach as
+        // written: refused, naming the path.
+        for (pathed, path) in [
+            ("tcp://127.0.0.1:2375/v1.43", "/v1.43"),
+            ("http://docker:2375/some/where", "/some/where"),
+        ] {
+            let err = at(Some(pathed)).unwrap_err().to_string();
+            assert!(
+                err.contains("DOCKER_HOST") && err.contains(&format!("has a path ({path})")),
+                "{err}"
+            );
+        }
+        // The CLI's TLS settings over TCP: refused, naming the variable,
+        // rather than speaking to the daemon in the clear. `0` turns TLS on
+        // for the CLI too; an empty one is unset. A unix socket takes none.
+        for (verify, cert_path, var) in [
+            (Some("1"), None, "DOCKER_TLS_VERIFY"),
+            (Some("0"), None, "DOCKER_TLS_VERIFY"),
+            (None, Some("/home/me/.docker"), "DOCKER_CERT_PATH"),
+        ] {
+            let tls = TlsAsked { verify, cert_path };
+            let err = daemon_at(Some("tcp://127.0.0.1:2376"), tls)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("DOCKER_HOST") && err.contains(&format!("with {var} set")),
+                "{err}"
+            );
+            assert_eq!(
+                daemon_at(Some("unix:///var/run/docker.sock"), tls).unwrap(),
+                DaemonAt::Unix("unix:///var/run/docker.sock".into())
+            );
+        }
+        let empty = TlsAsked {
+            verify: Some(""),
+            cert_path: Some(""),
+        };
+        assert!(daemon_at(Some("tcp://127.0.0.1:2375"), empty).is_ok());
+        // Each is a client; none is asked anything until it is used.
+        let made =
+            Docker::connect_with_http("tcp://127.0.0.1:2375", 5, bollard::API_DEFAULT_VERSION);
+        assert!(made.is_ok(), "{:?}", made.err());
+        #[cfg(unix)]
+        {
+            let made = Docker::connect_with_unix(
+                "unix:///nonexistent/docker.sock",
+                5,
+                bollard::API_DEFAULT_VERSION,
+            );
+            assert!(made.is_ok(), "{:?}", made.err());
+        }
+    }
+
     /// The task's Docker daemon is privileged and root whatever the task's
     /// envelope says, keeps the task's limits and network, and has the
     /// workspace an init container made at the task's own path.
@@ -5977,6 +6365,7 @@ line 2
         let init = InitVolumes {
             tools: "v-tools".into(),
             workspace: Some("v-ws".into()),
+            tmp: Some("v-tmp".into()),
         };
         let daemon = exec.service_config(&ctx, &ctx.services[0], None, Some(&init));
         assert_eq!(daemon.user, None, "root, whatever the task's uid");
@@ -5999,9 +6388,11 @@ line 2
                 pair("/src/tree", "/src/tree"),
                 pair("cargo", "/usr/local/cargo/registry"),
                 pair("v-ws", WORKSPACE_DIR),
+                pair("v-tmp", "/tmp"),
             ],
-            "the operator's mounts and the workspace, at their paths; nothing where a \
-             daemon keeps its own (the host's socket, a shared data root), nor the tools"
+            "the operator's mounts, the workspace and the task's /tmp, at their paths; \
+             nothing where a daemon keeps its own (the host's socket, a shared data root), \
+             nor the tools"
         );
 
         // With no workspace of an init container's, the operator's alone.
@@ -6012,6 +6403,69 @@ line 2
         let pg = exec.service_config(&ctx, &ctx.services[0], None, Some(&init));
         let host = pg.host_config.unwrap();
         assert_eq!((host.privileged, host.mounts), (None, None));
+    }
+
+    /// A task with a Docker daemon shares its `/tmp` with it, as a runner's
+    /// steps share theirs with the runner's daemon: the init container makes
+    /// a volume there, which the task mounts at its `/tmp` (and the daemon at
+    /// its own, above). A task without one has its own `/tmp`, as before; and
+    /// where the operator mounts something at `/tmp`, the daemon has that.
+    #[test]
+    fn a_task_with_a_docker_daemon_shares_its_tmp_with_it() {
+        let targets = |config: &Config<String>| -> Vec<String> {
+            config
+                .host_config
+                .as_ref()
+                .and_then(|h| h.mounts.as_ref())
+                .map(|m| m.iter().filter_map(|m| m.target.clone()).collect())
+                .unwrap_or_default()
+        };
+        let exec = bare_executor(Docker::connect_with_local_defaults().unwrap());
+        let mut ctx = ExecContext::new(vec!["true".into()], None, None);
+        ctx.workspace = Some(Default::default());
+        ctx.services = vec![dagron_core::docker_daemon::service("docker:27-dind")];
+        assert!(targets(&exec.init_config(&ctx, "exec:1")).contains(&"/tmp".to_string()));
+        let init = InitVolumes {
+            tools: "v-tools".into(),
+            workspace: Some("v-ws".into()),
+            tmp: Some("v-tmp".into()),
+        };
+        let task = exec.container_config(&ctx, "img", Some(&init), None, &[]);
+        let tmp = task
+            .host_config
+            .as_ref()
+            .and_then(|h| h.mounts.as_ref())
+            .and_then(|m| m.iter().find(|m| m.target.as_deref() == Some("/tmp")))
+            .expect("the task's /tmp is the shared volume");
+        assert_eq!(tmp.source.as_deref(), Some("v-tmp"));
+        assert_ne!(tmp.read_only, Some(true));
+
+        // A daemon and no workspace: no init container runs, so there is no
+        // shared volume, and the task and its daemon each keep their own
+        // /tmp, as the docs say. (Every dagron-ci job with steps has a
+        // workspace; such a task is one written with `workspace: ~` or a
+        // bare command.) Neither is given a /tmp mount it would find empty.
+        ctx.workspace = None;
+        let task = exec.container_config(&ctx, "img", None, None, &[]);
+        assert!(!targets(&task).contains(&"/tmp".to_string()));
+        let daemon = exec.service_config(&ctx, &ctx.services[0], None, None);
+        assert!(!targets(&daemon).contains(&"/tmp".to_string()));
+        ctx.workspace = Some(Default::default());
+
+        // No daemon: no shared /tmp.
+        ctx.services = two_services();
+        assert!(!targets(&exec.init_config(&ctx, "exec:1")).contains(&"/tmp".to_string()));
+
+        // The operator's own at /tmp: theirs, which the daemon is given too.
+        let exec = bare_executor(Docker::connect_with_local_defaults().unwrap())
+            .with_task_mounts(vec![mount("scratch", "/tmp", false)], None);
+        ctx.services = vec![dagron_core::docker_daemon::service("docker:27-dind")];
+        let init = exec.init_config(&ctx, "exec:1");
+        assert_eq!(
+            targets(&init).iter().filter(|t| *t == "/tmp").count(),
+            0,
+            "no second mount at /tmp"
+        );
     }
 
     /// On the operator's runtime (Sysbox's), the daemon is not privileged:
@@ -6026,6 +6480,7 @@ line 2
         let init = InitVolumes {
             tools: "v-tools".into(),
             workspace: Some("v-ws".into()),
+            tmp: None,
         };
         let daemon = exec.service_config(&ctx, &ctx.services[0], None, Some(&init));
         let host = daemon.host_config.unwrap();

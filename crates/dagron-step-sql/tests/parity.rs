@@ -15,45 +15,11 @@
 
 #![cfg(feature = "postgres")]
 
+mod support;
+
 use std::process::Output;
 
-fn url() -> Option<String> {
-    let url = std::env::var("DAGRON_STEP_SQL_PG_URL")
-        .or_else(|_| std::env::var("TEST_DATABASE_URL"))
-        .ok()
-        .filter(|u| !u.trim().is_empty());
-    if url.is_none() {
-        eprintln!("skipping: set TEST_DATABASE_URL or DAGRON_STEP_SQL_PG_URL to run the live parity tests");
-    }
-    url
-}
-
-/// The URL without its password, and the password, decoded. The step refuses a DSN
-/// that carries one (CI's does), and splices `SQL_PASSWORD` back in itself.
-fn split_password(url: &str) -> (String, Option<String>) {
-    let Some((scheme, rest)) = url.split_once("://") else { return (url.into(), None) };
-    let Some((userinfo, host)) = rest.split_once('@') else { return (url.into(), None) };
-    let Some((user, pw)) = userinfo.split_once(':') else { return (url.into(), None) };
-    let mut raw = Vec::with_capacity(pw.len());
-    let mut bytes = pw.bytes();
-    while let Some(b) = bytes.next() {
-        let hex = |b: Option<u8>| (b? as char).to_digit(16);
-        match b {
-            b'%' => {
-                let mut ahead = bytes.clone();
-                match (hex(ahead.next()), hex(ahead.next())) {
-                    (Some(h), Some(l)) => {
-                        raw.push((h * 16 + l) as u8);
-                        bytes = ahead;
-                    }
-                    _ => raw.push(b),
-                }
-            }
-            _ => raw.push(b),
-        }
-    }
-    (format!("{scheme}://{user}@{host}"), Some(String::from_utf8_lossy(&raw).into_owned()))
-}
+use support::{split_password, url};
 
 /// A pair of schemas, `<name>_src` and `<name>_dst`, dropped on drop.
 struct Pair {
@@ -174,7 +140,14 @@ fn a_changed_value_is_caught() {
     let Some(url) = url() else { return };
     let pair = Pair::seeded(&url, "changed");
     pair.sql(&format!("UPDATE {}.events SET amount = 1.51 WHERE user_id = 1", pair.dst));
-    assert_different(&pair.parity(&[]), "checksums differ");
+    let out = pair.parity(&[]);
+    assert_different(&out, "checksums differ");
+    // Narrowed: the changed row is one of each, old on the source, new on the target.
+    let e = stderr(&out);
+    assert!(e.contains("1 row(s) on the source only, 1 on the target only"), "{e}");
+    let shown = |label: &str| e.lines().filter(|l| l.trim_start().starts_with(label)).collect::<Vec<_>>().join("\n");
+    assert!(shown("source only").contains(r#""amount":"1.50""#) && shown("source only").contains(r#""user_id":"1""#), "{e}");
+    assert!(shown("target only").contains(r#""amount":"1.51""#), "{e}");
 }
 
 #[test]
@@ -182,7 +155,10 @@ fn a_duplicated_row_is_caught() {
     let Some(url) = url() else { return };
     let pair = Pair::seeded(&url, "duplicated");
     pair.sql(&format!("INSERT INTO {d}.events SELECT * FROM {d}.events WHERE user_id = 3", d = pair.dst));
-    assert_different(&pair.parity(&[]), "the source has 3 row(s) and the target 4");
+    let out = pair.parity(&[]);
+    assert_different(&out, "the source has 3 row(s) and the target 4");
+    assert!(stderr(&out).contains("0 row(s) on the source only, 1 on the target only"), "one copy more: {}", stderr(&out));
+    assert!(stderr(&out).contains(r#"target only: {"amount":"10.00""#), "{}", stderr(&out));
 }
 
 #[test]
@@ -190,7 +166,21 @@ fn a_dropped_row_is_caught() {
     let Some(url) = url() else { return };
     let pair = Pair::seeded(&url, "dropped");
     pair.sql(&format!("DELETE FROM {}.events WHERE user_id = 2", pair.dst));
-    assert_different(&pair.parity(&[]), "the source has 3 row(s) and the target 2");
+    let out = pair.parity(&[]);
+    assert_different(&out, "the source has 3 row(s) and the target 2");
+    assert!(stderr(&out).contains("1 row(s) on the source only, 0 on the target only"), "{}", stderr(&out));
+    assert!(stderr(&out).contains(r#""user_id":"2""#), "the dropped row, read back: {}", stderr(&out));
+}
+
+/// Narrowing is three more reads per side; `PARITY_NARROW_ROWS=0` skips them.
+#[test]
+fn narrowing_can_be_turned_off() {
+    let Some(url) = url() else { return };
+    let pair = Pair::seeded(&url, "unnarrowed");
+    pair.sql(&format!("DELETE FROM {}.events WHERE user_id = 2", pair.dst));
+    let out = pair.parity(&[("PARITY_NARROW_ROWS", "0")]);
+    assert_different(&out, "the source has 3 row(s) and the target 2");
+    assert!(!stderr(&out).contains("parity: narrowed to"), "{}", stderr(&out));
 }
 
 /// The swap that keeps both counts: one row's NULL became an empty string.
@@ -269,5 +259,12 @@ fn the_verdict_is_recorded_in_the_artifact() {
     assert_eq!(report["target"]["row_count"], "2");
     let compared: Vec<&str> = report["columns"].as_array().unwrap().iter().map(|c| c["compared_as"].as_str().unwrap()).collect();
     assert!(compared.contains(&"exact at 2 place(s)") && compared.contains(&"rounded to 6 place(s)"), "{compared:?}");
+    let narrowed = &report["narrowed"];
+    assert_eq!((narrowed["buckets"].as_u64(), narrowed["buckets_differing"].as_u64()), (Some(4096), Some(1)));
+    assert_eq!(narrowed["rows_listed"], true);
+    assert_eq!(narrowed["only_in_source"]["rows"], 1);
+    assert_eq!(narrowed["only_in_source"]["shown"][0]["copies"], 1);
+    assert_eq!(narrowed["only_in_source"]["shown"][0]["row"]["user_id"], "2", "{narrowed}");
+    assert_eq!(narrowed["only_in_target"]["rows"], 0);
     std::fs::remove_dir_all(&dir).ok();
 }

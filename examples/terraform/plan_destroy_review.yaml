@@ -3,8 +3,9 @@
 #   init ─▶ plan_destroy ─▶ plan_result ─▶ review (human) ─▶ destroy
 #
 # Same shape as plan_review_apply.yaml, for the change nobody wants to get wrong.
-# `terraform plan -destroy` writes the teardown to a saved plan, the approver reads it
-# (`plan/plan.txt`), and `binds` pins the approval to those bytes, so `destroy` runs
+# `terraform plan -destroy` writes the teardown to a saved plan, the approver reads its
+# graph (`plan/tfgraph.json`), and `binds` pins the approval to it and to the plan's
+# digest, so `destroy` runs
 # only the plan that was read: `terraform apply <saved destroy plan>`, never a fresh
 # `terraform destroy` that could pick up resources added since.
 #
@@ -42,15 +43,30 @@ tasks:
         exec 2>&1
         set -e
         A="${DAGRON_ARTIFACTS:-/tmp/dagron-${DAGRON_RUN_ID:-demo}}/plan"; mkdir -p "$A"
+        # The saved plan holds every value in the clear, so it stays beside the stack
+        # (mode 700, pruned after a day), never under $A, where anyone signed in can
+        # read it. Only its digest is an artifact, and the review pins that.
+        D="$(cd '{{ tf_dir }}' && pwd -P)/.terraform/dagron-plans"; P="$D/${DAGRON_RUN_ID:-demo}/plan"
+        mkdir -p "$P"; chmod 700 "$D"
+        find "$D" -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf {} +
         rm -f "$A/changed"
         terraform -chdir='{{ tf_dir }}' workspace select '{{ environment }}'
         set +e
-        terraform -chdir='{{ tf_dir }}' plan -destroy -input=false -no-color -detailed-exitcode -var environment='{{ environment }}' -out="$A/tfplan"
+        # Its text is every value in the clear too: not into the log.
+        terraform -chdir='{{ tf_dir }}' plan -destroy -input=false -no-color -detailed-exitcode -var environment='{{ environment }}' -out="$P/tfplan" > /dev/null
         rc=$?
         set -e
         case "$rc" in
-          0) ;;
-          2) terraform -chdir='{{ tf_dir }}' show -no-color "$A/tfplan" > "$A/plan.txt"; touch "$A/changed" ;;
+          0) rm -rf "$P"; rmdir "${P%/*}" 2>/dev/null || true; echo "nothing to destroy" ;;
+          2)
+            # The graph the Approvals page draws: what goes, each resource's values masked.
+            plan_json=$(terraform -chdir='{{ tf_dir }}' show -json "$P/tfplan")
+            # The configuration's graph (addresses only, no values) lets the plan graph
+            # see through `locals`; if it cannot be made, the step reads the plan alone.
+            terraform -chdir='{{ tf_dir }}' graph > "$P/graph.dot" 2>/dev/null || : > "$P/graph.dot"
+            printf '%s' "$plan_json" | dagron-step-tf graph --dot "$P/graph.dot" > "$A/tfgraph.json"
+            sha256sum "$P/tfplan" > "$A/tfplan.sha256"
+            touch "$A/changed" ;;
           *) exit "$rc" ;;
         esac
     timeout_secs: 1800
@@ -71,8 +87,8 @@ tasks:
     depends_on: [plan_result]
     when: "{{ tasks.plan_result.output }} == changes"
     approval_message: "DESTROY: review the teardown plan below. Approving deletes these resources in {{ environment }}."
-    approval_show: ["plan/plan.txt"]
-    binds: ["plan/tfplan", "plan/plan.txt"]
+    approval_show: ["plan/tfgraph.json"]
+    binds: ["plan/tfplan.sha256", "plan/tfgraph.json"]
     # approvers: ["group:platform-admins"]
     # not_triggerer: true
     approval_timeout_secs: 14400
@@ -88,6 +104,15 @@ tasks:
         set -e
         R="${DAGRON_ARTIFACTS:-/tmp/dagron-${DAGRON_RUN_ID:-demo}}"
         (cd "$R" && sha256sum -c review/approved.sha256)
+        P="$(cd '{{ tf_dir }}' && pwd -P)/.terraform/dagron-plans/${DAGRON_RUN_ID:-demo}/plan"
+        sha256sum -c "$R/plan/tfplan.sha256"
         terraform -chdir='{{ tf_dir }}' workspace select '{{ environment }}'
-        terraform -chdir='{{ tf_dir }}' apply -input=false -no-color "$R/plan/tfplan"
+        # `Outputs:` prints what a plan may not mark sensitive: cut from the log as
+        # it streams (awk, flushed per line), the apply's own status kept.
+        set +e
+        { terraform -chdir='{{ tf_dir }}' apply -input=false -no-color "$P/tfplan"; echo $? > "$P/rc"; } | awk '/^Outputs:/ { cut = 1 } !cut { print; fflush() }'
+        set -e
+        rc=$(cat "$P/rc")
+        rm -rf "$P"; rmdir "${P%/*}" 2>/dev/null || true
+        exit "$rc"
     timeout_secs: 3600

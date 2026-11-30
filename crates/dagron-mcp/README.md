@@ -69,7 +69,8 @@ hints: [tool annotations](../../docs/MCP.md#tool-annotations).
 | **W** `dagron_delete_workflow` | `workflow_id` | `DELETE /api/workflows/{id}` | destructive · idempotent |
 | **W** `dagron_set_workflow_state` | `workflow_id`, `state` | `POST /api/workflows/{id}/state` | idempotent · open-world |
 | **W** `dagron_run_workflow` | `workflow_id`, `parameters?` | `POST /api/workflows/{id}/run` | open-world |
-| `dagron_get_task_logs` | `run_id`, `task_id`, + log filter | `GET /api/runs/{id}/tasks/{tid}/logs` | read-only |
+| `dagron_get_task_logs` | `run_id`, `task_id`, `offset?`, `window?`, + log filter | `GET /api/runs/{id}/tasks/{tid}/logs` | read-only |
+| `dagron_get_task_output` | `run_id`, `task_id`, `offset?`, `window?` | `GET /api/runs/{id}/tasks/{tid}/output` | read-only |
 | `dagron_get_run_logs` | `run_id` + log filter | `GET /api/runs/{id}/logs` | read-only |
 | `dagron_get_artifact` | `run_id`, `task`, `name` | `GET /api/runs/{rid}/artifacts/{task}/{name}` | read-only |
 | `dagron_artifact_exists` | `run_id`, `task`, `name` | `…/{name}/exists` | read-only |
@@ -86,8 +87,11 @@ hints: [tool annotations](../../docs/MCP.md#tool-annotations).
 | `dagron_list_archived_runs` | `name?`, `limit?`, `offset?` | `GET /api/archive/runs` | read-only |
 | `dagron_get_archived_run` | `run_id` | `GET /api/archive/runs/{id}` | read-only |
 | `dagron_get_run_events` | `run_id`, `wait_ms?` (100–10000) | bounded SSE read of `GET /api/runs/{id}/stream` | read-only |
+| `dagron_get_task_attempts` | `run_id`, `task_id`, + log filter | `GET /api/runs/{id}/tasks/{tid}/attempts` | read-only |
+| `dagron_list_steps` | — | `GET /api/steps` | read-only |
+| `dagron_check_step` | `step`, `with?` | `POST /api/steps/check` (nothing saved) | read-only |
 
-Both log tools accept the same server-side filter grammar — `q`, `exclude`,
+The log tools (and `dagron_get_task_attempts`) accept the same server-side filter grammar — `q`, `exclude`,
 `regex`, `level`, `case`, `context`, `limit`, `tail` — so an agent that learns one
 has learned the other. When diagnosing a failure, reach for `dagron_get_run_logs`
 first: one call returns every task's output, attributed and filtered, instead of N

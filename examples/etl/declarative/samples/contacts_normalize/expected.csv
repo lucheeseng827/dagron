@@ -1,0 +1,12 @@
+contact_key,id,first_name,last_name,email,phone,signed_up_at
+crm:101,101,Hana,Nguyen,hana.nguyen@example.com,+447769874809,2026-11-02T09:15:00Z
+crm:102,102,Omar,Patel,omar.patel@example.com,+447136299447,2026-11-02T10:30
+web:103,103,José,Lim,jose.lim@example.com,+60123456789,2026-11-02 11:05
+web:104,104,Mei,Ling Tan,mei.tan@example.com,+6591234567,2026-11-03T08:00:00+08:00
+crm:105,105,Ayo,Adeyemi,ayo@example.com,+447700900123,2026-11-03T14:45
+web:110,110,Ana,María Pérez,ana.perez@example.com,+34612345678,2026-11-04T09:05
+crm:111,111,Tom,,tom@example.com,+14155550100,2026-11-04T12:00:00-08:00
+web:101,101,Hana,Nguyen,hana.nguyen@example.com,+447769874809,2026-11-05T09:15:00Z
+web:112,112,Chen,Wei,chen.wei@example.com,+8613800138000,2026-11-05 18:30:15.250
+crm:113,113,Fatima,Zahra,fatima.zahra@example.com,+447911123456,2026-11-05T07:00
+crm:114,114,Noah,Smith,noah.smith@example.com,+442079460958,2026-11-06T09:00:00Z

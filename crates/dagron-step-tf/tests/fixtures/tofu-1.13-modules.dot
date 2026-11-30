@@ -1,0 +1,113 @@
+digraph {
+	compound = "true"
+	newrank = "true"
+	subgraph "root" {
+		"[root] data.local_file.inventory (expand)" [label = "data.local_file.inventory", shape = "box"]
+		"[root] local_file.inventory (expand)" [label = "local_file.inventory", shape = "box"]
+		"[root] module.app.random_password.api_token (orphan)" [label = "module.app.random_password.api_token", shape = "box"]
+		"[root] module.app.terraform_data.service (orphan)" [label = "module.app.terraform_data.service", shape = "box"]
+		"[root] module.application.random_password.api_token (expand)" [label = "module.application.random_password.api_token", shape = "box"]
+		"[root] module.application.terraform_data.service (expand)" [label = "module.application.terraform_data.service", shape = "box"]
+		"[root] module.cluster.random_id.name (expand)" [label = "module.cluster.random_id.name", shape = "box"]
+		"[root] module.cluster.terraform_data.control_plane (expand)" [label = "module.cluster.terraform_data.control_plane", shape = "box"]
+		"[root] module.cluster.terraform_data.node_pool (expand)" [label = "module.cluster.terraform_data.node_pool", shape = "box"]
+		"[root] module.network.module.subnets.terraform_data.subnet (expand)" [label = "module.network.module.subnets.terraform_data.subnet", shape = "box"]
+		"[root] module.network.terraform_data.nat (expand)" [label = "module.network.terraform_data.nat", shape = "box"]
+		"[root] module.network.terraform_data.vpc (expand)" [label = "module.network.terraform_data.vpc", shape = "box"]
+		"[root] provider[\"registry.opentofu.org/hashicorp/local\"]" [label = "provider[\"registry.opentofu.org/hashicorp/local\"]", shape = "diamond"]
+		"[root] provider[\"registry.opentofu.org/hashicorp/random\"]" [label = "provider[\"registry.opentofu.org/hashicorp/random\"]", shape = "diamond"]
+		"[root] provider[\"terraform.io/builtin/terraform\"]" [label = "provider[\"terraform.io/builtin/terraform\"]", shape = "diamond"]
+		"[root] random_pet.stack (expand)" [label = "random_pet.stack", shape = "box"]
+		"[root] terraform_data.audit (orphan)" [label = "terraform_data.audit", shape = "box"]
+		"[root] terraform_data.cert (expand)" [label = "terraform_data.cert", shape = "box"]
+		"[root] terraform_data.dns (expand)" [label = "terraform_data.dns", shape = "box"]
+		"[root] var.db_password" [label = "var.db_password", shape = "note"]
+		"[root] var.regions" [label = "var.regions", shape = "note"]
+		"[root] data.local_file.inventory (expand)" -> "[root] local_file.inventory (expand)"
+		"[root] local.endpoints (expand)" -> "[root] module.cluster (close)"
+		"[root] local_file.inventory (expand)" -> "[root] local.endpoints (expand)"
+		"[root] local_file.inventory (expand)" -> "[root] provider[\"registry.opentofu.org/hashicorp/local\"]"
+		"[root] module.app.random_password.api_token (orphan)" -> "[root] provider[\"registry.opentofu.org/hashicorp/random\"]"
+		"[root] module.app.terraform_data.service (orphan)" -> "[root] provider[\"terraform.io/builtin/terraform\"]"
+		"[root] module.application (close)" -> "[root] module.application.output.conn (expand)"
+		"[root] module.application (close)" -> "[root] module.application.output.url (expand)"
+		"[root] module.application (expand)" -> "[root] module.cluster (close)"
+		"[root] module.application.output.conn (expand)" -> "[root] module.application.terraform_data.service (expand)"
+		"[root] module.application.output.url (expand)" -> "[root] module.application.terraform_data.service (expand)"
+		"[root] module.application.random_password.api_token (expand)" -> "[root] module.application (expand)"
+		"[root] module.application.terraform_data.service (expand)" -> "[root] module.application.random_password.api_token (expand)"
+		"[root] module.application.terraform_data.service (expand)" -> "[root] module.application.var.endpoints (expand, reference)"
+		"[root] module.application.terraform_data.service (expand)" -> "[root] module.application.var.password (expand, reference)"
+		"[root] module.application.var.endpoints (expand, input)" -> "[root] local.endpoints (expand)"
+		"[root] module.application.var.endpoints (expand, input)" -> "[root] module.application (expand)"
+		"[root] module.application.var.endpoints (expand, reference)" -> "[root] module.application.var.endpoints (expand, input)"
+		"[root] module.application.var.password (expand, input)" -> "[root] module.application (expand)"
+		"[root] module.application.var.password (expand, input)" -> "[root] var.db_password (expand, reference)"
+		"[root] module.application.var.password (expand, reference)" -> "[root] module.application.var.password (expand, input)"
+		"[root] module.cluster (close)" -> "[root] module.cluster.output.endpoint (expand)"
+		"[root] module.cluster (close)" -> "[root] module.cluster.terraform_data.node_pool (expand)"
+		"[root] module.cluster.output.endpoint (expand)" -> "[root] module.cluster.terraform_data.control_plane (expand)"
+		"[root] module.cluster.random_id.name (expand)" -> "[root] module.cluster (expand)"
+		"[root] module.cluster.random_id.name (expand)" -> "[root] provider[\"registry.opentofu.org/hashicorp/random\"]"
+		"[root] module.cluster.terraform_data.control_plane (expand)" -> "[root] module.cluster.random_id.name (expand)"
+		"[root] module.cluster.terraform_data.control_plane (expand)" -> "[root] module.cluster.var.index (expand, reference)"
+		"[root] module.cluster.terraform_data.control_plane (expand)" -> "[root] module.cluster.var.subnets (expand, reference)"
+		"[root] module.cluster.terraform_data.control_plane (expand)" -> "[root] module.cluster.var.vpc_id (expand, reference)"
+		"[root] module.cluster.terraform_data.node_pool (expand)" -> "[root] module.cluster.terraform_data.control_plane (expand)"
+		"[root] module.cluster.var.index (expand, input)" -> "[root] module.cluster (expand)"
+		"[root] module.cluster.var.index (expand, reference)" -> "[root] module.cluster.var.index (expand, input)"
+		"[root] module.cluster.var.subnets (expand, input)" -> "[root] module.cluster (expand)"
+		"[root] module.cluster.var.subnets (expand, input)" -> "[root] module.network.output.subnet_ids (expand)"
+		"[root] module.cluster.var.subnets (expand, reference)" -> "[root] module.cluster.var.subnets (expand, input)"
+		"[root] module.cluster.var.vpc_id (expand, input)" -> "[root] module.cluster (expand)"
+		"[root] module.cluster.var.vpc_id (expand, input)" -> "[root] module.network.output.vpc_id (expand)"
+		"[root] module.cluster.var.vpc_id (expand, reference)" -> "[root] module.cluster.var.vpc_id (expand, input)"
+		"[root] module.network (close)" -> "[root] module.network.module.subnets (close)"
+		"[root] module.network (close)" -> "[root] module.network.output.subnet_ids (expand)"
+		"[root] module.network (close)" -> "[root] module.network.output.vpc_id (expand)"
+		"[root] module.network (close)" -> "[root] module.network.terraform_data.nat (expand)"
+		"[root] module.network (expand)" -> "[root] var.regions (expand, reference)"
+		"[root] module.network.module.subnets (close)" -> "[root] module.network.module.subnets.output.ids (expand)"
+		"[root] module.network.module.subnets (expand)" -> "[root] module.network (expand)"
+		"[root] module.network.module.subnets.output.ids (expand)" -> "[root] module.network.module.subnets.terraform_data.subnet (expand)"
+		"[root] module.network.module.subnets.terraform_data.subnet (expand)" -> "[root] module.network.module.subnets.var.vpc_id (expand, reference)"
+		"[root] module.network.module.subnets.var.vpc_id (expand, input)" -> "[root] module.network.module.subnets (expand)"
+		"[root] module.network.module.subnets.var.vpc_id (expand, input)" -> "[root] module.network.terraform_data.vpc (expand)"
+		"[root] module.network.module.subnets.var.vpc_id (expand, reference)" -> "[root] module.network.module.subnets.var.vpc_id (expand, input)"
+		"[root] module.network.output.subnet_ids (expand)" -> "[root] module.network.module.subnets.output.ids (expand)"
+		"[root] module.network.output.vpc_id (expand)" -> "[root] module.network.terraform_data.vpc (expand)"
+		"[root] module.network.terraform_data.nat (expand)" -> "[root] module.network.module.subnets.output.ids (expand)"
+		"[root] module.network.terraform_data.vpc (expand)" -> "[root] module.network.var.region (expand, reference)"
+		"[root] module.network.terraform_data.vpc (expand)" -> "[root] module.network.var.stack (expand, reference)"
+		"[root] module.network.terraform_data.vpc (expand)" -> "[root] provider[\"terraform.io/builtin/terraform\"]"
+		"[root] module.network.var.region (expand, input)" -> "[root] module.network (expand)"
+		"[root] module.network.var.region (expand, reference)" -> "[root] module.network.var.region (expand, input)"
+		"[root] module.network.var.stack (expand, input)" -> "[root] module.network (expand)"
+		"[root] module.network.var.stack (expand, input)" -> "[root] random_pet.stack (expand)"
+		"[root] module.network.var.stack (expand, reference)" -> "[root] module.network.var.stack (expand, input)"
+		"[root] output.app_url (expand)" -> "[root] module.application.output.url (expand)"
+		"[root] output.db_conn (expand)" -> "[root] module.application.output.conn (expand)"
+		"[root] provider[\"registry.opentofu.org/hashicorp/local\"] (close)" -> "[root] data.local_file.inventory (expand)"
+		"[root] provider[\"registry.opentofu.org/hashicorp/random\"] (close)" -> "[root] module.app.random_password.api_token (orphan)"
+		"[root] provider[\"registry.opentofu.org/hashicorp/random\"] (close)" -> "[root] module.application.random_password.api_token (expand)"
+		"[root] provider[\"terraform.io/builtin/terraform\"] (close)" -> "[root] module.app.terraform_data.service (orphan)"
+		"[root] provider[\"terraform.io/builtin/terraform\"] (close)" -> "[root] module.network.terraform_data.nat (expand)"
+		"[root] provider[\"terraform.io/builtin/terraform\"] (close)" -> "[root] terraform_data.audit (orphan)"
+		"[root] provider[\"terraform.io/builtin/terraform\"] (close)" -> "[root] terraform_data.cert (expand)"
+		"[root] random_pet.stack (expand)" -> "[root] provider[\"registry.opentofu.org/hashicorp/random\"]"
+		"[root] root" -> "[root] module.app (close)"
+		"[root] root" -> "[root] module.application (close)"
+		"[root] root" -> "[root] module.network (close)"
+		"[root] root" -> "[root] output.app_url (expand)"
+		"[root] root" -> "[root] output.db_conn (expand)"
+		"[root] root" -> "[root] provider[\"registry.opentofu.org/hashicorp/local\"] (close)"
+		"[root] root" -> "[root] provider[\"registry.opentofu.org/hashicorp/random\"] (close)"
+		"[root] root" -> "[root] provider[\"terraform.io/builtin/terraform\"] (close)"
+		"[root] terraform_data.audit (orphan)" -> "[root] provider[\"terraform.io/builtin/terraform\"]"
+		"[root] terraform_data.cert (expand)" -> "[root] terraform_data.dns (expand)"
+		"[root] terraform_data.dns (expand)" -> "[root] module.application.output.url (expand)"
+		"[root] var.db_password (expand, reference)" -> "[root] var.db_password"
+		"[root] var.regions (expand, reference)" -> "[root] var.regions"
+	}
+}
+

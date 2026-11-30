@@ -389,8 +389,7 @@ async fn a_task_that_asked_for_no_network_is_refused_where_it_could_not_be_held_
     let err = untold
         .execute(&alone)
         .await
-        .err()
-        .expect("nothing here takes a pod's network")
+        .expect_err("nothing here takes a pod's network")
         .to_string();
     assert!(
         err.contains("isolation.network: none")
@@ -420,8 +419,7 @@ async fn a_task_that_asked_for_no_network_is_refused_where_it_could_not_be_held_
     let err = told
         .execute(&fetching)
         .await
-        .err()
-        .expect("its checkout could not be fetched")
+        .expect_err("its checkout could not be fetched")
         .to_string();
     assert!(
         err.contains("has a checkout") && err.contains("init container of the task's own pod"),
@@ -515,8 +513,7 @@ async fn another_policy_that_gives_a_labelled_pod_something_back_stops_the_engin
     started.expect("a policy kept from the labelled pods is no one's concern");
     let err = dispatched
         .expect("the engine started")
-        .err()
-        .expect("a policy that came later gives the pod the internet")
+        .expect_err("a policy that came later gives the pod the internet")
         .to_string();
     assert!(
         err.contains("isolation.network: none")
@@ -797,8 +794,7 @@ async fn an_allowlist_nobody_named_or_made_is_refused() {
     let err = told
         .execute(&held)
         .await
-        .err()
-        .expect("the engine was told of no such allowlist")
+        .expect_err("the engine was told of no such allowlist")
         .to_string();
     assert!(
         err.contains("isolation.network: allow:nobody-named-this")

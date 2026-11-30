@@ -46,6 +46,7 @@ pub enum Sweep {
     Admissions,
     Alerts,
     Approvals,
+    Finishes,
     Subworkflows,
     Fanouts,
     Waits,
@@ -61,7 +62,7 @@ pub enum Sweep {
 
 impl Sweep {
     /// Every sweep, in the order of the enum, so `ALL[s as usize] == s`.
-    pub const ALL: [Sweep; 21] = [
+    pub const ALL: [Sweep; 22] = [
         Sweep::Orphans,
         Sweep::Leases,
         Sweep::Sessions,
@@ -72,6 +73,7 @@ impl Sweep {
         Sweep::Admissions,
         Sweep::Alerts,
         Sweep::Approvals,
+        Sweep::Finishes,
         Sweep::Subworkflows,
         Sweep::Fanouts,
         Sweep::Waits,
@@ -99,6 +101,7 @@ impl Sweep {
             Sweep::Admissions => "admissions",
             Sweep::Alerts => "alerts",
             Sweep::Approvals => "approvals",
+            Sweep::Finishes => "finishes",
             Sweep::Subworkflows => "subworkflows",
             Sweep::Fanouts => "fanouts",
             Sweep::Waits => "waits",
@@ -143,6 +146,7 @@ impl Sweep {
             | Sweep::Admissions
             | Sweep::Alerts
             | Sweep::Approvals
+            | Sweep::Finishes
             | Sweep::Subworkflows
             | Sweep::Fanouts
             | Sweep::Waits

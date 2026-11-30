@@ -18,12 +18,15 @@ pub mod docker_executor;
 pub mod images;
 pub mod executor;
 #[cfg(feature = "kubernetes")]
+pub mod kube_budget;
+#[cfg(feature = "kubernetes")]
 pub mod kube_executor;
 #[cfg(feature = "kubernetes")]
 mod kube_log;
 #[cfg(feature = "kubernetes")]
 mod kube_watch;
 mod lines;
+mod local_child;
 pub mod pool;
 pub mod redact;
 pub mod secrets;

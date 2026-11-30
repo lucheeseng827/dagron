@@ -96,7 +96,7 @@ const PREDECESSOR_WAIT_SECS: u64 = 5;
 const STOP_MARGIN_SECS: u64 = 5;
 /// How long past the pod's own grace [`KubeExecutor::stop_and_remove`] waits
 /// to see it gone.
-const STOP_WAIT_MARGIN_SECS: u64 = 20;
+const STOP_WAIT_MARGIN_SECS: u64 = crate::executor::STOP_CONFIRM_SECS;
 
 /// Deadline on one apiserver call made by the fleet sweep (the list, and each
 /// delete). The sweep runs on a slow cadence and its work is bounded per call,
@@ -695,10 +695,16 @@ fn too_old_for_services(server: Option<(u32, u32)>) -> Option<String> {
 /// long as the pod's own run. Its `ready` is its startup probe, so the next
 /// container starts once it has succeeded, and the kubelet stops and starts
 /// the service again where it has not within its `ready_timeout_secs`.
+///
+/// A variable of the service's that is a secret (`value_from`) is given by
+/// reference to the task's Secret, `secret_name`, under
+/// [`service_secret_key`], as the task's own are; with no Secret
+/// (`DAGRON_TASK_SECRET_ENV=inline`), as its value.
 fn service_container(
     service: &ServiceSpec,
     pull: Option<dagron_core::dag::ImagePullPolicy>,
     told: &[dagron_core::dag::EnvVar],
+    secret_name: Option<&str>,
 ) -> serde_json::Value {
     let mut container = serde_json::json!({
         "name": format!("{SERVICE_PREFIX}{}", service.name),
@@ -713,8 +719,17 @@ fn service_container(
     let env: Vec<serde_json::Value> = told
         .iter()
         .filter(|t| !service.env.iter().any(|e| e.name == t.name))
-        .chain(service.env.iter())
         .map(|e| serde_json::json!({ "name": e.name, "value": e.value }))
+        .chain(service.env.iter().map(|e| match secret_name {
+            Some(sn) if e.value_from.is_some() => serde_json::json!({
+                "name": e.name,
+                "valueFrom": { "secretKeyRef": {
+                    "name": sn,
+                    "key": service_secret_key(&service.name, &e.name),
+                } },
+            }),
+            _ => serde_json::json!({ "name": e.name, "value": e.value }),
+        }))
         .collect();
     if !env.is_empty() {
         container["env"] = serde_json::Value::Array(env);
@@ -723,14 +738,21 @@ fn service_container(
         container["imagePullPolicy"] = serde_json::json!(policy.as_kubernetes());
     }
     if let Some(ready) = &service.ready {
-        // Asked each second. Given up by the kubelet a little after this
-        // executor has given it up itself ([`READY_BACKSTOP_SECS`]).
-        container["startupProbe"] = serde_json::json!({
+        // Asked each second, or after each of its interval where it is timed
+        // as a health check, the first among them, as Docker asks one. Given
+        // up by the kubelet a little after this executor has given it up
+        // itself ([`READY_BACKSTOP_SECS`]).
+        let period = service.ready_interval_secs.unwrap_or(1).max(1);
+        let mut probe = serde_json::json!({
             "exec": { "command": ready.argv() },
-            "periodSeconds": 1,
-            "timeoutSeconds": READY_PROBE_SECS,
-            "failureThreshold": service.ready_timeout() + READY_BACKSTOP_SECS,
+            "periodSeconds": period,
+            "timeoutSeconds": service.ready_probe_timeout_secs.unwrap_or(READY_PROBE_SECS),
+            "failureThreshold": (service.ready_timeout() + READY_BACKSTOP_SECS).div_ceil(period),
         });
+        if let Some(secs) = service.ready_interval_secs {
+            probe["initialDelaySeconds"] = serde_json::json!(secs);
+        }
+        container["startupProbe"] = probe;
     }
     if let Some(resources) = &service.resources {
         container["resources"] = serde_json::json!({
@@ -823,7 +845,7 @@ enum Ended {
     /// It reached a terminal phase, or, for a task with services, its own
     /// container ended: the status then says `Succeeded` or `Failed` by
     /// what that container exited with.
-    Pod(k8s_openapi::api::core::v1::PodStatus),
+    Pod(Box<k8s_openapi::api::core::v1::PodStatus>),
     /// A service of it was not ready, and its task never started.
     Service { name: String, why: NotReady },
 }
@@ -876,6 +898,8 @@ pub struct KubeExecutor {
     watch: Option<crate::kube_watch::PodWatch>,
     /// How many times a waiting task asked the API server for its pod.
     pod_gets: std::sync::atomic::AtomicU64,
+    /// Where the client's budget counts its waits ([`Self::with_metrics`]).
+    budget: crate::kube_budget::Counted,
     /// What each running task's pod lends its steps' containers, by task id.
     lent: Arc<std::sync::Mutex<std::collections::HashMap<String, KubeLent>>>,
     /// Each registry's mirror, which every image of a task's pod is pulled
@@ -1016,9 +1040,30 @@ impl KubeExecutor {
         default_image: impl Into<String>,
         namespace: impl Into<String>,
     ) -> Result<Self> {
-        let client = Client::try_default()
+        let config = kube::Config::infer()
             .await
             .map_err(|e| anyhow::anyhow!("kube client init: {e}"))?;
+        // The budget for this executor's requests (DAGRON_KUBE_QPS), read
+        // before the first: the reachability probe below is one of them.
+        let rate = crate::kube_budget::parse(
+            &std::env::var(crate::kube_budget::ENV_QPS).unwrap_or_default(),
+            &std::env::var(crate::kube_budget::ENV_BURST).unwrap_or_default(),
+        )
+        .map_err(|e| anyhow::anyhow!(e))?;
+        let budget: crate::kube_budget::Counted = Arc::default();
+        let client = match rate {
+            None => Client::try_from(config),
+            Some(rate) => {
+                tracing::info!(
+                    qps = rate.qps,
+                    burst = rate.burst,
+                    "Kubernetes API requests held to a budget"
+                );
+                let layer = crate::kube_budget::BudgetLayer::new(rate, Arc::clone(&budget));
+                kube::client::ClientBuilder::try_from(config).map(|b| b.with_layer(&layer).build())
+            }
+        }
+        .map_err(|e| anyhow::anyhow!("kube client init: {e}"))?;
         let namespace = namespace.into();
 
         // Reachability probe — analogous to DockerExecutor::connect's ping.
@@ -1068,6 +1113,7 @@ impl KubeExecutor {
             server,
             watch: None,
             pod_gets: std::sync::atomic::AtomicU64::new(0),
+            budget,
             lent: Arc::default(),
             registries,
             pull_secrets,
@@ -1149,6 +1195,14 @@ impl KubeExecutor {
             "a task that asks to be privileged is run privileged, on this pool's nodes"
         );
         Ok(self)
+    }
+
+    /// Count the requests that wait for this executor's budget
+    /// (`DAGRON_KUBE_QPS`) in the engine's `metrics`. Only the first metrics
+    /// given are kept.
+    pub fn with_metrics(self, metrics: Arc<dagron_core::metrics::Metrics>) -> Self {
+        let _ = self.budget.set(metrics);
+        self
     }
 
     /// Keep one watch of this executor's task pods, or none, in place of
@@ -1569,6 +1623,7 @@ impl KubeExecutor {
         ctx: &ExecContext,
         name: &str,
         secret: Option<&str>,
+        following: Option<&mut crate::kube_watch::Following>,
     ) -> std::result::Result<(), String> {
         let grace = ctx.stop_grace_secs() + STOP_MARGIN_SECS;
         let params = DeleteParams {
@@ -1587,23 +1642,30 @@ impl KubeExecutor {
         // The pod owns the Secret and takes it along; this is for a pod that
         // never came to own it, as on every other path out of `execute`.
         let _ = self.cleanup_secret(secret).await;
-        let gone = timeout(Duration::from_secs(grace + STOP_WAIT_MARGIN_SECS), async {
-            loop {
-                match pods.get_opt(name).await {
-                    Ok(None) => break,
-                    // There, and not being deleted: the attempt's create was
-                    // still in flight when it was dropped, and landed after
-                    // the delete above found nothing. Unlike a container made
-                    // late, which is never started, a pod runs once it exists.
-                    Ok(Some(pod)) if pod.metadata.deletion_timestamp.is_none() => {
-                        let _ = timeout(Duration::from_secs(10), pods.delete(name, &params)).await;
-                        sleep(POLL_INTERVAL).await;
-                    }
-                    // Terminating, or not known: look again.
-                    Ok(Some(_)) | Err(_) => sleep(POLL_INTERVAL).await,
+        // Seen gone as the watch of task pods tells of it, where it follows
+        // the pod: no request is made while the pod terminates. Where it
+        // cannot tell (there is no watch, it is not following, it has not
+        // seen the pod), the pod is asked for, as before there was a watch.
+        let params = &params;
+        let ask = move || async move {
+            match pods.get_opt(name).await {
+                Ok(None) => crate::kube_watch::Asked::Gone,
+                // There, and not being deleted: the attempt's create was
+                // still in flight when it was dropped, and landed after the
+                // delete above found nothing. Unlike a container made late,
+                // which is never started, a pod runs once it exists.
+                Ok(Some(pod)) if pod.metadata.deletion_timestamp.is_none() => {
+                    let _ = timeout(Duration::from_secs(10), pods.delete(name, params)).await;
+                    crate::kube_watch::Asked::There
                 }
+                // Terminating, or not known.
+                Ok(Some(_)) | Err(_) => crate::kube_watch::Asked::There,
             }
-        })
+        };
+        let gone = timeout(
+            Duration::from_secs(grace + STOP_WAIT_MARGIN_SECS),
+            crate::kube_watch::see_pod_gone(following, POLL_INTERVAL, ask),
+        )
         .await;
         // And its Secret again, for the same reason: one made after the
         // delete above, by a create that was in flight.
@@ -2139,7 +2201,7 @@ impl Executor for KubeExecutor {
                             started.send_replace(true);
                         }
                         if matches!(status.phase.as_deref(), Some("Succeeded" | "Failed")) {
-                            return Ok::<_, anyhow::Error>(Ended::Pod(status));
+                            return Ok::<_, anyhow::Error>(Ended::Pod(Box::new(status)));
                         }
                         // A pod with a step's container still running is not
                         // over when its task is: the task has ended when its
@@ -2153,7 +2215,7 @@ impl Executor for KubeExecutor {
                             if let Some(code) = task_exit(&status) {
                                 let phase = if code == 0 { "Succeeded" } else { "Failed" };
                                 status.phase = Some(phase.to_string());
-                                return Ok(Ended::Pod(status));
+                                return Ok(Ended::Pod(Box::new(status)));
                             }
                         }
                         if !ctx.services.is_empty() {
@@ -2163,7 +2225,7 @@ impl Executor for KubeExecutor {
                             if let Some(code) = task_exit(&status) {
                                 let phase = if code == 0 { "Succeeded" } else { "Failed" };
                                 status.phase = Some(phase.to_string());
-                                return Ok(Ended::Pod(status));
+                                return Ok(Ended::Pod(Box::new(status)));
                             }
                             if let Some((name, code)) = failed_service(&status) {
                                 return Ok(Ended::Service {
@@ -2261,7 +2323,7 @@ impl Executor for KubeExecutor {
             kept.seal();
 
             let status = match waited {
-                Ok(Ok(Ended::Pod(status))) => status,
+                Ok(Ok(Ended::Pod(status))) => *status,
                 // A service that was not ready: the task never started. In
                 // the service's own words, the last it wrote before it
                 // stopped, which the task's empty log would not say.
@@ -2379,7 +2441,10 @@ impl Executor for KubeExecutor {
             // nothing.
             biased;
             _ = ctx.stop.requested() => {
-                match self.stop_and_remove(&pods, ctx, &name, secret_name.as_deref()).await {
+                match self
+                    .stop_and_remove(&pods, ctx, &name, secret_name.as_deref(), following.as_mut())
+                    .await
+                {
                     Ok(()) => Err(anyhow::Error::new(crate::executor::ClaimLost)),
                     Err(why) => Err(crate::executor::ClaimLost::unseen(why)),
                 }
@@ -3041,6 +3106,19 @@ fn build_pod(name: &str, image: &str, command: &[String], ctx: &ExecContext) -> 
 /// (`secrets::resolve`, `environments::resolve_secrets`); it is the same marker.
 fn has_secret_env(ctx: &ExecContext) -> bool {
     ctx.env.iter().any(|e| e.value_from.is_some())
+        || ctx
+            .services
+            .iter()
+            .any(|s| s.env.iter().any(|e| e.value_from.is_some()))
+}
+
+/// The key a service's secret variable is kept under in the task's Secret:
+/// `svc.<service>.<VAR>`. A service's name is lowercase letters, digits and
+/// `-`, and a variable's letters, digits and `_`, so the key is one a Secret
+/// takes, and is apart from the task's own, which are keyed by the
+/// variable's name alone and have no `.`.
+fn service_secret_key(service: &str, var: &str) -> String {
+    format!("svc.{service}.{var}")
 }
 
 /// The header the workspace's checkout is fetched with, when the attempt has
@@ -3060,6 +3138,14 @@ fn env_secret_object(name: &str, ctx: &ExecContext) -> Result<Secret> {
         .filter(|e| e.value_from.is_some())
         .map(|e| (e.name.clone(), serde_json::Value::String(e.value.clone())))
         .collect();
+    for service in &ctx.services {
+        for e in service.env.iter().filter(|e| e.value_from.is_some()) {
+            data.insert(
+                service_secret_key(&service.name, &e.name),
+                serde_json::Value::String(e.value.clone()),
+            );
+        }
+    }
     if let Some(header) = checkout_header(ctx) {
         data.insert(
             crate::checkout::SECRET_KEY.to_string(),
@@ -3220,6 +3306,7 @@ fn build_pod_told(
         spec["serviceAccountName"] = serde_json::Value::String(sa.to_string());
     }
     if let Some(ws) = &ctx.workspace {
+        crate::workspace::tools_need_an_installer(ws, workspaces.ci_exec_image.as_deref()).map_err(anyhow::Error::msg)?;
         let header = checkout_header(ctx);
         let checkout = crate::checkout::of(ctx)?.map(|checkout| crate::workspace::PodCheckout {
             checkout,
@@ -3305,7 +3392,7 @@ fn build_pod_told(
         let sidecars: Vec<serde_json::Value> = ctx
             .services
             .iter()
-            .map(|service| service_container(service, ctx.image_pull_policy, told))
+            .map(|service| service_container(service, ctx.image_pull_policy, told, secret_name))
             .collect();
         match spec
             .get_mut("initContainers")
@@ -5501,6 +5588,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_task_that_asks_for_tools_needs_the_image_that_installs_them() {
+        let mut ctx = ExecContext::new(vec!["/dagron/bin/dagron-step-connector".into()], None, None);
+        ctx.workspace = Some(dagron_core::workspace::WorkspaceSpec { tools: vec!["connector".into()], ..Default::default() });
+        let build = |ws: &KubeWorkspaces| {
+            build_pod_with_secrets("sched-x", "airbyte/source-stripe:5", &ctx.command, &ctx, None, &ServiceAccountPolicy::allow_all(), ws)
+        };
+        let e = build(&KubeWorkspaces::default()).unwrap_err().to_string();
+        assert!(e.contains("connector") && e.contains("DAGRON_CI_EXEC_IMAGE"), "{e}");
+        let installed = KubeWorkspaces { ci_exec_image: Some("dagron-ci-exec:1".into()), ..Default::default() };
+        let spec = serde_json::to_value(build(&installed).unwrap()).unwrap()["spec"].take();
+        assert_eq!(spec["initContainers"][0]["args"], serde_json::json!(["install", "/dagron/bin", "--with", "connector"]));
+        assert_eq!(spec["containers"][0]["image"], "airbyte/source-stripe:5", "the connector's own image");
+    }
+
     /// What the builder makes for a workspace task, put to a real apiserver
     /// as a dry-run create: it validates every field (the init container,
     /// the volumes, a size limit, a claim template, the read-only mount, the
@@ -5769,6 +5871,92 @@ mod tests {
             sec.metadata.labels.unwrap().get("app.kubernetes.io/managed-by").map(String::as_str),
             Some("dagron")
         );
+    }
+
+    /// A service's secret goes as the task's do: the task's Secret holds it,
+    /// under a key of the service's, and the service's container reads it by
+    /// reference. Inline, it is a literal, as the task's are.
+    #[test]
+    fn a_service_s_secret_is_read_from_the_task_s_secret_by_reference() {
+        use dagron_core::dag::{EnvVar, SecretRef};
+        let mut ctx = ExecContext::new(vec!["true".into()], None, None);
+        let mut pg: ServiceSpec =
+            serde_json::from_value(serde_json::json!({ "name": "pg", "image": "postgres:16" }))
+                .unwrap();
+        pg.env = vec![
+            EnvVar {
+                name: "POSTGRES_DB".into(),
+                value: "app".into(),
+                value_from: None,
+            },
+            EnvVar {
+                name: "POSTGRES_PASSWORD".into(),
+                value: "pg-plaintext".into(),
+                value_from: Some(SecretRef {
+                    secret: "db-pw".into(),
+                    optional: false,
+                }),
+            },
+        ];
+        ctx.services = vec![pg];
+        assert!(
+            has_secret_env(&ctx),
+            "a service's secret alone makes a Secret"
+        );
+
+        let pod = build_pod_with_secrets(
+            "sched-x",
+            "alpine",
+            &ctx.command,
+            &ctx,
+            Some("sched-x-env"),
+            &ServiceAccountPolicy::allow_all(),
+            &KubeWorkspaces::default(),
+        )
+        .unwrap();
+        let wire = serde_json::to_string(&pod).unwrap();
+        assert!(
+            !wire.contains("pg-plaintext"),
+            "plaintext must not be in the Pod spec: {wire}"
+        );
+        let sidecar = pod
+            .spec
+            .unwrap()
+            .init_containers
+            .unwrap()
+            .into_iter()
+            .find(|c| c.name == format!("{SERVICE_PREFIX}pg"))
+            .unwrap();
+        let env = sidecar.env.unwrap();
+        let pw = env.iter().find(|e| e.name == "POSTGRES_PASSWORD").unwrap();
+        assert!(pw.value.is_none());
+        let r = pw
+            .value_from
+            .as_ref()
+            .unwrap()
+            .secret_key_ref
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            (r.name.as_str(), r.key.as_str()),
+            ("sched-x-env", "svc.pg.POSTGRES_PASSWORD")
+        );
+        let db = env.iter().find(|e| e.name == "POSTGRES_DB").unwrap();
+        assert_eq!(db.value.as_deref(), Some("app"));
+
+        let data = env_secret_object("sched-x-env", &ctx)
+            .unwrap()
+            .string_data
+            .unwrap();
+        assert_eq!(data.len(), 1, "the service's plain var is not copied");
+        assert_eq!(data["svc.pg.POSTGRES_PASSWORD"], "pg-plaintext");
+
+        let inline = service_container(&ctx.services[0], None, &[], None);
+        assert!(inline["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "POSTGRES_PASSWORD" && e["value"] == "pg-plaintext"));
     }
 
     #[test]
@@ -6281,6 +6469,32 @@ mod tests {
         .unwrap();
         assert!(spec.host_aliases.is_none());
         assert_eq!(spec.init_containers.unwrap().len(), 2);
+    }
+
+    /// A service timed as a health check has a startup probe timed the same:
+    /// first asked once its interval has passed, then after each, each run
+    /// given its probe's time, and given up by the kubelet a little after the
+    /// executor has.
+    #[test]
+    fn a_service_timed_as_a_health_check_has_a_probe_timed_the_same() {
+        let service: ServiceSpec = serde_json::from_value(serde_json::json!({
+            "name": "pg",
+            "image": "postgres:16-alpine",
+            "ready": "pg_isready",
+            "ready_interval_secs": 5,
+            "ready_probe_timeout_secs": 3,
+            "ready_timeout_secs": 200,
+        }))
+        .unwrap();
+        let container = service_container(&service, None, &[], None);
+        let probe = &container["startupProbe"];
+        assert_eq!(probe["initialDelaySeconds"], 5);
+        assert_eq!(probe["periodSeconds"], 5);
+        assert_eq!(probe["timeoutSeconds"], 3);
+        assert_eq!(
+            probe["failureThreshold"],
+            (200 + READY_BACKSTOP_SECS).div_ceil(5)
+        );
     }
 
     /// A service whose container stopped while its task has yet to start is

@@ -65,7 +65,15 @@ struct Scope {
     statuses: Vec<String>,
     /// Task view only: resume tailing from this char offset.
     offset: Option<usize>,
+    /// Task view only (`?window=`): at most this many characters from
+    /// `offset`, so a long log is read a window at a time. Capped at
+    /// [`MAX_WINDOW_CHARS`]. Not the filter's `limit`, which caps lines.
+    window: Option<usize>,
 }
+
+/// The largest window `?window=` takes, in characters: 4 Mi, a page's worth of
+/// a log many times over, and a bound on one response however it is asked.
+pub const MAX_WINDOW_CHARS: usize = 4 * 1024 * 1024;
 
 impl Scope {
     fn from_pairs(pairs: &[(String, String)]) -> Result<Scope, String> {
@@ -80,6 +88,16 @@ impl Scope {
                             .parse::<usize>()
                             .map_err(|_| format!("offset must be a number, got {v:?}"))?,
                     )
+                }
+                "window" => {
+                    let n = v
+                        .trim()
+                        .parse::<usize>()
+                        .map_err(|_| format!("{k} must be a number, got {v:?}"))?;
+                    if n == 0 {
+                        return Err(format!("{k} must be at least 1"));
+                    }
+                    s.window = Some(n.min(MAX_WINDOW_CHARS));
                 }
                 _ => {}
             }
@@ -233,9 +251,13 @@ pub struct TaskLogs {
     pub output: Option<String>,
     /// Offset (char count) this response starts at.
     pub offset: usize,
-    /// Resume point for the next poll — the char length of the full output.
-    /// Always counted on the **raw** text, so a filter can't desync tailing.
+    /// Resume point for the next poll: the char length of the full output, or
+    /// with `?window=`, where this window ends. Always counted on the **raw**
+    /// text, so a filter can't desync tailing.
     pub next_offset: usize,
+    /// The whole output's length in characters, so a client reading it a
+    /// window at a time knows how much is left.
+    pub size: usize,
     /// Where this read of the whole log ends, for a stream to go on from
     /// (`…/logs/stream?cursor=`): the log's attempt, its writing,
     /// and its bytes. At 0 for a running attempt with no log yet, whose
@@ -559,7 +581,10 @@ pub async fn get_run_logs(
 /// run). 404 if not found.
 ///
 /// With `?offset=` it returns only the output past that char offset for live
-/// tailing (#17): poll with `?offset=next_offset` until `eof`. A filter applies
+/// tailing (#17): poll with `?offset=next_offset` until `eof`. With
+/// `?window=N` it returns at most N characters from there (up to
+/// [`MAX_WINDOW_CHARS`]), so a long log is read a window at a time: `size` is
+/// the whole length, and `eof` waits for the last window of a finished task. A filter applies
 /// **within** that slice, so a tailing client with `level=error` set appends
 /// only the new error lines — while `next_offset` keeps advancing over the raw
 /// text, so toggling the filter mid-tail never loses or repeats output.
@@ -607,22 +632,23 @@ pub async fn get_task_logs(
         && row.row_log.as_deref().unwrap_or_default().is_empty()
         && !is_terminal(&row.status);
     let full = row.output.unwrap_or_default();
-    let next_offset = full.chars().count();
-    let eof = is_terminal(&row.status);
+    // No window asked for: the whole log, moved rather than copied.
+    let (slice, offset, next_offset, size, end_byte) =
+        if scope.offset.is_none() && scope.window.is_none() {
+            let (chars, bytes) = (full.chars().count(), full.len());
+            (full, 0, chars, chars, bytes)
+        } else {
+            window(&full, scope.offset, scope.window)
+        };
+    // Over once the task is, and the window reached the end of what it wrote.
+    let eof = is_terminal(&row.status) && next_offset >= size;
     let cursor = format!(
         "{}:{}:{}:{}",
         row.task_id,
         row.fence,
         row.gen,
-        if unlogged { 0 } else { full.len() }
+        if unlogged { 0 } else { end_byte }
     );
-    // Slice on a char boundary by skipping whole scalars — never panics on UTF-8.
-    let slice = match scope.offset {
-        Some(off) if off < next_offset => full.chars().skip(off).collect::<String>(),
-        Some(_) => String::new(), // caller is caught up
-        None => full,
-    };
-    let offset = scope.offset.unwrap_or(0).min(next_offset);
 
     let (output, lines, res) = if filtered {
         let res = filter.apply(&slice);
@@ -655,6 +681,7 @@ pub async fn get_task_logs(
         output: Some(output),
         offset,
         next_offset,
+        size,
         cursor,
         eof,
         lines,
@@ -662,6 +689,125 @@ pub async fn get_task_logs(
         matched: res.matched,
         truncated: res.truncated,
         filtered,
+    }))
+}
+
+/// The part of `full` a task view returns: from `offset` (in characters, the
+/// start when absent) for at most `limit` characters (to the end when
+/// absent). A window that stops short of the end stops after its last whole
+/// line where it holds one, so a filter, which reads lines, never judges half
+/// of one; a window with no line end in it is cut where its size says.
+/// Returns the text, where it starts and ends in characters, the whole length
+/// in characters, and the byte at which it ends. Slices on char boundaries
+/// only, so it never panics on UTF-8, and walks the text once.
+fn window(
+    full: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> (String, usize, usize, usize, usize) {
+    let want_start = offset.unwrap_or(0);
+    let want_end = limit.map(|n| want_start.saturating_add(n));
+    // One walk: the bytes at the window's start and end, the last line end
+    // inside it, and the whole length.
+    let (mut from, mut to) = (None, None);
+    let mut last_nl: Option<(usize, usize)> = None; // (chars, byte) just past a '\n'
+    for (i, (b, c)) in full.char_indices().enumerate() {
+        if i == want_start {
+            from = Some(b);
+        }
+        if Some(i) == want_end {
+            to = Some((i, b));
+            break; // the rest is past the window: only counted, below
+        }
+        if c == '\n' && i >= want_start && want_end.is_none_or(|e| i < e) {
+            last_nl = Some((i + 1, b + 1));
+        }
+    }
+    // `chars().count()` counts without decoding, so the length is cheap
+    // beside the walk, which stops at the window's end.
+    let size = full.chars().count();
+    let start = want_start.min(size);
+    let from = from.unwrap_or(full.len());
+    let (end, to) = match to {
+        // Short of the end: back to the last line end in the window, if any.
+        Some(cut) => last_nl.filter(|&(n, _)| n > start).unwrap_or(cut),
+        None => (size, full.len()),
+    };
+    (full[from..to].to_string(), start, end, size, to)
+}
+
+/// `GET /api/runs/{id}/tasks/{tid}/output` response: a window of the task's
+/// `output`, its stdout, the value `when:` and `{{ tasks.x.output }}` read.
+#[derive(Debug, Serialize)]
+pub struct TaskOutput {
+    pub task_id: String,
+    pub name: String,
+    pub status: String,
+    /// This window's text; `null` for a task with no output.
+    pub output: Option<String>,
+    /// Where this window starts and ends, in characters.
+    pub offset: usize,
+    pub next_offset: usize,
+    /// The whole output's length in characters.
+    pub size: usize,
+    /// The task is over and this window reached the end of its output.
+    pub eof: bool,
+}
+
+/// `GET /api/runs/{id}/tasks/{tid}/output[?offset=N][&window=M]` — a task's
+/// `output` (its stdout, as it ended), `M` characters from `N` at a time (up
+/// to and by default [`MAX_WINDOW_CHARS`]).
+///
+/// The run detail carries only the end of each task's output; this is the
+/// whole of it, and the same text, so `output_chars` there is `size` here. It
+/// is not the task's log (`…/logs`), which is stdout and stderr together.
+/// The window is cut in the query, so the database sends no more than it.
+pub async fn get_task_output(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Path((id, tid)): Path<(String, String)>,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<TaskOutput>, (StatusCode, String)> {
+    let pairs = logfilter::parse_pairs(raw.as_deref().unwrap_or(""));
+    let scope = Scope::from_pairs(&pairs).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let offset = scope.offset.unwrap_or(0);
+    let window = scope.window.unwrap_or(MAX_WINDOW_CHARS);
+    // `substr` counts from 1, in characters, on Postgres and SQLite alike.
+    // id, name, status, the whole length, the window.
+    type OutputRow = (String, String, String, Option<i64>, Option<String>);
+    let row: Option<OutputRow> = sqlx::query_as(
+        "SELECT id, name, status, CAST(length(output) AS BIGINT),
+                substr(output, CAST($3 AS INTEGER), CAST($4 AS INTEGER))
+         FROM task_runs WHERE id = $1 AND run_id = $2",
+    )
+    .bind(&tid)
+    .bind(&id)
+    .bind(
+        i64::try_from(offset.saturating_add(1))
+            .unwrap_or(i64::MAX)
+            .min(i64::from(i32::MAX)),
+    )
+    .bind(i64::try_from(window).unwrap_or(i64::MAX))
+    .fetch_optional(&state.read_pool)
+    .await
+    .map_err(internal)?;
+    let (task_id, name, status, size, text) = row.ok_or((
+        StatusCode::NOT_FOUND,
+        "task not found in this run".to_string(),
+    ))?;
+    let size = usize::try_from(size.unwrap_or(0)).unwrap_or(0);
+    let start = offset.min(size);
+    let next_offset = start + text.as_deref().map_or(0, |t| t.chars().count());
+    let eof = is_terminal(&status) && next_offset >= size;
+    Ok(Json(TaskOutput {
+        task_id,
+        name,
+        status,
+        output: text,
+        offset: start,
+        next_offset,
+        size,
+        eof,
     }))
 }
 
@@ -818,6 +964,84 @@ mod tests {
     fn scope_rejects_a_non_numeric_offset() {
         assert!(Scope::from_pairs(&logfilter::parse_pairs("offset=soon")).is_err());
         assert_eq!(Scope::from_pairs(&logfilter::parse_pairs("offset=12")).unwrap().offset, Some(12));
+    }
+
+    /// `window` is the endpoint's own, not the filter's `limit` (a line cap):
+    /// a number of at least one, held to the cap.
+    #[test]
+    fn a_window_is_a_positive_number_held_to_its_cap() {
+        let scope = |q: &str| Scope::from_pairs(&logfilter::parse_pairs(q));
+        assert_eq!(scope("window=100").unwrap().window, Some(100));
+        assert_eq!(
+            scope(&format!("window={}", MAX_WINDOW_CHARS + 1))
+                .unwrap()
+                .window,
+            Some(MAX_WINDOW_CHARS)
+        );
+        assert!(scope("window=0").is_err());
+        assert!(scope("window=lots").is_err());
+        assert_eq!(
+            scope("limit=5").unwrap().window,
+            None,
+            "limit stays the filter's"
+        );
+        let (_, _, filtering) = parse_request(Some("window=10".into())).unwrap();
+        assert!(!filtering, "a window is not a filter");
+    }
+
+    /// A window short of the end stops after its last whole line, so a filter
+    /// never judges half of one; with no line end in it, it is cut by size.
+    #[test]
+    fn a_window_ends_on_a_line_where_it_holds_one() {
+        let full = "one\ntwo\nthree\n";
+        assert_eq!(window(full, Some(0), Some(6)).0, "one\n", "not 'one\ntw'");
+        assert_eq!(
+            window(full, Some(4), Some(20)).0,
+            "two\nthree\n",
+            "the end is the end"
+        );
+        assert_eq!(
+            window(full, Some(4), Some(2)).0,
+            "tw",
+            "no line end in it: by size"
+        );
+        assert_eq!(
+            window(full, Some(0), Some(4)).0,
+            "one\n",
+            "a window that ends on one"
+        );
+    }
+
+    /// A log read a window at a time comes back whole, each window ending
+    /// where the next begins, on characters, not bytes.
+    #[test]
+    fn windows_tile_the_log_on_character_boundaries() {
+        let full = "héllo wörld — ünïcode ✓\nsecond line\n";
+        let size = full.chars().count();
+        let mut read = String::new();
+        let mut at = 0;
+        while at < size {
+            let (text, start, end, whole, end_byte) = window(full, Some(at), Some(4));
+            assert_eq!((start, whole), (at, size));
+            assert_eq!(&full[..end_byte], format!("{read}{text}"));
+            read.push_str(&text);
+            at = end;
+        }
+        assert_eq!(read, full);
+        // No window: from the offset to the end, as before.
+        assert_eq!(
+            window(full, Some(2), None).0,
+            full.chars().skip(2).collect::<String>()
+        );
+        assert_eq!(
+            window(full, None, None),
+            (full.to_string(), 0, size, size, full.len())
+        );
+        // Past the end: nothing, at the end.
+        assert_eq!(
+            window(full, Some(size + 9), Some(3)),
+            (String::new(), size, size, size, full.len())
+        );
     }
 
     #[test]

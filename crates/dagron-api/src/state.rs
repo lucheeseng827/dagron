@@ -22,10 +22,15 @@ pub struct TaskEvent {
 /// Shared, cheaply-cloneable state for all routes.
 #[derive(Clone)]
 pub struct AppState {
-    /// Pool for read queries (list/inspect/graph/logs). Points at the primary
-    /// for now; a read-replica connection string can be swapped in later
-    /// without touching handlers.
+    /// Pool for read queries (list/inspect/graph/logs): the primary's, as
+    /// `write_pool` is. A read that may be made from a read replica is chosen
+    /// read by read, through [`Self::reads`], never by swapping this pool:
+    /// many reads here are of what their caller has just written, or gates.
     pub read_pool: Pool,
+    /// Where history is read from: a read replica where `DATABASE_REPLICA_URL`
+    /// names one and it is within the horizon of the primary, else the
+    /// primary (`dagron_core::replica`, SCALE_ROADMAP 1.2).
+    pub reads: dagron_core::replica::Reads,
     /// Pool for control mutations (cancel/retry/submit). Primary.
     pub write_pool: Pool,
     /// Broadcast channel fed by the shared `task_events` listener (01-04);
@@ -80,6 +85,14 @@ pub struct AppState {
     /// The live log relay: one reader of each run somebody
     /// follows, for every stream of it (`routes::logstream`).
     pub relay: Arc<crate::relay::Relay>,
+    /// How many runs and tasks may be in flight before a submit is refused
+    /// (`MAX_INFLIGHT_RUNS`, `MAX_INFLIGHT_TASKS`; SCALE_ROADMAP 0.6), as the
+    /// engine's `POST /runs` holds them. Off unless set.
+    pub inflight: dagron_core::inflight::Caps,
+    /// Each team's cap on its runs in flight (`MAX_INFLIGHT_RUNS_PER_TEAM`,
+    /// SCALE_ROADMAP 1.5), as the engine's `POST /runs` holds it: asked of a
+    /// run once it is built and its team known.
+    pub team_caps: Arc<dagron_core::inflight::TeamCaps>,
     /// `GET /api/metrics`'s counts in two tiers, each cached on
     /// its own: what has not finished, and the history. Per replica.
     #[cfg(feature = "postgres")]

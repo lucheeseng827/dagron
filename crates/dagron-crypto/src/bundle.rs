@@ -164,7 +164,7 @@ pub fn parse_pubkeys(raw: &str) -> Result<Vec<VerifyingKey>> {
 /// A 32-byte key from its hex (64 chars) or standard-base64 (44 chars, padded)
 /// spelling. Both are accepted because both are what key tooling prints; the
 /// length pins which one was meant, so nothing is guessed.
-fn decode_key_material(item: &str) -> Result<[u8; KEY_LEN]> {
+pub(crate) fn decode_key_material(item: &str) -> Result<[u8; KEY_LEN]> {
     let bytes = if item.len() == KEY_LEN * 2 && item.bytes().all(|b| b.is_ascii_hexdigit()) {
         hex::decode(item).context("hex decode")?
     } else {
@@ -305,6 +305,13 @@ pub fn sign_manifest(manifest_bytes: &[u8], key: &SigningKey) -> Vec<u8> {
     key.sign(manifest_bytes).to_bytes().to_vec()
 }
 
+/// What [`read_bundle_dir`] returns: the manifest bytes, the decoded
+/// signature, and each listed file's path and bytes.
+pub type BundleDirContents = (Vec<u8>, Vec<u8>, BundleFiles);
+
+/// Each file of a bundle: its path in the bundle and its bytes.
+pub type BundleFiles = Vec<(String, Vec<u8>)>;
+
 /// Read a bundle directory: the manifest bytes, the decoded signature, and the
 /// bytes of every file the manifest lists (and nothing else). Refuses symlinks
 /// at every level and never reads a path outside `dir`.
@@ -313,7 +320,7 @@ pub fn sign_manifest(manifest_bytes: &[u8], key: &SigningKey) -> Vec<u8> {
 /// too: silently ignoring it would let an unsigned spec sit beside signed ones
 /// looking applied while nothing ever read it. Non-spec files (a README, a
 /// `.gitignore`) and hidden directories are ignored.
-pub fn read_bundle_dir(dir: &Path) -> Result<(Vec<u8>, Vec<u8>, Vec<(String, Vec<u8>)>)> {
+pub fn read_bundle_dir(dir: &Path) -> Result<BundleDirContents> {
     let md = std::fs::symlink_metadata(dir)
         .with_context(|| format!("bundle directory {}", dir.display()))?;
     if md.file_type().is_symlink() {
@@ -445,7 +452,7 @@ mod tests {
     }
 
     /// Sign a two-spec bundle with key 7: `(manifest, signature, files, keys)`.
-    fn signed() -> (Vec<u8>, Vec<u8>, Vec<(String, Vec<u8>)>, Vec<VerifyingKey>) {
+    fn signed() -> (Vec<u8>, Vec<u8>, BundleFiles, Vec<VerifyingKey>) {
         let (sk, vk) = keypair(7);
         let specs = [("specs/line_health.yaml", SPEC_A), ("specs/nightly.yaml", SPEC_B)];
         let manifest = manifest_json(&specs);

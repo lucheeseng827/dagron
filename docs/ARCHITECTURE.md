@@ -710,8 +710,13 @@ stateDiagram-v2
     claim is another's now, is signalled. So the stop does not wait for a lease renewal, a third
     of `LEASE_SECS` later, and reaches the work with `TASK_LEASE_HEARTBEAT=false`, when nothing
     used to. The executor stops and removes what that attempt made, by the names it made them
-    under: the container is told to stop and given the task's grace before it is killed, the pod
-    is deleted with that grace and seen gone. Until then the worker's slot is busy.
+    under: the container is told to stop and given the task's grace before it is killed, and
+    seen removed, its services' too; the pod is deleted with that grace and seen gone, as the
+    watch of task pods tells of it; a local task's process group is sent SIGTERM, given the
+    grace, sent SIGKILL, and its process reaped, so that nothing of it is left in the process
+    table (dropping the child used to leave the reaping to tokio's orphan queue, and a run read
+    `cancelled` beside a zombie). A timeout ends a local task the same way. Until then the
+    worker's slot is busy.
   - **The worker's word ends it.** A result says whether work that was told to stop was seen
     gone. Seen gone: the task is `cancelled`, and its run ends in the same statement if it was
     the last one stopping. The run's `run.completed` event, its commit status and its run sink
@@ -720,15 +725,28 @@ stateDiagram-v2
     cancelled where it would have succeeded, failed, been retried or handed back to its queue.
   - **Work nobody is watching is looked for again.** A task that is asked to stop is given a
     whole lease from then to answer in, whatever was left of its own, so that a worker which
-    renews nothing has the time to stop it. A worker that could not see its teardown through
-    says so, and its lease is cut short; a worker that died stops renewing. A stopping task
+    renews nothing has the time to stop it. A worker that died stops renewing. A stopping task
     whose lease has lapsed is never put back to run. Nor is it claimed by the engine that still
     has its execution out: that worker is watching, and will say. It is claimed anew, so that everything
     it left is an earlier claim's, and dispatched for a teardown alone
     (`Executor::teardown`): what the task's earlier claims left is stopped and seen gone, nothing
-    is run, and the task is settled or asked about again ten seconds later. A task whose workload
-    cannot be seen gone (a daemon that will not answer, a pod on a node that is not coming back)
-    reads as still stopping until it can be, and its run holds its concurrency key meanwhile.
+    is run, and the task is settled.
+  - **No stop is waited for for good.** A worker waits for a stop no longer than the task's
+    grace and `STOP_CONFIRM_SECS` (15 s) past it, and a few seconds more for the backends' own
+    margins; each backend bounds its own wait inside that. A task whose workload cannot be seen
+    gone in that time (a process the kernel will not kill, a daemon that will not answer, a pod
+    on a node that is not coming back) is `cancelled` all the same, and says so: `stop not
+    confirmed: <why>` is its output, a line of its log, and its run's output where the run has
+    none. Not a new status: `cancelled` with that note is the most honest shape the schema
+    already has, and a reader that knows nothing of it sees a cancelled task. Its worker does
+    not drop the execution: it goes on stopping it in the background and logs how that ended.
+    What keeps the task's next dispatch from running beside the leftover is that dispatch's own
+    reap of earlier fences.
+  - **An engine asked to stop stops its work first.** On SIGTERM or SIGINT it claims nothing
+    more, signals every execution it has out as a cancel would, and exits once its workers have
+    answered (a second signal exits at once). The rows are left as they are, for another engine
+    to take up when their leases lapse. A local task's process leads a process group of its
+    own, so it no longer hears a terminal's Ctrl-C itself.
   - **Concurrency keys need no rule of their own.** `max_active_runs` counts running runs, and
     a run whose work is stopping is one. The key used to be free from the cancel on, with the old
     run's container still running beside the next run's.

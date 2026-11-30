@@ -112,14 +112,15 @@ fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
-/// Everything the step printed. The logs share stdout with a scalar's value.
+/// Everything the step printed, for a failed assertion to show.
 fn printed(out: &Output) -> String {
     format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(out))
 }
 
-/// The last line on stdout, which is where `scalar` prints its value.
-fn last_line(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stdout).lines().last().unwrap_or("").to_string()
+/// What the step printed on stdout: a task's output, which is the step's to
+/// print and nothing else's.
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 fn artifacts(name: &str) -> std::path::PathBuf {
@@ -307,27 +308,31 @@ async fn a_result_over_the_row_budget_leaves_nothing_at_the_artifact_path() {
 // BigQuery
 // ---------------------------------------------------------------------------
 
+/// A job that has to be polled for, as a `scalar` asks it: one row of one
+/// column, which says `true`.
+fn polled_job(s: &Seen) -> (u16, String) {
+    if s.is("POST", "/bigquery/v2/projects/p1/queries") {
+        return ok(json!({
+            "jobComplete": false,
+            "jobReference": {"projectId": "p1", "jobId": "job_1", "location": "EU"},
+        }));
+    }
+    if s.is("GET", "/bigquery/v2/projects/p1/queries/job_1") {
+        return ok(json!({
+            "jobComplete": true,
+            "jobReference": {"projectId": "p1", "jobId": "job_1", "location": "EU"},
+            "schema": {"fields": [{"name": "ok", "type": "BOOLEAN"}]},
+            "rows": [{"f": [{"v": "true"}]}],
+        }));
+    }
+    (404, "{}".into())
+}
+
 /// A scalar gate over a job that had to be polled, polled where the job runs.
+/// Its stdout is the value and nothing else: a `when:` reads it whole.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bigquery_scalar_after_a_poll_prints_one_value() {
-    let (base, seen) = serve(|s| {
-        if s.is("POST", "/bigquery/v2/projects/p1/queries") {
-            return ok(json!({
-                "jobComplete": false,
-                "jobReference": {"projectId": "p1", "jobId": "job_1", "location": "EU"},
-            }));
-        }
-        if s.is("GET", "/bigquery/v2/projects/p1/queries/job_1") {
-            return ok(json!({
-                "jobComplete": true,
-                "jobReference": {"projectId": "p1", "jobId": "job_1", "location": "EU"},
-                "schema": {"fields": [{"name": "ok", "type": "BOOLEAN"}]},
-                "rows": [{"f": [{"v": "true"}]}],
-            }));
-        }
-        (404, "{}".into())
-    })
-    .await;
+    let (base, seen) = serve(polled_job).await;
     let out = step(&[
         ("SQL_ENGINE", "bigquery"),
         ("SQL_DSN", &format!("{base}/?project=p1&dataset=marts")),
@@ -337,7 +342,10 @@ async fn a_bigquery_scalar_after_a_poll_prints_one_value() {
     ])
     .await;
     assert!(out.status.success(), "{}", printed(&out));
-    assert_eq!(last_line(&out), "true");
+    assert_eq!(stdout(&out), "true\n");
+    // Nothing went to the task's log either: the Docker and Kubernetes
+    // executors keep stderr in the output too.
+    assert_eq!(stderr(&out), "", "a step logs only warnings unless told");
 
     let seen = seen.lock().unwrap();
     let body = seen[0].json();
@@ -345,6 +353,27 @@ async fn a_bigquery_scalar_after_a_poll_prints_one_value() {
     assert_eq!(body["defaultDataset"]["datasetId"], "marts");
     assert_eq!(seen[0].header("authorization"), "Bearer ya29.stored");
     assert!(seen[1].query.contains("location=EU"), "the job's location: {}", seen[1].query);
+}
+
+/// Asked for its progress, a step writes it to stderr, and stdout is still
+/// the value alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scalars_progress_goes_to_stderr_when_asked_for() {
+    let (base, _) = serve(polled_job).await;
+    let out = step(&[
+        ("SQL_ENGINE", "bigquery"),
+        ("SQL_DSN", &format!("{base}/?project=p1&dataset=marts")),
+        ("SQL_PASSWORD", "ya29.stored"),
+        ("SQL_MODE", "scalar"),
+        ("SQL_STATEMENT", "select count(*) > 0 from events where dt = '2026-06-20'"),
+        ("LOG_LEVEL", "info"),
+    ])
+    .await;
+    assert!(out.status.success(), "{}", printed(&out));
+    assert_eq!(stdout(&out), "true\n");
+    let logs = stderr(&out);
+    assert!(logs.contains("logging initialized"), "{logs}");
+    assert!(logs.contains("is running the statement"), "{logs}");
 }
 
 /// "Exactly one row" holds across a page boundary: the second row is on the next
@@ -527,6 +556,81 @@ async fn a_poll_that_fails_in_transit_is_retried() {
     assert_eq!(polls.load(Ordering::SeqCst), 2, "one 503, then the answer");
 }
 
+/// A logging setting the step cannot read is passed over, and said nowhere
+/// a task's output is kept: a line on its stderr would sit beside its value
+/// on Docker and Kubernetes. Nor does it stop the step, which may have it
+/// from the engine's own environment on the local executor. An empty or a
+/// blank one is unset.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_logging_setting_the_step_cannot_read_leaves_its_value_alone() {
+    for (var, value) in [
+        ("LOG_LEVEL", "WARNING"),
+        ("LOG_LEVEL", "info,dagron=loud"),
+        ("RUST_LOG", "x=loud"),
+        ("RUST_LOG", ""),
+        ("RUST_LOG", " "),
+    ] {
+        let (base, _) = serve(polled_job).await;
+        let out = step(&[
+            ("SQL_ENGINE", "bigquery"),
+            ("SQL_DSN", &format!("{base}/?project=p1&dataset=marts")),
+            ("SQL_PASSWORD", "ya29.stored"),
+            ("SQL_MODE", "scalar"),
+            ("SQL_STATEMENT", "select count(*) > 0 from events where dt = '2026-06-20'"),
+            (var, value),
+        ])
+        .await;
+        assert!(out.status.success(), "{var}={value:?}: {}", printed(&out));
+        assert_eq!(stdout(&out), "true\n", "{var}={value:?}");
+        assert_eq!(stderr(&out), "", "{var}={value:?}");
+    }
+    // Asked for `info` by a setting it can read, it says what it passed over.
+    let (base, _) = serve(polled_job).await;
+    let out = step(&[
+        ("SQL_ENGINE", "bigquery"),
+        ("SQL_DSN", &format!("{base}/?project=p1&dataset=marts")),
+        ("SQL_PASSWORD", "ya29.stored"),
+        ("SQL_MODE", "scalar"),
+        ("SQL_STATEMENT", "select count(*) > 0 from events where dt = '2026-06-20'"),
+        ("RUST_LOG", "x=loud"),
+        ("LOG_LEVEL", "info"),
+    ])
+    .await;
+    assert_eq!(stdout(&out), "true\n");
+    assert!(stderr(&out).contains(r#"invalid RUST_LOG ("x=loud")"#), "{}", stderr(&out));
+}
+
+/// A scalar whose poll was retried prints its value and nothing else, on
+/// either stream: the retry is progress, logged at `info`, and the Docker and
+/// Kubernetes executors would keep a warning beside the value.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retried_scalar_still_prints_its_value_alone() {
+    let polls = Arc::new(AtomicUsize::new(0));
+    let p = polls.clone();
+    let (base, _) = serve(move |s| {
+        if s.is("POST", "/bigquery/v2/projects/p1/queries") {
+            return polled_job(s);
+        }
+        match p.fetch_add(1, Ordering::SeqCst) {
+            0 => (503, json!({"error": {"code": 503, "message": "try again"}}).to_string()),
+            _ => polled_job(s),
+        }
+    })
+    .await;
+    let out = step(&[
+        ("SQL_ENGINE", "bigquery"),
+        ("SQL_DSN", &format!("{base}/?project=p1&dataset=marts")),
+        ("SQL_PASSWORD", "ya29.stored"),
+        ("SQL_MODE", "scalar"),
+        ("SQL_STATEMENT", "select count(*) > 0 from events where dt = '2026-06-20'"),
+    ])
+    .await;
+    assert!(out.status.success(), "{}", printed(&out));
+    assert_eq!(polls.load(Ordering::SeqCst), 2, "one 503, then the answer");
+    assert_eq!(stdout(&out), "true\n");
+    assert_eq!(stderr(&out), "", "a retry is not a warning");
+}
+
 /// A poll still answered "try again" after its retries says nothing about the
 /// statement, which may still be running, so it is cancelled on the way out.
 #[tokio::test(flavor = "multi_thread")]
@@ -586,4 +690,91 @@ async fn no_token_is_refused_before_any_request() {
     assert!(!out.status.success());
     assert!(stderr(&out).contains("SQL_PASSWORD is not set"), "{}", stderr(&out));
     assert!(seen.lock().unwrap().is_empty());
+}
+
+/// Start the step with exactly this environment, without waiting for it.
+fn spawn_step(env: &[(&str, &str)]) -> std::process::Child {
+    std::process::Command::new(env!("CARGO_BIN_EXE_dagron-step-sql"))
+        .env_clear()
+        .envs(env.iter().copied())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// Wait until the stand-in has seen a request that `want` matches.
+async fn until_seen(seen: &Arc<Mutex<Vec<Seen>>>, want: impl Fn(&Seen) -> bool) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !seen.lock().unwrap().iter().any(&want) {
+        assert!(std::time::Instant::now() < until, "the step never sent the request waited for");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// SIGTERM, as dagron stops a task, and what the step then did.
+async fn terminate(child: std::process::Child) -> (Output, std::time::Duration) {
+    let started = std::time::Instant::now();
+    let killed = std::process::Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap();
+    assert!(killed.success());
+    let out = tokio::task::spawn_blocking(move || child.wait_with_output().unwrap()).await.unwrap();
+    (out, started.elapsed())
+}
+
+const DATABRICKS_RUNNING: &str = r#"{"statement_id": "s-5", "status": {"state": "RUNNING"}}"#;
+
+/// dagron cancels a run with SIGTERM. The statement is the store's to stop, and
+/// only the step holds its handle, so the step sends the cancel before it exits.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_step_cancels_its_running_statement() {
+    let (base, seen) = serve(|s| match (s.method.as_str(), s.path.ends_with("/cancel")) {
+        ("POST", true) => ok(json!({})),
+        _ => (200, DATABRICKS_RUNNING.into()),
+    })
+    .await;
+    let dsn = format!("{base}/?warehouse_id=w1");
+    let child = spawn_step(&[
+        ("SQL_ENGINE", "databricks"),
+        ("SQL_DSN", &dsn),
+        ("SQL_PASSWORD", "dapi-123"),
+        ("SQL_STATEMENT", "optimize events"),
+    ]);
+    until_seen(&seen, |s| s.method == "GET").await;
+    let (out, took) = terminate(child).await;
+    assert_eq!(out.status.code(), Some(143), "128 + SIGTERM: {}", stderr(&out));
+    let e = stderr(&out);
+    assert!(e.contains("stopped by SIGTERM") && e.contains("statement s-5"), "{e}");
+    assert!(seen.lock().unwrap().iter().any(|s| s.is("POST", "/api/2.0/sql/statements/s-5/cancel")), "the cancel was sent");
+    assert!(took < std::time::Duration::from_secs(8), "inside dagron's default grace: {took:?}");
+}
+
+/// A stop that lands while the submit is on the wire cannot cancel anything yet:
+/// only the submit's answer names the statement. So the step waits for it, and
+/// cancels the statement it started.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_during_the_submit_cancels_what_the_submit_started() {
+    let (base, seen) = serve(|s| match (s.method.as_str(), s.path.ends_with("/cancel")) {
+        ("POST", true) => ok(json!({})),
+        ("POST", false) => {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            (200, DATABRICKS_RUNNING.into())
+        }
+        _ => (200, DATABRICKS_RUNNING.into()),
+    })
+    .await;
+    let dsn = format!("{base}/?warehouse_id=w1");
+    let child = spawn_step(&[
+        ("SQL_ENGINE", "databricks"),
+        ("SQL_DSN", &dsn),
+        ("SQL_PASSWORD", "dapi-123"),
+        ("SQL_STATEMENT", "optimize events"),
+    ]);
+    until_seen(&seen, |s| s.is("POST", "/api/2.0/sql/statements/")).await;
+    let (out, _) = terminate(child).await;
+    assert_eq!(out.status.code(), Some(143), "{}", stderr(&out));
+    let seen = seen.lock().unwrap();
+    assert!(seen.iter().any(|s| s.is("POST", "/api/2.0/sql/statements/s-5/cancel")), "cancelled once the submit answered");
+    assert!(seen.iter().all(|s| s.method != "GET"), "and never polled");
 }

@@ -995,12 +995,12 @@ fn format(at: usize, text: &str, args: &[Value]) -> Result<String, Error> {
     while let Some(i) = rest.find(['{', '}']) {
         out.push_str(&rest[..i]);
         let after = &rest[i..];
-        if after.starts_with("{{") {
+        if let Some(r) = after.strip_prefix("{{") {
             out.push('{');
-            rest = &after[2..];
-        } else if after.starts_with("}}") {
+            rest = r;
+        } else if let Some(r) = after.strip_prefix("}}") {
             out.push('}');
-            rest = &after[2..];
+            rest = r;
         } else if let Some(inner) = after.strip_prefix('{') {
             let Some(close) = inner.find('}') else {
                 return error(at, "format: a '{' is not closed");

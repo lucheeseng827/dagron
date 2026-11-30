@@ -305,6 +305,9 @@ impl Runner {
                 secrets: self.cfg.secrets,
                 os: Some(std::env::consts::OS.to_string()),
                 arch: Some(std::env::consts::ARCH.to_string()),
+                // This runner runs tasks, not an agent's handler: it takes no
+                // conversations.
+                agents: Vec::new(),
             };
             let session = match self.client.open_session(&request).await {
                 Ok(s) => s,
@@ -644,6 +647,8 @@ async fn uplink(
                         outcome: Outcome::Failed,
                         exit_code: None,
                         output: r.why,
+                        // Nothing ran, so nothing is left to run beside.
+                        retryable: true,
                     };
                     tokio::spawn(say(client.clone(), Arc::clone(&shared), Arc::clone(&revoked), r.task_id, report));
                 }
@@ -789,7 +794,10 @@ async fn flush_last(client: &Client, session_id: &str, task_id: &str, buf: &mut 
     }
 }
 
-/// A task's result, as the protocol says it.
+/// A task's result, as the protocol says it. Whether a failure may be tried
+/// again is the worker's word ([`TaskResult::retryable`]), as the engine's
+/// own workers give it: `false` for a timeout or a failure whose process was
+/// not seen to go.
 fn report_of(session_id: &str, r: TaskResult) -> (String, Report) {
     let outcome = match r.stopped {
         Stopped::Gone => Outcome::Cancelled,
@@ -811,6 +819,7 @@ fn report_of(session_id: &str, r: TaskResult) -> (String, Report) {
             outcome,
             exit_code: None,
             output,
+            retryable: r.retryable,
         },
     )
 }

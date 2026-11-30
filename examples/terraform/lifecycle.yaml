@@ -19,10 +19,10 @@
 #
 # The standard conditions, and where they live:
 #
-#   approve to apply        `deploy.review`: the approver reads `plan_deploy/plan.txt`,
-#                           `binds` pins the approval to those exact bytes, and
-#                           `deploy.execute` re-checks them before it applies the saved plan.
-#   approve to destroy      `teardown.review`: same shape, reading `plan_teardown/plan.txt`,
+#   approve to apply        `deploy.review`: the approver reads `plan_deploy/tfgraph.json`,
+#                           `binds` pins the approval to it and the plan's digest, and
+#                           `deploy.execute` checks both before it applies the saved plan.
+#   approve to destroy      `teardown.review`: same shape, reading `plan_teardown/tfgraph.json`,
 #                           the plan made with `-destroy`. Its message says DESTROY.
 #   reject stops the run    a rejected gate fails, so the stage's `execute` and `done` are
 #                           skipped, and the teardown plans only after the deploy's `done`
@@ -91,16 +91,22 @@ templates:
             exec 2>&1
             set -e
             A="${DAGRON_ARTIFACTS:-/tmp/dagron-${DAGRON_RUN_ID:-demo}}/plan_{{ key }}"; mkdir -p "$A"
+            # The saved plan holds every value in the clear, so it stays beside the stack
+            # (mode 700, pruned after a day), never under $A, where anyone signed in can
+            # read it. Only its digest is an artifact, and the review pins that.
+            D="$(cd '{{ tf_dir }}' && pwd -P)/.terraform/dagron-plans"; P="$D/${DAGRON_RUN_ID:-demo}/plan_{{ key }}"
+            mkdir -p "$P"; chmod 700 "$D"
+            find "$D" -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf {} +
             rm -f "$A/changed"
             terraform -chdir='{{ tf_dir }}' workspace select -or-create '{{ env }}'
             set +e
-            terraform -chdir='{{ tf_dir }}' plan {{ plan_flags }} -input=false -no-color -lock-timeout=5m -detailed-exitcode -var environment='{{ env }}' -out="$A/tfplan"
+            # Its text is every value in the clear too: not into the log.
+            terraform -chdir='{{ tf_dir }}' plan {{ plan_flags }} -input=false -no-color -lock-timeout=5m -detailed-exitcode -var environment='{{ env }}' -out="$P/tfplan" > /dev/null
             rc=$?
             set -e
             case "$rc" in
-              0) ;;
+              0) rm -rf "$P"; rmdir "${P%/*}" 2>/dev/null || true; echo "no changes" ;;
               2)
-                terraform -chdir='{{ tf_dir }}' show -no-color "$A/tfplan" > "$A/plan.txt"
                 # Resource deletions only. `actions` also appears under `output_changes` and
                 # `resource_drift`, so counting every `"actions"` refuses a deploy that merely drops
                 # an output, or re-creates something deleted outside Terraform. A replace is
@@ -110,12 +116,18 @@ templates:
                 # an `&&` list, where set -e does not stop the step. Held in a variable, not a file:
                 # the JSON carries sensitive values in clear and everything under $A is an artifact.
                 # `jq -e` also fails on empty input, so a missing jq or a non-JSON plan stops here too.
-                plan_json=$(terraform -chdir='{{ tf_dir }}' show -json "$A/tfplan")
+                plan_json=$(terraform -chdir='{{ tf_dir }}' show -json "$P/tfplan")
                 n=$(printf '%s' "$plan_json" | jq -e '[.resource_changes[]? | select(any(.change.actions[]; . == "delete"))] | length')
                 echo "resources this plan deletes or replaces: $n"
                 if [ "$n" -gt 0 ] && [ "{{ allow_destroy }}" != "true" ]; then
                   echo "refusing: pass allow_destroy=true to permit deletions"; exit 3
                 fi
+                # The graph the Approvals page draws, each resource's values masked.
+                # The configuration's graph (addresses only, no values) lets the plan graph
+                # see through `locals`; if it cannot be made, the step reads the plan alone.
+                terraform -chdir='{{ tf_dir }}' graph > "$P/graph.dot" 2>/dev/null || : > "$P/graph.dot"
+                printf '%s' "$plan_json" | dagron-step-tf graph --dot "$P/graph.dot" > "$A/tfgraph.json"
+                sha256sum "$P/tfplan" > "$A/tfplan.sha256"
                 touch "$A/changed" ;;
               *) exit "$rc" ;;
             esac
@@ -131,8 +143,8 @@ templates:
         depends_on: [changed]
         when: "{{ tasks.changed.output }} == changes"
         approval_message: "{{ message }}"
-        approval_show: ["plan_{{ key }}/plan.txt"]
-        binds: ["plan_{{ key }}/tfplan", "plan_{{ key }}/plan.txt"]
+        approval_show: ["plan_{{ key }}/tfgraph.json"]
+        binds: ["plan_{{ key }}/tfplan.sha256", "plan_{{ key }}/tfgraph.json"]
         # approvers: ["group:release"]
         # not_triggerer: true
         approval_timeout_secs: 14400
@@ -151,8 +163,17 @@ templates:
             set -e
             R="${DAGRON_ARTIFACTS:-/tmp/dagron-${DAGRON_RUN_ID:-demo}}"
             (cd "$R" && sha256sum -c "{{ key }}.review/approved.sha256")
+            P="$(cd '{{ tf_dir }}' && pwd -P)/.terraform/dagron-plans/${DAGRON_RUN_ID:-demo}/plan_{{ key }}"
+            sha256sum -c "$R/plan_{{ key }}/tfplan.sha256"
             terraform -chdir='{{ tf_dir }}' workspace select '{{ env }}'
-            terraform -chdir='{{ tf_dir }}' apply -input=false -no-color -lock-timeout=5m "$R/plan_{{ key }}/tfplan"
+            # `Outputs:` prints what a plan may not mark sensitive: cut from the log as
+            # it streams (awk, flushed per line), the apply's own status kept.
+            set +e
+            { terraform -chdir='{{ tf_dir }}' apply -input=false -no-color -lock-timeout=5m "$P/tfplan"; echo $? > "$P/rc"; } | awk '/^Outputs:/ { cut = 1 } !cut { print; fflush() }'
+            set -e
+            rc=$(cat "$P/rc")
+            rm -rf "$P"; rmdir "${P%/*}" 2>/dev/null || true
+            exit "$rc"
         timeout_secs: 3600
 
       # The stage's exit, so the next call starts after it. It runs when the plan was

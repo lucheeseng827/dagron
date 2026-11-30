@@ -164,7 +164,8 @@ impl Host {
                     Arc::new(
                         dagron_executor::kube_executor::KubeExecutor::connect(image, namespace)
                             .await
-                            .context("connecting to the Kubernetes API")?,
+                            .context("connecting to the Kubernetes API")?
+                            .with_metrics(Arc::clone(&metrics)),
                     )
                 }
                 #[cfg(not(feature = "kubernetes"))]
@@ -210,24 +211,33 @@ pub(crate) fn prepare(
     lookup: &dyn Fn(&str) -> Result<String>,
 ) -> Result<ExecContext, String> {
     let mut env: Vec<EnvVar> = job.env;
+    let mut services = job.services;
     // Secrets stay home: each is named alone, and read from this
     // host's own store. One the task may go without is empty where the store
-    // has none; any other is a task that does not run.
+    // has none; any other is a task that does not run. Its services' are
+    // read the same way.
     if host.secrets == Secrets::Home {
-        for var in env.iter_mut() {
-            let Some(secret) = var.value_from.as_ref() else {
-                continue;
-            };
-            match lookup(&secret.secret) {
-                Ok(value) => var.value = value,
-                Err(_) if secret.optional => var.value = String::new(),
-                Err(e) => {
-                    return Err(format!(
-                        "secret '{}' is not in this runner's store: {e:#}",
-                        secret.secret
-                    ))
+        let resolve = |vars: &mut [EnvVar], of: &str| -> Result<(), String> {
+            for var in vars.iter_mut() {
+                let Some(secret) = var.value_from.as_ref() else {
+                    continue;
+                };
+                match lookup(&secret.secret) {
+                    Ok(value) => var.value = value,
+                    Err(_) if secret.optional => var.value = String::new(),
+                    Err(e) => {
+                        return Err(format!(
+                            "{of}secret '{}' is not in this runner's store: {e:#}",
+                            secret.secret
+                        ))
+                    }
                 }
             }
+            Ok(())
+        };
+        resolve(&mut env, "")?;
+        for service in services.iter_mut() {
+            resolve(&mut service.env, &format!("service '{}': ", service.name))?;
         }
     }
 
@@ -293,7 +303,6 @@ pub(crate) fn prepare(
 
     // A Docker daemon beside the task, first among its services, where this
     // host runs one; refused where it runs none.
-    let mut services = job.services;
     if job.docker_daemon {
         use dagron_core::docker_daemon::{refusal, service, ENV_HOST, HOST};
         if let Some(why) = refusal(host.kind, host.docker_daemon.as_deref()) {
@@ -453,6 +462,40 @@ mod tests {
         sent.value = "from-api".into();
         let ctx = prepare(&server, job(vec![sent]), &store).unwrap();
         assert_eq!(ctx.env[0].value, "from-api");
+    }
+
+    /// A service's secret is read from this host's store as the task's are,
+    /// and one the store does not have refuses the job, naming the service.
+    #[test]
+    fn a_service_s_secrets_stay_home_too() {
+        let home = host(ExecutorKind::Docker, Secrets::Home);
+        let with = |var: EnvVar| {
+            let mut j = job(vec![]);
+            j.services = vec![serde_json::from_value(serde_json::json!({
+                "name": "pg", "image": "postgres:16",
+            }))
+            .unwrap()];
+            j.services[0].env = vec![var];
+            j
+        };
+        let ctx = prepare(
+            &home,
+            with(secret("POSTGRES_PASSWORD", "deploy_key", false)),
+            &store,
+        )
+        .unwrap();
+        let pg = ctx.services.iter().find(|s| s.name == "pg").unwrap();
+        assert_eq!(pg.env[0].value, "s3cret");
+        assert!(
+            pg.env[0].value_from.is_some(),
+            "still a secret, to be masked"
+        );
+        let e = refused(prepare(
+            &home,
+            with(secret("POSTGRES_PASSWORD", "absent", false)),
+            &store,
+        ));
+        assert!(e.contains("service 'pg'") && e.contains("'absent'"), "{e}");
     }
 
     /// A task that asks for an identity is given its request credential with

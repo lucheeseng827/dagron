@@ -41,6 +41,21 @@ pub struct MetricsResponse {
     /// succeeded, and the last one's after a read that fails.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub db_connections: Option<DbConnections>,
+    /// The read replica, where `DATABASE_REPLICA_URL` names one: absent where
+    /// none is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replica: Option<ReadReplica>,
+}
+
+/// `replica` in [`MetricsResponse`]: how far behind its primary the read
+/// replica was when last sampled, and whether history is read from it now.
+#[derive(Serialize, Debug, PartialEq)]
+pub struct ReadReplica {
+    /// `null` while its lag cannot be read.
+    pub lag_secs: Option<f64>,
+    /// `false` while history is read from the primary: the replica is past
+    /// `DAGRON_REPLICA_HORIZON_SECS` behind it, or its lag cannot be read.
+    pub serving_history: bool,
 }
 
 /// `db_connections` in [`MetricsResponse`]: what this dagron-api may hold
@@ -132,7 +147,8 @@ pub async fn metrics(
     State(state): State<AppState>,
 ) -> Result<Json<MetricsResponse>, StatusCode> {
     let pool = &state.read_pool;
-    let history = state.read_pool.clone();
+    // The finished statuses are history whatever they count.
+    let history = state.reads.history().clone();
     let snap = state
         .metrics_cache
         .read(
@@ -158,6 +174,10 @@ pub async fn metrics(
             .db_connections
             .snapshot()
             .map(|(holds, limits)| DbConnections::new(holds, &limits)),
+        replica: state.reads.named().then(|| ReadReplica {
+            lag_secs: state.reads.lag().map(|lag| lag.as_secs_f64()),
+            serving_history: state.reads.serving_history(),
+        }),
     }))
 }
 
@@ -212,7 +232,8 @@ pub async fn metrics_timeseries(
     )
     .bind(days)
     .bind(&params.name)
-    .fetch_all(&state.read_pool)
+    // A trend over days: history, and read so.
+    .fetch_all(state.reads.history())
     .await
     .map_err(internal)?;
     Ok(Json(rows))
@@ -457,7 +478,7 @@ pub async fn redrive_dead_letter(
     .bind(&id)
     .fetch_optional(&state.write_pool)
     .await
-    .map_err(|e| internal_msg(e))?
+    .map_err(internal_msg)?
     .ok_or((StatusCode::NOT_FOUND, format!("dead letter '{id}' not found")))?;
 
     // Build the run exactly as submit would, before anything is written. These
@@ -468,7 +489,10 @@ pub async fn redrive_dead_letter(
     // The run is the caller's, who asked for it, of this dead letter.
     let trigger = control::manual_trigger(&control::caller_identity(&auth.0))
         .from_source(format!("dead-letter:{id}"));
-    let dag = control::build_dag(&state, &dl.payload, &BTreeMap::new(), Some(&trigger)).await?;
+    // A dead letter redriven is a run made like any other, and waits its turn
+    // as one: refused, it stays a dead letter.
+    let dag =
+        control::build_admitted(&state, &dl.payload, &BTreeMap::new(), Some(&trigger)).await?;
 
     // Rows are never updated in place, so the payload read above is the one
     // being claimed.
@@ -1343,6 +1367,116 @@ mod stop_live_tests {
         .unwrap()
     }
 
+    /// N1: the run detail carries the end of each task's output, never the
+    /// whole of it, and says how long the whole is; the task's log view still
+    /// gives all of it, a window at a time.
+    #[tokio::test]
+    async fn the_run_detail_carries_the_end_of_a_long_output_and_says_so() {
+        let Some(state) = test_state("stop-live").await else {
+            return;
+        };
+        let (run, _) = run_of(
+            &state,
+            "  - name: chatty\n    command: [\"true\"]\n  - name: quiet\n    command: [\"true\"]\n  - name: padded\n    command: [\"true\"]\n",
+        )
+        .await;
+        let tail = dagron_core::models::TASK_OUTPUT_TAIL_CHARS;
+        // Longer than the tail, with a multi-byte character on each side of
+        // the cut, so a byte count would split one.
+        let long: String = (0..tail + 500)
+            .map(|i| if i % 7 == 0 { 'é' } else { 'x' })
+            .collect::<String>()
+            + "THE END";
+        // A failure's message, then more blanks than the tail holds.
+        let padded = format!("ERROR\n{}", " ".repeat(tail));
+        for (name, output) in [
+            ("chatty", long.as_str()),
+            ("quiet", "ok"),
+            ("padded", padded.as_str()),
+        ] {
+            let id = task_id(&state, &run, name).await;
+            sqlx::query("UPDATE task_runs SET status = 'succeeded', output = $1 WHERE id = $2")
+                .bind(output)
+                .bind(&id)
+                .execute(&state.write_pool)
+                .await
+                .unwrap();
+        }
+        let detail = detail(&state, &run).await;
+        let t = |name: &str| detail.tasks.iter().find(|t| t.name == name).unwrap();
+        let chatty = t("chatty");
+        let shown = chatty.output.as_deref().unwrap();
+        assert_eq!(shown.chars().count(), tail);
+        assert!(long.ends_with(shown), "the end is kept, whole characters");
+        assert!(shown.ends_with("THE END"));
+        assert_eq!(chatty.output_chars, Some(long.chars().count() as i64));
+        assert!(chatty.output_truncated);
+        let quiet = t("quiet");
+        assert_eq!(
+            (
+                quiet.output.as_deref(),
+                quiet.output_chars,
+                quiet.output_truncated
+            ),
+            (Some("ok"), Some(2), false)
+        );
+        let padded_row = t("padded");
+        assert_eq!(
+            (
+                padded_row.output.as_deref(),
+                padded_row.output_chars,
+                padded_row.output_truncated
+            ),
+            (Some("ERROR"), Some(padded.chars().count() as i64), true),
+            "the cut is taken after the trailing whitespace"
+        );
+
+        // The whole of it, from the task's log view, a window at a time.
+        let id = task_id(&state, &run, "chatty").await;
+        let mut read = String::new();
+        let mut at = 0;
+        loop {
+            let Json(w) = crate::routes::logs::get_task_logs(
+                viewer(),
+                State(state.clone()),
+                Path((run.clone(), id.clone())),
+                axum::extract::RawQuery(Some(format!("offset={at}&window=5000"))),
+            )
+            .await
+            .unwrap();
+            assert_eq!(w.size, long.chars().count());
+            read.push_str(w.output.as_deref().unwrap());
+            at = w.next_offset;
+            if w.eof {
+                break;
+            }
+            assert!(at < w.size, "a window short of the end is not eof");
+        }
+        assert_eq!(read, long);
+
+        // The same stdout, whole, from `…/output`, cut in the query: what the
+        // run detail's `output_chars` counts.
+        let mut whole = String::new();
+        let mut at = 0;
+        loop {
+            let Json(w) = crate::routes::logs::get_task_output(
+                viewer(),
+                State(state.clone()),
+                Path((run.clone(), id.clone())),
+                axum::extract::RawQuery(Some(format!("offset={at}&window=7000"))),
+            )
+            .await
+            .unwrap();
+            assert_eq!(w.size as i64, chatty.output_chars.unwrap());
+            whole.push_str(w.output.as_deref().unwrap());
+            at = w.next_offset;
+            if w.eof {
+                break;
+            }
+        }
+        assert_eq!(whole, long, "the whole output, window by window");
+    }
+
     /// A cancel asks the task a worker holds, and says so. The run and the
     /// task read running, with the request beside them, until that worker
     /// says its work is gone; then both are cancelled, and the run's end is
@@ -1379,7 +1513,7 @@ mod stop_live_tests {
         assert!(db::renew_task_lease(pool, &job, WORKER, fence, 300).await.unwrap());
         assert_eq!(
             db::tasks_to_stop(pool, WORKER, &[(job.clone(), fence)]).await.unwrap(),
-            [job.clone()]
+            [job.as_str()]
         );
         assert!(db::tasks_to_stop(pool, WORKER, &[]).await.unwrap().is_empty());
 
@@ -1398,6 +1532,84 @@ mod stop_live_tests {
         assert_eq!(events.len(), 1, "{events:?}");
         assert!(events[0].contains("\"status\":\"cancelled\""), "{events:?}");
         assert_eq!(cancel(&state, &run).await, (0, 0), "nothing is left to cancel");
+    }
+
+    /// A stop its worker could not confirm in time still ends the task and
+    /// the run, `cancelled`, and says so: the task's output and the run's
+    /// say the stop was not confirmed. No cancel waits for good on it.
+    #[tokio::test]
+    async fn a_stop_not_confirmed_in_time_ends_the_run_cancelled_and_says_so() {
+        let Some(state) = test_state("stop-live").await else { return };
+        let pool = &state.write_pool;
+        let (run, _) = run_of(&state, "  - name: job\n    command: [\"true\"]\n").await;
+        let job = task_id(&state, &run, "job").await;
+        let fence = claim(&state, &job).await;
+        let note = "stop not confirmed: its stop was not confirmed within 35 s";
+
+        // Not asked to stop: nothing is written.
+        assert!(!db::settle_unconfirmed_stop(pool, &job, WORKER, fence, note).await.unwrap());
+        assert_eq!(cancel(&state, &run).await.1, 1, "the task a worker holds is asked to stop");
+        // Not this claim: nothing is written.
+        assert!(!db::settle_unconfirmed_stop(pool, &job, WORKER, fence + 1, note).await.unwrap());
+
+        assert!(db::settle_unconfirmed_stop(pool, &job, WORKER, fence, note).await.unwrap());
+        let seen = detail(&state, &run).await;
+        assert_eq!(seen.status, "cancelled");
+        assert!(seen.stopping_as.is_none() && seen.finished_at.is_some());
+        let (task_status, task_output): (String, Option<String>) =
+            sqlx::query_as("SELECT status, output FROM task_runs WHERE id = $1")
+                .bind(&job)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!((task_status.as_str(), task_output.as_deref()), ("cancelled", Some(note)));
+        let run_output: Option<String> =
+            sqlx::query_scalar("SELECT output FROM workflow_runs WHERE id = $1")
+                .bind(&run)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(run_output.as_deref(), Some(note));
+        assert_eq!(completed_events(&state, &run).await.len(), 1);
+    }
+
+    /// A cancel is asked, and the work then succeeds by itself before the
+    /// stop reaches it: the task ends `cancelled`, its output kept with the
+    /// note that it completed before the stop took effect, the note in its
+    /// log and as its run's output.
+    #[tokio::test]
+    async fn work_that_succeeds_after_a_cancel_is_cancelled_with_its_output_kept() {
+        let Some(state) = test_state("stop-live").await else { return };
+        let pool = &state.write_pool;
+        let (run, _) = run_of(&state, "  - name: job\n    command: [\"true\"]\n").await;
+        let job = task_id(&state, &run, "job").await;
+        let fence = claim(&state, &job).await;
+        assert_eq!(cancel(&state, &run).await.1, 1);
+
+        assert!(!db::mark_task_succeeded(pool, &job, WORKER, fence, Some("deployed v42".into()))
+            .await
+            .unwrap());
+        let (status, output, log): (String, Option<String>, Option<String>) =
+            sqlx::query_as("SELECT status, output, log FROM task_runs WHERE id = $1")
+                .bind(&job)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "cancelled");
+        assert_eq!(
+            output.as_deref(),
+            Some(format!("deployed v42\n{}", db::COMPLETED_BEFORE_STOP).as_str())
+        );
+        assert!(log.unwrap_or_default().contains(db::COMPLETED_BEFORE_STOP));
+        let seen = detail(&state, &run).await;
+        assert_eq!(seen.status, "cancelled");
+        let run_output: Option<String> =
+            sqlx::query_scalar("SELECT output FROM workflow_runs WHERE id = $1")
+                .bind(&run)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(run_output.as_deref(), Some(db::COMPLETED_BEFORE_STOP));
     }
 
     /// A task that was asked to stop takes no result of its own: one that
@@ -1535,7 +1747,7 @@ mod stop_live_tests {
             "not by an engine that does not serve its class"
         );
         assert!(
-            db::claim_teardowns(pool, WORKER, 10, &classes, &[job.clone()]).await.unwrap().is_empty(),
+            db::claim_teardowns(pool, WORKER, 10, &classes, std::slice::from_ref(&job)).await.unwrap().is_empty(),
             "nor by the engine that still has its execution out"
         );
 
@@ -3253,8 +3465,9 @@ mod trigger_live_tests {
             event: None,
             limit: None,
             offset: None,
+            ..Default::default()
         };
-        let Json(rows) = list_runs(caller(&[]), State(state.clone()), Query(params)).await.unwrap();
+        let (_, Json(rows)) = list_runs(caller(&[]), State(state.clone()), Query(params)).await.unwrap();
         rows.into_iter().map(|r| (r.id, r.trigger_kind)).collect()
     }
 
@@ -3268,8 +3481,9 @@ mod trigger_live_tests {
             event: None,
             limit: None,
             offset: None,
+            ..Default::default()
         };
-        let Json(rows) = list_runs(caller(&[]), State(state.clone()), Query(params)).await.unwrap();
+        let (_, Json(rows)) = list_runs(caller(&[]), State(state.clone()), Query(params)).await.unwrap();
         let mut ids: Vec<String> = rows.into_iter().map(|r| r.id).collect();
         ids.sort();
         ids
@@ -3462,7 +3676,7 @@ mod trigger_live_tests {
             ),
             ("refs/pull/7/head", Some(7), Some("b1"), Some("e-3"))
         );
-        assert_eq!(ids(pr), [pr_build.clone()]);
+        assert_eq!(ids(pr), [pr_build.as_str()]);
         assert_eq!(
             (
                 branch.git_ref.as_str(),
@@ -3552,8 +3766,9 @@ mod trigger_live_tests {
             event: Some("e-2".to_string()),
             limit: None,
             offset: None,
+            ..Default::default()
         };
-        let Json(rows) = list_runs(caller(&[]), State(state.clone()), Query(params))
+        let (_, Json(rows)) = list_runs(caller(&[]), State(state.clone()), Query(params))
             .await
             .unwrap();
         let mut of_event: Vec<String> = rows.into_iter().map(|r| r.id).collect();
@@ -4156,7 +4371,8 @@ mod log_append_live_tests {
         assert_eq!(
             dagron_core::db::purge_runs_by_id(pool, std::slice::from_ref(&run))
                 .await
-                .unwrap(),
+                .unwrap()
+                .runs,
             1
         );
         let (reason, stamp, tries, error, due, marked) =
@@ -4933,6 +5149,7 @@ pub(crate) mod redrive_tests {
             token_cache: Default::default(),
             read_pool: pool.clone(),
             write_pool: pool.clone(),
+            reads: dagron_core::replica::Reads::primary(pool.clone()),
             tx: tokio::sync::broadcast::channel(16).0,
             jwt_secret: "test".to_string(),
             cookie_secure: false,
@@ -4945,6 +5162,8 @@ pub(crate) mod redrive_tests {
             listener_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             oidc: None,
             relay: Arc::new(crate::relay::Relay::new(Default::default())),
+            inflight: dagron_core::inflight::Caps::OFF,
+            team_caps: Arc::new(dagron_core::inflight::TeamCaps::off()),
             metrics_cache: Arc::new(dagron_core::gauges::GaugeCache::new(
                 METRICS_CACHE_TTL,
                 METRICS_HISTORY_CACHE_TTL,
@@ -5371,8 +5590,7 @@ mod environment_policy_live_tests {
         };
         let (status, _) = environments::create(user(&[]), State(state.clone()), Json(body()))
             .await
-            .err()
-            .expect("a writer does not make one");
+            .expect_err("a writer does not make one");
         assert_eq!(status, StatusCode::FORBIDDEN);
         let (status, _) = environments::create(user(&["admin"]), State(state.clone()), Json(body()))
             .await
@@ -6110,6 +6328,32 @@ mod sweep_index_live_tests {
             "{invalid:?}"
         );
     }
+
+    /// migrations_pg/121's index for the reap's slice: built, valid, by `id`
+    /// alone (the slice's ORDER BY), and partial on the slice's predicate word
+    /// for word, which the planner needs to take it.
+    #[tokio::test]
+    async fn the_reap_slice_index_is_built_and_valid() {
+        let Some(state) = test_state("reap-slice-index").await else {
+            return;
+        };
+        let pool = &state.write_pool;
+        let (valid, def): (bool, String) = sqlx::query_as(
+            "SELECT i.indisvalid, pg_get_indexdef(i.indexrelid)
+               FROM pg_index i
+               JOIN pg_class c ON c.oid = i.indexrelid
+               JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE c.relname = 'idx_workflow_runs_reap_slice' AND n.nspname = current_schema()",
+        )
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+        .expect("idx_workflow_runs_reap_slice was not built");
+        assert!(valid, "INVALID: {def}");
+        assert!(def.contains("workflow_runs USING btree (id)"), "{def}");
+        assert!(def.contains("(status = 'running'::text)"), "{def}");
+        assert!(def.contains("(stopping_as IS NULL)"), "{def}");
+    }
 }
 
 /// The sweeps on Postgres: the slots two engines share, the
@@ -6712,5 +6956,299 @@ mod sweep_live_tests {
             metrics_cache_ttls(None, None),
             (METRICS_CACHE_TTL, METRICS_HISTORY_CACHE_TTL)
         );
+    }
+}
+
+/// SCALE_ROADMAP 1.2: which reads are made from a read replica. The replica
+/// here is a pool opened lazily on the test database, so that whether a read
+/// was made from it is whether it has opened a connection.
+#[cfg(test)]
+mod replica_live_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::redrive_tests::test_state;
+    use super::*;
+    use crate::auth::SessionClaims;
+    use crate::routes::runs::{list_runs, ListParams};
+    use dagron_core::replica::Reads;
+
+    fn caller() -> AuthUser {
+        AuthUser(SessionClaims {
+            sub: "sub-replica".to_string(),
+            email: "replica@example.com".to_string(),
+            name: String::new(),
+            groups: vec![],
+            exp: 0,
+        })
+    }
+
+    /// `base` with a replica of its own, `lag` behind (unknown where
+    /// `None`), and a gauge cache of its own, so that a read is not served
+    /// from another's.
+    fn with_replica(base: &AppState, lag: Option<Duration>) -> (AppState, crate::db::Pool) {
+        let url = std::env::var("TEST_DATABASE_URL").unwrap();
+        let replica = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect_lazy(&url)
+            .unwrap();
+        let reads = Reads::with_replica(base.write_pool.clone(), replica.clone(), Duration::from_secs(300));
+        if let Some(lag) = lag {
+            reads.observe(Ok(lag));
+        }
+        let state = AppState {
+            reads,
+            metrics_cache: Arc::new(dagron_core::gauges::GaugeCache::new(
+                METRICS_CACHE_TTL,
+                METRICS_HISTORY_CACHE_TTL,
+            )),
+            ..base.clone()
+        };
+        (state, replica)
+    }
+
+    fn until(minutes_ago: i64) -> ListParams {
+        ListParams {
+            until: Some((chrono::Utc::now() - chrono::TimeDelta::minutes(minutes_ago)).to_rfc3339()),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn history_is_read_from_the_replica_and_nothing_else() {
+        let Some(base) = test_state("replica-reads").await else {
+            return;
+        };
+        let used = |replica: &crate::db::Pool| replica.size() > 0;
+        let listed = |state: AppState, params: ListParams| async move {
+            let (_, Json(_rows)) = list_runs(caller(), State(state), Query(params)).await.unwrap();
+        };
+        let fresh = Some(Duration::from_secs(1));
+
+        // A page that can hold only runs made before the horizon.
+        let (state, replica) = with_replica(&base, None);
+        listed(state, until(30)).await;
+        assert!(!used(&replica), "no lag sampled yet: the primary");
+        let (state, replica) = with_replica(&base, fresh);
+        listed(state, until(30)).await;
+        assert!(used(&replica), "made before the horizon, and the replica within it");
+        let (state, replica) = with_replica(&base, Some(Duration::from_secs(600)));
+        listed(state, until(30)).await;
+        assert!(!used(&replica), "the replica is past the horizon: the primary");
+        for params in [ListParams::default(), until(1)] {
+            let (state, replica) = with_replica(&base, fresh);
+            listed(state, params).await;
+            assert!(!used(&replica), "may hold a run made since the horizon: the primary");
+        }
+
+        // Counts of what has finished, a trend, the archive: history whatever
+        // they find.
+        let (state, replica) = with_replica(&base, fresh);
+        let Json(said) = metrics(caller(), State(state)).await.unwrap();
+        assert!(used(&replica), "the finished statuses");
+        assert_eq!(
+            said.replica,
+            Some(ReadReplica { lag_secs: Some(1.0), serving_history: true })
+        );
+        let (state, replica) = with_replica(&base, fresh);
+        let days = TimeseriesParams { days: None, name: None };
+        let Json(_days) = metrics_timeseries(caller(), State(state), Query(days)).await.unwrap();
+        assert!(used(&replica), "the trend");
+        let (state, replica) = with_replica(&base, fresh);
+        let archived = crate::routes::archive::ListParams { name: None, limit: None, offset: None };
+        let Json(_archived) =
+            crate::routes::archive::list_archived_runs(caller(), State(state), Query(archived))
+                .await
+                .unwrap();
+        assert!(used(&replica), "the archive");
+
+        let (state, replica) = with_replica(&base, None);
+        let Json(said) = metrics(caller(), State(state)).await.unwrap();
+        assert!(!used(&replica), "its lag unknown: the primary");
+        assert_eq!(
+            said.replica,
+            Some(ReadReplica { lag_secs: None, serving_history: false })
+        );
+        let Json(said) = metrics(caller(), State(base.clone())).await.unwrap();
+        assert_eq!(said.replica, None, "no replica named: none said");
+    }
+}
+
+/// SCALE_ROADMAP 1.5 on Postgres: a run is stored with its team, and a team at
+/// its cap is refused, 429, at a submit, while another team's run is taken.
+#[cfg(test)]
+mod team_live_tests {
+    use std::sync::Arc;
+
+    use super::redrive_tests::test_state;
+    use crate::routes::control::submit_yaml_triggered;
+
+    #[tokio::test]
+    async fn a_team_at_its_cap_is_refused_on_postgres() {
+        let Some(base) = test_state("team-caps").await else {
+            return;
+        };
+        // Teams of this test's own, as the database is shared.
+        let n = uuid::Uuid::new_v4().simple().to_string();
+        let (capped, other) = (format!("data-{}", &n[..8]), format!("ml-{}", &n[..8]));
+        let caps = dagron_core::inflight::TeamCaps::parse(&format!("{capped}:1")).unwrap();
+        let state = crate::state::AppState { team_caps: Arc::new(caps), ..base };
+        let of = |team: &str| {
+            format!("name: team-caps\nteam: {team}\ntasks:\n  - {{ name: a, command: [\"true\"] }}\n")
+        };
+        let params = std::collections::BTreeMap::new();
+        let submit = |yaml: String| {
+            let (state, params) = (state.clone(), params.clone());
+            async move { submit_yaml_triggered(&state, &yaml, &yaml, &params, "team-test", None).await }
+        };
+        let first = submit(of(&capped)).await.unwrap();
+        let (status, said) = submit(of(&capped)).await.unwrap_err();
+        assert_eq!(status, axum::http::StatusCode::TOO_MANY_REQUESTS, "{said}");
+        assert!(said.contains(&format!("team '{capped}'")), "{said}");
+        let second = submit(of(&other)).await.unwrap();
+        for (run, team) in [(&first, &capped), (&second, &other)] {
+            let stored: String = sqlx::query_scalar("SELECT team FROM workflow_runs WHERE id = $1")
+                .bind(run)
+                .fetch_one(&state.write_pool)
+                .await
+                .unwrap();
+            assert_eq!(&stored, team);
+        }
+
+        // Listed by team: `?team=` names one team's runs alone, each with
+        // its team, and a run's detail names it too.
+        use axum::extract::{Path, Query, State};
+        use axum::Json;
+        let caller = || {
+            crate::auth::AuthUser(crate::auth::SessionClaims {
+                sub: "sub-team".to_string(),
+                email: "team@example.com".to_string(),
+                name: String::new(),
+                groups: vec![],
+                exp: 0,
+            })
+        };
+        let params = crate::routes::runs::ListParams { team: Some(capped.clone()), ..Default::default() };
+        let (_, Json(rows)) = crate::routes::runs::list_runs(caller(), State(state.clone()), Query(params))
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.iter().map(|r| (r.id.as_str(), r.team.as_str())).collect::<Vec<_>>(),
+            [(first.as_str(), capped.as_str())]
+        );
+        let Json(detail) = crate::routes::runs::get_run(caller(), State(state.clone()), Path(second.clone()))
+            .await
+            .unwrap();
+        assert_eq!(detail.team, other);
+    }
+}
+
+/// `GET /api/runs?order=` on Postgres: oldest first is the whole list read
+/// the other way, paged by offset, and an order not listed, or a cursor with
+/// oldest first, is refused.
+#[cfg(test)]
+mod run_order_live_tests {
+    use axum::extract::{Query, State};
+    use axum::http::StatusCode;
+    use axum::Json;
+
+    use super::redrive_tests::test_state;
+    use crate::routes::control::submit_yaml_triggered;
+    use crate::routes::runs::{list_runs, ListParams, NEXT_CURSOR};
+
+    fn caller() -> crate::auth::AuthUser {
+        crate::auth::AuthUser(crate::auth::SessionClaims {
+            sub: "sub-order".to_string(),
+            email: "order@example.com".to_string(),
+            name: String::new(),
+            groups: vec![],
+            exp: 0,
+        })
+    }
+
+    #[tokio::test]
+    async fn oldest_first_is_the_list_read_the_other_way() {
+        let Some(state) = test_state("run-order").await else {
+            return;
+        };
+        // A workflow of this test's own, as the database is shared: its runs
+        // are the only ones the lists below can hold.
+        let n = uuid::Uuid::new_v4().simple().to_string();
+        let name = format!("order-{}", &n[..8]);
+        let yaml = format!("name: {name}\ntasks:\n  - {{ name: a, command: [\"true\"] }}\n");
+        let params = std::collections::BTreeMap::new();
+        for _ in 0..3 {
+            submit_yaml_triggered(&state, &yaml, &yaml, &params, "order-test", None)
+                .await
+                .unwrap();
+        }
+        let list = |order: Option<&str>,
+                    limit: Option<i64>,
+                    offset: Option<i64>,
+                    cursor: Option<String>| {
+            let params = ListParams {
+                name: Some(name.clone()),
+                order: order.map(str::to_string),
+                limit,
+                offset,
+                cursor,
+                ..Default::default()
+            };
+            list_runs(caller(), State(state.clone()), Query(params))
+        };
+        let ids = |rows: &[crate::routes::runs::RunSummary]| {
+            rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>()
+        };
+
+        let (_, Json(default)) = list(None, None, None, None).await.unwrap();
+        let (_, Json(desc)) = list(Some("started_desc"), None, None, None).await.unwrap();
+        let (_, Json(asc)) = list(Some("started_asc"), None, None, None).await.unwrap();
+        assert_eq!(desc.len(), 3);
+        assert_eq!(
+            ids(&default),
+            ids(&desc),
+            "no order: newest first, as before"
+        );
+        let mut reversed = ids(&desc);
+        reversed.reverse();
+        assert_eq!(
+            ids(&asc),
+            reversed,
+            "oldest first: the same runs the other way"
+        );
+        assert!(asc.windows(2).all(|w| w[0].created_at <= w[1].created_at));
+
+        // Paged by offset, oldest first: the pages are the list in order,
+        // and no cursor is named for a page of it.
+        let (headers, Json(first)) = list(Some("started_asc"), Some(2), Some(0), None)
+            .await
+            .unwrap();
+        assert!(headers.get(NEXT_CURSOR).is_none(), "{headers:?}");
+        let (_, Json(second)) = list(Some("started_asc"), Some(2), Some(2), None)
+            .await
+            .unwrap();
+        assert_eq!([ids(&first), ids(&second)].concat(), ids(&asc));
+
+        // A cursor names a place in the newest-first order alone.
+        let (headers, Json(_)) = list(None, Some(2), None, None).await.unwrap();
+        let cursor = headers
+            .get(NEXT_CURSOR)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let (_, Json(after)) = list(Some("started_desc"), Some(2), None, Some(cursor.clone()))
+            .await
+            .unwrap();
+        assert_eq!(ids(&after), ids(&desc)[2..]);
+        let (status, said) = list(Some("started_asc"), Some(2), None, Some(cursor))
+            .await
+            .unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{said}");
+
+        for bad in ["asc", "duration_desc", "created_at DESC; --"] {
+            let (status, said) = list(Some(bad), None, None, None).await.unwrap_err();
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{said}");
+        }
     }
 }

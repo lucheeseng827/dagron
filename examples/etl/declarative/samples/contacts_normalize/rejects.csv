@@ -1,0 +1,8 @@
+Contact ID,Full Name,Phone,Email,Signed Up At,Source,_rejected_at_step,_rejected_because
+106,Priya Raman,+91 98765 43210,priya.raman@example,2026-11-03T15:20:00Z,web,8,filter: email fails *@*.*
+107,Lars Berg,,lars.berg@example.com,2026-11-03T16:00:00Z,crm,8,filter: phone fails +*
+108,Sofia Rossi,+39 312 345 6789,sofia.rossi@example.com,2026-11-31T09:00:00Z,web,9,cast: signed_up_at is not timestamp
+109,Kenji Sato,+81 90-1234-5678,kenji.sato@example.com,yesterday,crm,9,cast: signed_up_at is not timestamp
+,Unknown Person,+44 7000 000000,nobody@example.com,2026-11-04T10:00:00Z,web,8,filter: id fails not_null
+101,Hana Nguyen,+44 7769 874809,hana.nguyen@example.com,2026-11-05T09:15:00Z,crm,10,dedupe: contact_key repeats an earlier row
+115,Elif Kaya,+90 532 123 45 67,elif.kaya@example.com,2026/11/06 10:00,web,9,cast: signed_up_at is not timestamp

@@ -1,0 +1,49 @@
+# A template library for declarative ETL. This is a *library*, not a workflow you
+# run: save it once under its name, `etl-library`, and a pipeline imports it with
+#
+#     use: [etl-library]
+#
+# then calls `csv-clean` with its recipe:
+#
+#     - name: clean
+#       template: csv-clean
+#       arguments:
+#         input:  /data/raw/orders.csv
+#         output: /data/clean/orders.csv
+#         recipe: |
+#           version: 1
+#           steps: [...]
+#
+# so the pipeline file holds the recipe and two paths, and none of the wiring.
+# See README.md in this directory, and crates/dagron-step-csv/README.md for the
+# recipe language.
+#
+#   csv-clean   clean one CSV with a YAML recipe (dagron-step-csv)
+#
+# `image` is the step's image. Pin it here, once, for every pipeline that imports
+# the library; a pipeline may still pass its own.
+name: etl-library
+tags: [library]
+
+templates:
+  - name: csv-clean
+    parameters:
+      input: ""
+      output: ""
+      recipe: ""
+      # where the dropped rows go, with the step and the reason; "" for none
+      rejects: ""
+      image: mancube/dagron-step-csv:0.12
+    tasks:
+      - name: step
+        docker_image: "{{ image }}"
+        image_pull_policy: if_not_present
+        command: ["dagron-step-csv"]
+        timeout_secs: 3600
+        env:
+          - { name: CSV_INPUT,  value: "{{ input }}" }
+          - { name: CSV_OUTPUT, value: "{{ output }}" }
+          - { name: CSV_RECIPE, value: "{{ recipe }}" }
+          - { name: CSV_REJECTS, value: "{{ rejects }}" }
+
+tasks: []

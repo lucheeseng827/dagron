@@ -81,6 +81,11 @@ Every check below is fatal, and a fatal check applies nothing. In order:
    create and update (the engine's parser for the GitOps worker,
    `parse_and_validate` for the API). Two files defining one workflow name are
    refused: applying both would silently overwrite one with the other.
+7. **Nothing from outside.** A `workflow_ref` may only chain a workflow the
+   bundle defines, and a `use:` may only import a template library it defines
+   (and with the library merged in, the spec must validate). Both are resolved
+   at run time from the saved workflows, which are ordinary mutable state, so
+   reaching outside the bundle would mean what runs is not what was signed.
 
 A refused bundle leaves the datastore exactly as it was, and the message names
 the file and the check.

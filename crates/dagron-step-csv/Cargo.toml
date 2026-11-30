@@ -1,0 +1,60 @@
+[package]
+name = "dagron-step-csv"
+version = "0.1.0"
+edition = "2021"
+# MSRV — see the root Cargo.toml for how 1.88 was measured.
+rust-version = "1.88"
+description = "dagron CSV step — clean a CSV with a declarative YAML recipe (CSV_RECIPE), streaming, from one shared image."
+
+[[bin]]
+name = "dagron-step-csv"
+path = "src/main.rs"
+
+[lib]
+name = "dagron_step_csv"
+path = "src/lib.rs"
+
+[features]
+# Lean by default: local paths only. `object-store` adds s3://, gs://, az:// and
+# file:// for CSV_INPUT and CSV_OUTPUT (dagron-files), and the HTTP client that
+# puts csv-stats.json through dagron's artifact API. The image is built with it.
+default = []
+object-store = ["dagron-files/object-store", "dep:reqwest"]
+# Parquet in and out, and `.gz`/`.zst` (dagron-files). The crates themselves are
+# optional dependencies here too, for the integration tests, which write and
+# read those files directly.
+parquet = ["dagron-files/parquet", "dep:parquet"]
+compression = ["dagron-files/compression", "dep:flate2", "dep:zstd"]
+
+[dependencies]
+# The reader and writer. Streams record by record with a reused buffer, which
+# is what keeps the step's memory to its dedupe keys whatever the file's size.
+csv = "1.3"
+# The YAML parser dagron-core reads workflows with, already in the lock, so a
+# recipe means the same thing to this step as the workflow around it does to
+# the engine (YAML 1.2: `NO` is a string, not `false`).
+serde_yaml = "0.9"
+# `--version` answered the way every dagron binary answers it.
+dagron-logging = { path = "../dagron-logging" }
+# The recipe language, shared with the engine and dagron-api, which check a
+# recipe by these rules when a workflow is saved, synced or run.
+dagron-recipe = { path = "../dagron-recipe" }
+# The stop: a SIGTERM (or SIGINT) handler that only sets a flag, so the row loop
+# can remove its temporary output and exit 143. Already a workspace dependency.
+libc = "0.2"
+# csv-stats.json, whose step descriptions and paths need real JSON escaping,
+# and `DAGRON_STEP_WITH`, a step task's `with:` as JSON.
+serde_json = "1"
+# The data files the step reads and writes, as rows: CSV, JSON lines and
+# Parquet, compressed or not, local or in object storage. Shared with the
+# extract steps, so what one lands the other reads by the same rules.
+dagron-files = { path = "../dagron-files" }
+
+# ── for the integration tests (optional, with their features) ────────────────
+parquet = { version = "53", optional = true, default-features = false, features = ["snap", "zstd", "flate2"] }
+flate2 = { version = "1", optional = true }
+zstd = { version = "0.13", optional = true }
+
+# ── object-store (optional) ──────────────────────────────────────────────────
+# csv-stats.json through dagron's artifact API, on dagron-files' runtime.
+reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls-native-roots"] }

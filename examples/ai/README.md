@@ -212,21 +212,32 @@ writing an error file a retry would then skip).
 the durable agent loop: a multi-turn conversation where **each turn is its own
 run**.
 
-```bash
-# The turn's `act` task spawns dagron-step-mcp, so put it on PATH.
-cargo build -p dagron-step-mcp
-export PATH="$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)/debug:$PATH"
+`agent_loop.yaml` names `workflow: agent-turn`, so the turn must be a
+**registered** workflow, and registering is dagron-api's (`POST
+/api/workflows`): the engine's own ops API has no such route. So the loop runs
+on the Postgres stack — the engine and dagron-api on one database — with the
+artifact store on (each task hands the next a file in its run's
+`$DAGRON_ARTIFACTS`) and `dagron-step-mcp` on the engine's `PATH`. The
+script also needs `psql` (it reads the runs' rows), and `node` and `npx` for
+the MCP filesystem server:
 
-# One engine, one database, the API on the dev port (127.0.0.1:8787 — the
-# default is off). It runs the reconcile loop that drives the turns and serves
-# the API the registration needs; it also submits the conversation on start.
-# `agent_loop.yaml` names `workflow: agent-turn`, so register the turn against
-# this same engine and database, before the conversation's first turn dispatches.
-API_ADDR=127.0.0.1:8787 $DAGRON agent_loop.yaml agent.db &
-sleep 2
-curl -sX POST 127.0.0.1:8787/api/workflows -H 'content-type: application/json' \
-  --data "$(jq -Rn --rawfile s agent_turn.yaml '{name:"agent-turn",spec:$s}')"
+```bash
+cargo build --release -p dagron --no-default-features --features postgres,ops
+cargo build --release -p dagron-api
+cargo build -p dagron-step-mcp
+DATABASE_URL=postgres://…/a_fresh_database scripts/agent-loop-e2e.py
 ```
+
+[`scripts/agent-loop-e2e.py`](../../scripts/agent-loop-e2e.py) is the whole
+recipe, run and checked: it starts both, registers the turn and submits the
+conversation through the Python SDK, kills the engine `-9` in the second turn
+and starts it again, and holds the result to three turns, one file each from
+the real MCP server, the killed task taken back and run again, and no other
+task run twice; then it cancels a second
+conversation mid-turn and checks the turn's run is cancelled with it. By hand,
+it is `dagron.Client(...).create_workflow(open("agent_turn.yaml").read(),
+name="agent-turn")`, then `submit_run(open("agent_loop.yaml").read(),
+parameters={"conversation": "c-1"})`.
 
 The conversation is one task:
 
@@ -249,22 +260,28 @@ makes a sub-workflow a *function* the parent can branch on.
 claim, and it is the one worth testing:
 
 ```bash
-docker compose restart engine    # mid-conversation
+kill -9 <engine pid>    # mid-conversation; then start the engine again
 ```
 
-The next reconcile tick picks the loop up where it was.
+The next reconcile tick picks the loop up where it was: `agent-loop-e2e.py`
+does exactly this while a task of the second turn runs, and the conversation
+ends with its three turns. The task the kill landed in runs again (at least
+once, not exactly once): a tool call it had finished is not made again, since
+its output is the step's "already done" marker, but one cut off mid-call is.
+Give a tool with an outside effect an idempotency key of its own.
 
-**Two things to know before pointing this at real work**, both about scale
-rather than correctness:
+**Two things to know before pointing this at real work**:
 
 - **`max_iterations` is the only hard bound on how many runs one submission
   creates.** `SUBWORKFLOW_MAX_DEPTH` does not help — every iteration is a
   sibling at the same depth, not a deeper nesting — and a `budget:` on the
   parent counts the parent's tasks, not the children's. See
   [Loops over sub-workflows](../../docs/CONFIG.md#loops-over-sub-workflows).
-- **A turn cannot be told which conversation it belongs to.** A sub-workflow
-  trigger runs the child's stored spec as-is and passes no parameters down, so
-  the state path is fixed and one state path means one conversation at a time.
+- **A conversation's state is where its `conversation` parameter says.** The
+  `turn` trigger passes `state_dir` and `goal_turns` down as `arguments:`, which
+  become the child run's parameters, so conversations with different ids keep
+  their files apart and can run at once. Two submissions that reuse one id share
+  one directory: the id is the conversation.
 
 ---
 

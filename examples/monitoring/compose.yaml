@@ -48,9 +48,11 @@ volumes:
 
 networks:
   # The network the root dagron compose stack (project name `dagron-ui`) creates.
-  # `docker compose up` there must be running first. Rename if your project name
-  # differs (`docker network ls` to check).
+  # `docker compose up` there must be running first. Set DAGRON_NETWORK if your
+  # stack's network differs (`docker network ls` to check): `dagron-ci-metrics`
+  # for compose.ci.yaml with compose.ci-engine.yaml, to scrape its engine and
+  # dagron-ci (README.md).
   dagron:
     external: true
-    name: dagron-ui_default
+    name: ${DAGRON_NETWORK:-dagron-ui_default}
   default: {}

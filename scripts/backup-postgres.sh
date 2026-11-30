@@ -58,13 +58,19 @@ fi
 mkdir -p "$OUT_DIR"
 stamp="$(date -u +%Y%m%dT%H%M%SZ)"
 # Unique per run: two backups can start in the same second, and a shared
-# `.partial` would let their pg_dump output interleave into one corrupt file.
-# mktemp gives each run its own partial (and, derived from it, its own final).
-partial="$(mktemp "$OUT_DIR/workflow-$stamp.XXXXXX.partial")"
-out="${partial%.partial}.dump"
+# partial file would let their pg_dump output interleave into one corrupt
+# file. Each run gets a directory of its own beside the dumps, and the dump's
+# final name carries the directory's random part. The template ends in its
+# Xs, which is the only form BusyBox's mktemp (Alpine, postgres:*-alpine)
+# takes; GNU's takes it too.
+work="$(mktemp -d "$OUT_DIR/.workflow-$stamp.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
+partial="$work/partial"
+out="$OUT_DIR/workflow-$stamp.${work##*.}.dump"
 
 # Rename on success, so a crashed or truncated run never leaves something that
-# looks like a usable backup.
+# looks like a usable backup. The rename stays on one filesystem (the work
+# directory is inside OUT_DIR), so it is atomic.
 pg_dump "${args[@]}" -Fc -f "$partial"
 mv "$partial" "$out"
 echo "wrote $out ($(du -h "$out" | cut -f1))"

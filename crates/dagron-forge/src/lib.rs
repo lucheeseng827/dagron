@@ -342,8 +342,7 @@ mod tests {
     /// a validation error would be worse than losing the tail of the text.
     #[test]
     fn a_long_description_is_cut_rather_than_rejected() {
-        let long: String = std::iter::repeat("registry.local/ws/etl:r-d086f3af2829d4cf, ")
-            .take(10)
+        let long: String = std::iter::repeat_n("registry.local/ws/etl:r-d086f3af2829d4cf, ", 10)
             .collect();
         let mut t = target("github");
         t.description = Some(long.clone());

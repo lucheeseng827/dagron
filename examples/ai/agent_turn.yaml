@@ -5,6 +5,12 @@
 #     -H 'content-type: application/json' \
 #     --data "$(jq -Rn --rawfile s examples/ai/agent_turn.yaml '{name:"agent-turn",spec:$s}')"
 #
+# Needs the artifact store on (`DAGRON_ARTIFACT_DIR`): each task hands the next
+# one a file in `$DAGRON_ARTIFACTS`, this turn's run's own directory. A fixed path
+# shared by every turn would not do: `act`'s output there is also the MCP step's
+# "already done" marker, so turn 1's would make every later turn skip its tool
+# call (found by running the loop live, AGENT_LOOP_DESIGN.md gate G5).
+#
 # This is a *registered* workflow because `agent_loop.yaml` triggers it by name.
 # Each iteration of that loop creates one fresh run of this workflow, so a
 # conversation is a stack of runs you can open one at a time — turn 7 is a run
@@ -35,8 +41,8 @@ tasks:
       - -c
       - >-
         mkdir -p "{{ state_dir }}";
-        ls "{{ state_dir }}" | wc -l | tr -d ' ' > /artifacts/turns.txt;
-        cat /artifacts/turns.txt
+        ls "{{ state_dir }}" | wc -l | tr -d ' ' > "$DAGRON_ARTIFACTS/turns.txt";
+        cat "$DAGRON_ARTIFACTS/turns.txt"
 
   # 2. Decide what to do next. A real loop calls a model here; this one counts.
   #    Written to an artifact because the next task consumes it — that is how a
@@ -46,9 +52,9 @@ tasks:
       - sh
       - -c
       - >-
-        n=$(cat /artifacts/turns.txt);
-        echo "turn $((n + 1)) after $n prior turns" > /artifacts/thought.txt;
-        cat /artifacts/thought.txt
+        n=$(cat "$DAGRON_ARTIFACTS/turns.txt");
+        echo "turn $((n + 1)) after $n prior turns" > "$DAGRON_ARTIFACTS/thought.txt";
+        cat "$DAGRON_ARTIFACTS/thought.txt"
     depends_on: [recall]
 
   # 3. Act — through an MCP tool, which is what makes this an agent turn rather
@@ -59,10 +65,15 @@ tasks:
       - sh
       - -c
       - >-
-        n=$(cat /artifacts/turns.txt);
-        node -e 'const fs=require("fs"); fs.writeFileSync("/artifacts/args.json", JSON.stringify({ path: process.argv[1], content: fs.readFileSync("/artifacts/thought.txt", "utf8") }));' "{{ state_dir }}/turn-$((n + 1)).txt"
-        && dagron-step-mcp
+        n=$(cat "$DAGRON_ARTIFACTS/turns.txt");
+        node -e 'const fs=require("fs"), a=process.env.DAGRON_ARTIFACTS; fs.writeFileSync(a + "/args.json", JSON.stringify({ path: process.argv[1], content: fs.readFileSync(a + "/thought.txt", "utf8") }));' "{{ state_dir }}/turn-$((n + 1)).txt"
+        && DAGRON_MCP_STEP_ARGS_FILE="$DAGRON_ARTIFACTS/args.json"
+        DAGRON_MCP_STEP_OUTPUT="$DAGRON_ARTIFACTS/act.txt"
+        dagron-step-mcp
     depends_on: [think]
+    # A tool call, and a first `npx -y` that downloads the server: longer
+    # than the engine's 25 s default, which would kill it mid-call.
+    timeout_secs: 120
     max_attempts: 3
     retry_delay_secs: 2
     env:
@@ -73,8 +84,8 @@ tasks:
       - name: DAGRON_MCP_STEP_SERVER_ARGS
         value: '["-y", "@modelcontextprotocol/server-filesystem", "/tmp/dagron-agent"]'
       - { name: DAGRON_MCP_STEP_TOOL, value: "write_file" }
-      - { name: DAGRON_MCP_STEP_ARGS_FILE, value: "/artifacts/args.json" }
-      - { name: DAGRON_MCP_STEP_OUTPUT, value: "/artifacts/act.txt" }
+      # The arguments file and the output (the retry's "already done" marker)
+      # are set in the command, in this turn's own artifact directory.
 
   # 4. The turn's verdict, and the only thing the loop reads. `result_from`
   #    makes this the *run's* output, which the parent's `repeat.until` compares

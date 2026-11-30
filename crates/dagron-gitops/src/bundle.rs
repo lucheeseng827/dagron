@@ -61,19 +61,36 @@ pub fn prepare(dir: &Path, keys: &[VerifyingKey]) -> Result<(String, Vec<(String
     let bundle = verify_bundle_dir(dir, keys).map_err(|e| format!("signed bundle rejected: {e:#}"))?;
     let provenance = bundle.provenance();
 
+    // A spec that imports template libraries is validated once the specs it
+    // may import from are known: only this bundle's own (see
+    // `sync::resolve_imports`). The rest are validated as they stand.
+    let (importing, standalone): (Vec<usize>, Vec<usize>) =
+        (0..bundle.specs.len()).partition(|&i| crate::sync::has_imports(&bundle.specs[i].1));
+    let mut results: Vec<Option<Result<(String, String), String>>> = vec![None; bundle.specs.len()];
+    for &i in &standalone {
+        let (path, yaml) = &bundle.specs[i];
+        results[i] = Some(crate::sync::validate(yaml).map(|name| (name, yaml.clone())).map_err(|e| format!("{path}: {e}")));
+    }
+    let defined: Vec<(String, String)> =
+        results.iter().flatten().filter_map(|r| r.as_ref().ok()).cloned().collect();
+    let imports: Vec<(String, String)> = importing.iter().map(|&i| bundle.specs[i].clone()).collect();
+    for (&i, r) in importing.iter().zip(crate::sync::resolve_imports(&defined, &imports, None)) {
+        results[i] = Some(r);
+    }
+
     let mut specs = Vec::with_capacity(bundle.specs.len());
     let mut errors = Vec::new();
     let mut owners: HashMap<String, String> = HashMap::new();
-    for (path, yaml) in &bundle.specs {
-        match crate::sync::validate(yaml) {
-            Ok(name) => {
+    for ((path, _), result) in bundle.specs.iter().zip(results.into_iter().flatten()) {
+        match result {
+            Ok((name, yaml)) => {
                 if let Some(first) = owners.insert(name.clone(), path.clone()) {
                     errors.push(format!("{path}: workflow name '{name}' is already defined by {first}"));
                     continue;
                 }
-                specs.push((name, yaml.clone()));
+                specs.push((name, yaml));
             }
-            Err(msg) => errors.push(format!("{path}: {msg}")),
+            Err(msg) => errors.push(msg),
         }
     }
     // Every chained workflow must be one this bundle signs (see `chained_refs`).
@@ -211,6 +228,30 @@ mod tests {
         let err = prepare(&s.0, &keys).unwrap_err();
         assert!(err.contains("already defined by one.yaml"), "{err}");
         assert!(err.contains("two.yaml:"), "{err}");
+    }
+
+    const LIB: &str = "name: etl-library\ntasks: []\ntemplates:\n  - name: clean\n    tasks:\n      - { name: step, command: [\"true\"] }\n";
+    const PIPE: &str = "name: orders\nuse: [etl-library]\ntasks:\n  - { name: c, template: clean }\n";
+
+    /// A pipeline importing a library the bundle signs: both validate, in
+    /// manifest order, the pipeline stored as written.
+    #[test]
+    fn a_bundle_imports_a_library_it_signs() {
+        let (s, keys) = signed(&[("pipelines/orders.yaml", PIPE), ("etl-library.yaml", LIB)]);
+        let (_, specs) = prepare(&s.0, &keys).unwrap();
+        let names: Vec<&str> = specs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["orders", "etl-library"]);
+        assert_eq!(specs[0].1, PIPE);
+    }
+
+    /// The `workflow_ref` rule for imports: a library outside the bundle is
+    /// mutable state, so the whole bundle is refused.
+    #[test]
+    fn a_bundle_importing_a_library_it_does_not_sign_is_refused() {
+        let (s, keys) = signed(&[("pipelines/orders.yaml", PIPE)]);
+        let err = prepare(&s.0, &keys).unwrap_err();
+        assert!(err.contains("nothing applied"), "{err}");
+        assert!(err.contains("pipelines/orders.yaml: `use:` names 'etl-library', which this bundle does not define"), "{err}");
     }
 
     #[test]

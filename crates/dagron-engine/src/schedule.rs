@@ -124,6 +124,22 @@ pub async fn run(
                 false
             };
 
+            // Where the schedule moves to, fired or not (the next fire is
+            // independent of this one), so a transient failure or a gated slot
+            // doesn't wedge the row. Evaluated in the schedule's timezone
+            // (default UTC) so DST shifts the UTC instant, not the wall clock.
+            let next = next_fire_after(&s.cron_expr, &s.timezone, now).unwrap_or_else(|e| {
+                warn!(schedule = %s.id, error = %e, "advance: cron/timezone no longer valid");
+                None
+            });
+            let next_s = next
+                .map(|d| d.to_rfc3339())
+                .unwrap_or_else(|| (now + chrono::TimeDelta::days(FAR_FUTURE_DAYS)).to_rfc3339());
+            // Set when this slot needs no advance here: the fire's run was
+            // written and moved the schedule on in its own transaction, or
+            // another fire had moved it on already.
+            let mut slot_consumed = false;
+
             if gated {
                 metrics.inc_schedule_gated();
                 info!(schedule = %s.id, when = s.when_expr.as_deref().unwrap_or(""), scheduled_time = %s.next_fire_at, "schedule fire gated (when: false) — skipping");
@@ -150,17 +166,28 @@ pub async fn run(
                     format!("schedule:{}", s.id),
                 )
                 .of_event(s.next_fire_at.clone());
+                // The run, its stamp with this schedule, and the schedule's
+                // move past this slot, in one transaction: an engine stopped
+                // between a run and its advance used to leave the slot due,
+                // and the next leader fired it again.
+                let fire = db::ScheduleFire {
+                    id: &s.id,
+                    due_at: &s.next_fire_at,
+                    next_fire_at: &next_s,
+                    fired_at: &now_s,
+                };
                 match parsed {
-                    Ok(dag) => match db::create_run_triggered(&pool, &dag, &s.spec, &trigger).await
-                    {
-                        Ok(run_id) => {
+                    Ok(dag) => match db::create_run_for_schedule(&pool, &dag, &s.spec, &trigger, &fire).await {
+                        Ok(Some(run_id)) => {
                             metrics.inc_runs_created();
-                            // Stamp the run with its schedule so stopStrategy can
-                            // count its outcome (best-effort — the run still ran).
-                            if let Err(e) = db::stamp_run_schedule(&pool, &run_id, &s.id).await {
-                                warn!(schedule = %s.id, %run_id, error = %e, "stamp_run_schedule failed");
-                            }
+                            slot_consumed = true;
                             info!(schedule = %s.id, %run_id, name = %dag.spec.name, scheduled_time = %s.next_fire_at, "schedule fired run");
+                        }
+                        Ok(None) => {
+                            // Fired already, or moved since the sweep read it:
+                            // whoever moved it owns it, so it is not moved again.
+                            slot_consumed = true;
+                            info!(schedule = %s.id, scheduled_time = %s.next_fire_at, "schedule slot already fired or moved — skipping");
                         }
                         Err(e) => warn!(schedule = %s.id, error = %e, "schedule create_run failed"),
                     },
@@ -168,26 +195,24 @@ pub async fn run(
                 }
             }
 
-            // Advance to the next fire time regardless of fire/gate outcome (the
-            // next fire is independent), so a transient failure or a gated slot
-            // doesn't wedge the row. Evaluated in the schedule's timezone
-            // (default UTC) so DST shifts the UTC instant, not the wall clock. A
-            // gated fire advances next_fire_at only (last_fired_at unchanged,
-            // since nothing ran).
-            let next = next_fire_after(&s.cron_expr, &s.timezone, now).unwrap_or_else(|e| {
-                warn!(schedule = %s.id, error = %e, "advance: cron/timezone no longer valid");
-                None
-            });
-            let next_s = next
-                .map(|d| d.to_rfc3339())
-                .unwrap_or_else(|| (now + chrono::TimeDelta::days(FAR_FUTURE_DAYS)).to_rfc3339());
+            if slot_consumed {
+                continue;
+            }
+            // A slot skipped (gated, refused, a run that could not be made) is
+            // consumed all the same. A gated fire advances next_fire_at only
+            // (last_fired_at unchanged, since nothing ran).
+            // Only while the schedule is still at this slot: one another fire
+            // moved on since (after this one's run was refused) is not moved
+            // back to a slot already fired.
             let advanced = if gated {
-                db::advance_schedule_gated(&pool, &s.id, &next_s, &now_s).await
+                db::advance_schedule_gated(&pool, &s.id, &s.next_fire_at, &next_s, &now_s).await
             } else {
-                db::advance_schedule(&pool, &s.id, &next_s, &now_s).await
+                db::advance_schedule(&pool, &s.id, &s.next_fire_at, &next_s, &now_s).await
             };
-            if let Err(e) = advanced {
-                warn!(schedule = %s.id, error = %e, "advance_schedule failed");
+            match advanced {
+                Ok(true) => {}
+                Ok(false) => info!(schedule = %s.id, scheduled_time = %s.next_fire_at, "schedule moved on since the sweep — left where it is"),
+                Err(e) => warn!(schedule = %s.id, error = %e, "advance_schedule failed"),
             }
         }
     }

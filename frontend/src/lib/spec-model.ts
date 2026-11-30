@@ -32,6 +32,12 @@ export interface Task {
   /// Arguments for the called template, filling its declared `parameters`.
   /// Only meaningful with `template`.
   arguments?: Record<string, string>;
+  /// Run a step dagron knows (engine `step`, e.g. `csv-clean`): a leaf whose
+  /// command and image the step supplies. Mutually exclusive with `command`.
+  step?: string;
+  /// The step's configuration (engine `with`), checked by dagron on save by
+  /// the step's own rules. Only meaningful with `step`.
+  with?: Record<string, unknown>;
   /// Fan-out over a literal list (engine `with_items`): the expander turns this
   /// task into one row per item at run-creation time, named `<task>.<index>`.
   /// Mutually exclusive with `with_param`. See `loop-model.ts` for the loop
@@ -54,6 +60,19 @@ export interface Task {
   /// success until `until` holds. Unlike fan-out this is *sequential* and
   /// resolved by the engine at run time, not by the expander.
   repeat?: RepeatSpec;
+  /// What a sensor waits for (engine `wait:`, with `type: wait`): exactly one
+  /// of a duration, a time, a URL that answers, or a dataset that lands. A
+  /// sensor runs no command.
+  wait?: WaitSpec;
+  /// Reuse a recorded output for the same key instead of running (engine
+  /// `cache:`). The node says so, since a cache hit skips the command.
+  cache?: CacheSpec;
+  /// Variables given from earlier tasks (engine `env_from:`): each names a
+  /// task this one depends on and what of it is read.
+  env_from?: EnvFrom[];
+  /// A hook (engine `hook:`): `on_failure` or `on_exit`. It runs after every
+  /// other task, wired by the engine rather than by `depends_on`.
+  hook?: string;
   /// Spec keys this editor doesn't model (e.g. `env`, `input`, `type: approval`
   /// knobs) preserved verbatim so the visual round-trip is lossless — switching
   /// to the visual tab never silently drops a field. Fields the *visual model*
@@ -70,6 +89,39 @@ export interface RepeatSpec {
   max_iterations: number;
   delay_secs?: number;
 }
+
+/// `wait:` — exactly one of these is set. `for` is a duration (`30s`, `5m`),
+/// `until` a time, `url` an endpoint that must answer 2xx, `dataset` a dataset
+/// that must be produced.
+export interface WaitSpec {
+  for?: string;
+  until?: string;
+  url?: string;
+  dataset?: string;
+}
+export const WAIT_KINDS = ["for", "until", "url", "dataset"] as const;
+export type WaitKind = (typeof WAIT_KINDS)[number];
+
+/// `cache:` — the key a result is recorded under, and how long it stays good.
+export interface CacheSpec {
+  key: string;
+  max_age_secs?: number;
+}
+
+/// One `env_from:` entry: the variable `name` is given what is `read` of the
+/// earlier `task` (its `status`, or the `last_line` it printed).
+export interface EnvFrom {
+  name: string;
+  task: string;
+  read: string;
+}
+/// A `cache.max_age_secs` the model keeps as written: a whole number of seconds,
+/// zero or more (the engine's is unsigned). Shared with spec-support, which
+/// locks the tab on any other value rather than let the round-trip change it.
+export const isCacheAge = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0;
+
+export const ENV_FROM_READS = ["last_line", "status"] as const;
+export const HOOK_KINDS = ["on_failure", "on_exit"] as const;
 
 /// A `templates:` entry — a reusable sub-DAG a task calls with `template:`.
 /// Its tasks live in their own namespace (`depends_on` inside a template refers
@@ -116,11 +168,17 @@ export const KNOWN_TASK_KEYS = new Set([
   "workflow_ref",
   "template",
   "arguments",
+  "step",
+  "with",
   "with_items",
   "with_param",
   "with_output_of",
   "instance_key",
   "repeat",
+  "wait",
+  "cache",
+  "env_from",
+  "hook",
 ]);
 
 /// Top-level keys the editor models directly.
@@ -163,6 +221,34 @@ function parseRepeat(v: unknown): RepeatSpec | undefined {
   return { until: r.until, max_iterations: max, ...(delay ? { delay_secs: delay } : {}) };
 }
 
+/// Parse a `wait:` block, or undefined when it isn't exactly one string kind
+/// (spec-support locks the tab on the same check, so nothing is dropped).
+function parseWait(v: unknown): WaitSpec | undefined {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
+  const r = v as Record<string, unknown>;
+  const set = WAIT_KINDS.filter((k) => typeof r[k] === "string");
+  if (set.length !== 1 || Object.keys(r).length !== 1) return undefined;
+  return { [set[0]]: r[set[0]] as string };
+}
+
+function parseCache(v: unknown): CacheSpec | undefined {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
+  const r = v as Record<string, unknown>;
+  if (typeof r.key !== "string") return undefined;
+  return { key: r.key, ...(isCacheAge(r.max_age_secs) ? { max_age_secs: r.max_age_secs } : {}) };
+}
+
+function parseEnvFrom(v: unknown): EnvFrom[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const out: EnvFrom[] = [];
+  for (const e of v) {
+    const r = e as Record<string, unknown>;
+    if (!r || typeof r.name !== "string" || typeof r.task !== "string" || typeof r.read !== "string") return undefined;
+    out.push({ name: r.name, task: r.task, read: r.read });
+  }
+  return out;
+}
+
 /// Parse one task entry. Returns an error string instead of a task when the
 /// entry is unusable as a graph node.
 function parseTask(rawUnknown: unknown): { task?: Task; error?: string } {
@@ -187,11 +273,20 @@ function parseTask(rawUnknown: unknown): { task?: Task; error?: string } {
       workflow_ref: typeof raw.workflow_ref === "string" ? raw.workflow_ref : undefined,
       template: typeof raw.template === "string" ? raw.template : undefined,
       arguments: strMap(raw.arguments),
+      step: typeof raw.step === "string" ? raw.step : undefined,
+      with:
+        raw.with && typeof raw.with === "object" && !Array.isArray(raw.with)
+          ? (raw.with as Record<string, unknown>)
+          : undefined,
       with_items: Array.isArray(raw.with_items) ? (raw.with_items as unknown[]) : undefined,
       with_param: typeof raw.with_param === "string" ? raw.with_param : undefined,
       with_output_of: typeof raw.with_output_of === "string" ? raw.with_output_of : undefined,
       instance_key: typeof raw.instance_key === "string" ? raw.instance_key : undefined,
       repeat: parseRepeat(raw.repeat),
+      wait: parseWait(raw.wait),
+      cache: parseCache(raw.cache),
+      env_from: parseEnvFrom(raw.env_from),
+      hook: typeof raw.hook === "string" ? raw.hook : undefined,
       _extra: extraKeys(raw, (k) => KNOWN_TASK_KEYS.has(k)),
     },
   };
@@ -293,11 +388,20 @@ export function modelToYaml(model: WorkflowModel): string {
 function taskToYaml(t: Task): Record<string, unknown> {
   const o: Record<string, unknown> = { name: t.name };
   const isApproval = t._extra?.type === "approval";
+  // A sensor waits; it has no command to write.
+  const isSensor = t._extra?.type === "wait";
   const isCall = t.workflow_ref !== undefined || t.template !== undefined;
+  // A step task's command is the step's to supply: an empty `command: []`
+  // beside `step:` would read as a second kind of task.
+  const isStep = t.step !== undefined;
   if (t.workflow_ref !== undefined) o.workflow_ref = t.workflow_ref;
   if (t.template !== undefined) o.template = t.template;
   if (t.arguments && Object.keys(t.arguments).length) o.arguments = t.arguments;
-  if (t.command.length > 0 || (!isCall && !isApproval)) o.command = t.command;
+  if (t.step !== undefined) o.step = t.step;
+  if (t.with !== undefined) o.with = t.with;
+  if (t.command.length > 0 || (!isCall && !isApproval && !isStep && !isSensor)) o.command = t.command;
+  if (t.wait) o.wait = t.wait;
+  if (t.hook) o.hook = t.hook;
   if (t.depends_on.length) o.depends_on = t.depends_on;
   // Loop operators sit between "what it runs" and "how it retries": a fan-out
   // decides how many rows exist, `repeat` decides how often one of them runs.
@@ -324,6 +428,8 @@ function taskToYaml(t: Task): Record<string, unknown> {
   if (t.timeout_secs != null) o.timeout_secs = t.timeout_secs;
   if (t.docker_image) o.docker_image = t.docker_image;
   if (t.trigger_rule) o.trigger_rule = t.trigger_rule;
+  if (t.cache) o.cache = t.cache;
+  if (t.env_from && t.env_from.length) o.env_from = t.env_from;
   for (const [k, v] of Object.entries(t._extra ?? {})) {
     if (!KNOWN_TASK_KEYS.has(k)) o[k] = v;
   }

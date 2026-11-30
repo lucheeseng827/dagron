@@ -1,0 +1,32 @@
+id,email,full_name,amount,country,signup_date,status
+10,ben.cruz97@corp.example,Ben Cruz,400.61,MY,2016-04-03,active
+15,eli.jones554@example.com,Eli Jones,490.30,MY,2025-04-12,churned
+30,hana.fischer250@example.com,Hana Fischer,3774.39,US,2024-02-04,active
+57,kai.lim594@shop.test,Kai Lim,290.78,MY,2026-05-21,churned
+8,gus.jones254@shop.test,Gus Jones,2305.03,BR,2019-03-27,trial
+11,hana.silva515@corp.example,Hana Silva,3925.79,US,2018-07-24,active
+23,lena.lim105@mail.test,Lena Lim,4670.20,SG,2015-08-21,churned
+41,mo.oneil970@example.com,"Mo ""DJ"" O'Neil",8925.83,SG,2024-08-22,active
+29,zoë.abbott154@mail.test,"Abbott, Zoë",3527.38,US,2023-08-26,trial
+40,zoë.rossi284@shop.test,Zoë Rossi,1248.42,MY,2019-09-07,active
+50,lena.evans141@shop.test,Lena Evans,3451.36,SG,2017-12-14,trial
+54,quinn.nguyen832@mail.test,Quinn Nguyen,4211.96,US,2025-10-26,churned
+25,josé.baker659@mail.test,José Baker,1546.02,FR,2017-01-16,active
+46,pia.patel163@example.com,Pia Patel,3762.53,US,2020-07-11,active
+19,chen.müller891@example.com,Chen Müller,203.06,GB,2015-11-10,active
+52,mo.silva737@example.com,Mo Silva,3328.98,SG,2022-01-18,trial
+36,dana.fischer77@mail.test,Dana Fischer,2324.95,GB,2022-07-05,active
+56,eli.baker783@shop.test,Eli Baker,4827.12,US,2023-08-15,active
+21,hana.patel561@mail.test,Hana Patel,967.72,US,2025-11-14,active
+13,josé.rossi508@mail.test,José Rossi,1110.99,US,2019-02-20,active
+2,eli.nguyen62@mail.test,Eli Nguyen,3791.58,MY,2016-03-11,churned
+7,ivan.cruz979@example.com,Ivan Cruz,3980.37,DE,2021-02-02,active
+49,nia.cruz494@corp.example,"Cruz, Nia",3224.71,BR,2016-07-16,trial
+53,siti.lim167@mail.test,Siti Lim,416.77,US,2020-12-17,active
+16,gus.baker863@example.com,Gus Baker,2339.35,FR,2025-05-21,trial
+5,dana.garcia907@shop.test,Dana Garcia,3730.53,FR,2016-06-20,active
+17,hana.khan204@mail.test,Hana Khan,1668.74,FR,2017-05-04,active
+35,mo.lim378@mail.test,Mo Lim,876.71,MY,2015-05-27,active
+42,kai.ito273@shop.test,Kai Ito,1499.88,US,2018-02-17,
+9,gus.jones434@corp.example,Gus Jones,1879.50,FR,2024-09-16,trial
+45,farah.dlamini786@example.com,Farah Dlamini,498.18,GB,2020-02-13,churned

@@ -209,10 +209,14 @@ async fn main() -> Result<()> {
         .unwrap_or(true);
     let port: u16 = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8080);
 
-    // One pool serves both read and write roles for now; a read replica can be
-    // wired into read_pool later without changing handlers. Its knobs, and the
-    // SQLite build's single connection, are `db::connect`'s.
+    // One pool serves both read and write roles: the primary's. Its knobs,
+    // and the SQLite build's single connection, are `db::connect`'s.
     let pool = db::connect(&database_url).await?;
+    // History read from a read replica where `DATABASE_REPLICA_URL` names one
+    // (SCALE_ROADMAP 1.2), chosen read by read (`AppState::reads`). Its lag is
+    // sampled from now on.
+    let reads = dagron_core::replica::from_env(pool.clone())?;
+    reads.spawn_lag_check();
     // The limits over this replica's sessions: read now and every few
     // minutes after, answered by `GET /api/metrics`, and said where its pool
     // and LISTEN are past one, or half of one. Never a stop.
@@ -309,6 +313,7 @@ async fn main() -> Result<()> {
         token_cache: Default::default(),
         read_pool: pool.clone(),
         write_pool: pool.clone(),
+        reads,
         tx: tx.clone(),
         jwt_secret,
         cookie_secure,
@@ -322,6 +327,13 @@ async fn main() -> Result<()> {
         listener_ready: Arc::clone(&listener_ready),
         oidc: oidc_issuer,
         relay: Arc::clone(&relay),
+        // Off unless set: the engine's default of 64 runs is the engine's, and
+        // a gateway that began refusing at it would refuse what it took before.
+        inflight: dagron_core::inflight::Caps::from_lookup(|key| std::env::var(key).ok(), 0),
+        // A malformed entry stops the start, as the engine's does.
+        team_caps: Arc::new(dagron_core::inflight::TeamCaps::from_lookup(|key| {
+            std::env::var(key).ok()
+        })?),
         #[cfg(feature = "postgres")]
         metrics_cache: Arc::new(routes::ops::metrics_cache_from_env()),
         #[cfg(feature = "postgres")]
@@ -352,6 +364,8 @@ async fn main() -> Result<()> {
     let addr = format!("0.0.0.0:{port}");
     let listener = tokio::net::TcpListener::bind(&addr).await.context("binding listener")?;
     info!(%addr, "dagron-api listening");
+    // It expands workflows when they are saved and run, as the engine does.
+    dagron_core::steps::log_default_images();
     // Rolling restarts drain: on SIGTERM/ctrl-c axum stops accepting and lets
     // in-flight requests finish instead of severing them mid-response
     // (LOW_LATENCY R-1). The drain is BOUNDED (DAGRON_SHUTDOWN_DRAIN_MS,
@@ -440,11 +454,16 @@ fn build_app(state: AppState, oidc_path: &str) -> Result<Router> {
         .route("/api/runs/sources", get(routes::runs::list_sources))
         .route("/api/runs/refs", get(routes::runs::list_refs))
         .route("/api/runs/{id}/spec", get(routes::runs::get_run_spec))
+        // A run's attestations (`dagron_crypto::attest`), checked where this
+        // server is given the keys to trust; a key's whole chain, an admin's.
+        .route("/api/runs/{id}/attestation", get(routes::attestations::run_attestation))
+        .route("/api/attestations", get(routes::attestations::attestation_chain))
         .route("/api/runs/{id}/wait", get(routes::runs::wait_run))
         // Log views: the whole run's output as one filtered stream, and one
         // task's output (live-tailable) under the same filter grammar.
         .route("/api/runs/{id}/logs", get(routes::logs::get_run_logs))
         .route("/api/runs/{id}/tasks/{tid}/logs", get(routes::logs::get_task_logs))
+        .route("/api/runs/{id}/tasks/{tid}/output", get(routes::logs::get_task_output))
         // Followed live, from a cursor: the run's, or one task's.
         .route("/api/runs/{id}/logs/stream", get(routes::logstream::run_log_stream))
         .route("/api/runs/{id}/tasks/{tid}/logs/stream", get(routes::logstream::task_log_stream))
@@ -453,6 +472,9 @@ fn build_app(state: AppState, oidc_path: &str) -> Result<Router> {
         // Account-wide activity stream: feeds the list pages' live-updates mode.
         .route("/api/events/stream", get(routes::stream::stream_events))
         .route("/api/runs", post(routes::control::submit_run))
+        // A run of a repository's pipelines, by way of dagron-ci (DAGRON_CI_URL).
+        .route("/api/ci/runs", post(routes::ci_runs::request_run))
+        .route("/api/ci/pipelines", get(routes::ci_runs::pipelines))
         .route("/api/runs/{id}/cancel", post(routes::control::cancel_run))
         .route("/api/runs/{id}/rerun", post(routes::control::rerun_run))
         .route("/api/runs/{id}/resubmit", post(routes::control::resubmit_run))
@@ -468,6 +490,25 @@ fn build_app(state: AppState, oidc_path: &str) -> Result<Router> {
             get(routes::tokens::list_tokens).post(routes::tokens::create_token),
         )
         .route("/api/tokens/{id}", axum::routing::delete(routes::tokens::revoke_token))
+        // Conversations: one, its inbox and its journal (`dagron_core::conversation`).
+        // A worker takes them on the runner protocol, not here.
+        .route("/api/conversations", post(routes::conversations::create_conversation))
+        .route("/api/conversations/{id}", get(routes::conversations::get_conversation))
+        .route(
+            "/api/conversations/{id}/events",
+            get(routes::conversations::list_events).post(routes::conversations::append_event),
+        )
+        .route("/api/conversations/{id}/journal", get(routes::conversations::list_journal))
+        .route("/api/conversations/{id}/close", post(routes::conversations::close_conversation))
+        // The agents registry (`dagron_core::agent`): an admin's grant that
+        // lets an agent's conversations start runs.
+        .route("/api/agents", get(routes::agents::list_agents))
+        .route(
+            "/api/agents/{name}",
+            get(routes::agents::get_agent)
+                .put(routes::agents::put_agent)
+                .delete(routes::agents::delete_agent),
+        )
         // First-class workflows (named, reusable DAG definitions).
         .route(
             "/api/workflows",
@@ -485,7 +526,11 @@ fn build_app(state: AppState, oidc_path: &str) -> Result<Router> {
         // from DELETE, which cascades them away.
         .route("/api/workflows/{id}/versions", get(routes::lifecycle::list_versions))
         .route("/api/workflows/{id}/state", post(routes::lifecycle::set_state))
-        .route("/api/workflows/{id}/runs", get(routes::workflows::workflow_runs));
+        .route("/api/workflows/{id}/runs", get(routes::workflows::workflow_runs))
+        // The steps dagron knows (`step: csv-clean`): their recipe schemas, and
+        // a check of a `with:` by the step's own rules before it is saved.
+        .route("/api/steps", get(routes::steps::list_steps))
+        .route("/api/steps/check", post(routes::steps::check_step));
 
     // Everything else a Postgres build serves. A one-node (SQLite) build
     // answers 501 for it instead (`one_node_not_served`, below).
@@ -730,6 +775,23 @@ fn build_app(state: AppState, oidc_path: &str) -> Result<Router> {
         .route("/runner/v1/sessions/{id}/heartbeat", post(routes::runner::heartbeat))
         .route("/runner/v1/tasks/{id}/logs/{seq}", post(routes::runner::logs))
         .route("/runner/v1/tasks/{id}/result", post(routes::runner::result))
+        // A session that serves agents: what it says of a conversation it
+        // holds, each under the claim's fence.
+        .route(
+            "/runner/v1/conversations/{id}/journal",
+            post(routes::runner::record_conversation_step),
+        )
+        .route("/runner/v1/conversations/{id}/complete", post(routes::runner::complete_conversation))
+        .route("/runner/v1/conversations/{id}/release", post(routes::runner::release_conversation))
+        .route("/runner/v1/conversations/{id}/runs", post(routes::runner::start_conversation_run))
+        .route(
+            "/runner/v1/conversations/{id}/tokens/reserve",
+            post(routes::runner::reserve_conversation_tokens),
+        )
+        .route(
+            "/runner/v1/conversations/{id}/tokens/settle",
+            post(routes::runner::settle_conversation_tokens),
+        )
         .route("/runner/v1/queue", get(routes::runner::queue))
         // Before the console fallback, as /api's: an unknown route here is a
         // 404 a runner can read, never the console's index page.

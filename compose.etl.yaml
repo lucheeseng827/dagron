@@ -1,0 +1,126 @@
+# The declarative-ETL laptop stack: compose.quickstart.yaml with the engine on
+# the Docker executor, so a pipeline's task runs in the dagron-step-csv image,
+# and examples/etl/declarative mounted into every task at /data.
+#
+#   make etl-quickstart                 # builds the step, starts this, saves the examples
+#
+# or by hand, from the module root:
+#
+#   ETL_DATA=$PWD/examples/etl/declarative \
+#     docker compose -f compose.quickstart.yaml -f compose.etl.yaml up -d
+#
+# The engine starts task containers through the host's Docker socket, so it
+# runs as root here. That is a laptop setting: a shared host or a team runs the
+# Kubernetes executor instead.
+#
+# With the `s3` profile (make etl-up-s3) a MinIO runs beside it with the samples
+# in its `etl` bucket, so the same pipelines run against s3:// by changing only
+# their input and output (examples/etl/declarative/libraries/s3-compatible.yaml).
+# Its keys are dev-only and local (ETL_S3_KEY and ETL_S3_SECRET replace them);
+# they reach tasks as dagron secrets.
+#
+# With the `shop` profile too, the shop that extract/shop_daily.yaml reads runs
+# beside it: its Postgres (`shop-db`, seeded from extract/shop.sql) and its
+# reviews API (`reviews-api`, extract/reviews_api.py), their dev-only
+# credentials (ETL_SHOP_DB_PASSWORD, ETL_REVIEWS_TOKEN) given to tasks as the
+# secrets shop_daily names. extract/compose-e2e.sh runs it there, on a
+# schedule. A step task runs in its step's published image unless
+# STEP_CSV_IMAGE, STEP_SQL_IMAGE or STEP_HTTP_IMAGE names another (one built
+# from this checkout: a step not yet released).
+services:
+  engine:
+    user: "0:0"
+    environment:
+      EXECUTOR: docker
+      # A host path: the daemon mounts it into each task container, so it is
+      # the host's absolute path, never one inside the engine's container.
+      DAGRON_DOCKER_MOUNTS: "${ETL_DATA:?set ETL_DATA to the absolute path of examples/etl/declarative}:/data:rw"
+      # Task containers join this stack's network, so they reach `minio` by name.
+      DAGRON_DOCKER_NETWORK: dagron-etl
+      # What `value_from: { secret: S3_… }` resolves to when no environment holds
+      # it: the local MinIO's dev keys below. Every workflow on this engine can
+      # resolve them, which is why this is a laptop stack: a shared engine keeps
+      # keys in a named environment that only its workflows use.
+      DAGRON_SECRET_S3_ACCESS_KEY_ID: ${ETL_S3_KEY:-etl-admin}
+      DAGRON_SECRET_S3_SECRET_ACCESS_KEY: ${ETL_S3_SECRET:-etl-admin-secret}
+      # The shop's (profile shop), as shop_daily names them.
+      DAGRON_SECRET_SHOP_DB_PASSWORD: ${ETL_SHOP_DB_PASSWORD:-etl-shop-dev}
+      DAGRON_SECRET_REVIEWS_API_TOKEN: ${ETL_REVIEWS_TOKEN:-etl-reviews-dev}
+      # The image each `step:` task runs in, where not the published one.
+      DAGRON_STEP_CSV_IMAGE: ${STEP_CSV_IMAGE:-}
+      DAGRON_STEP_SQL_IMAGE: ${STEP_SQL_IMAGE:-}
+      DAGRON_STEP_HTTP_IMAGE: ${STEP_HTTP_IMAGE:-}
+    volumes:
+      - ${DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock
+
+  # dagron-api expands a `step:` task when a workflow is saved, so it names the
+  # step's image from these, as the engine does when it runs one.
+  dagron-api:
+    environment:
+      DAGRON_STEP_CSV_IMAGE: ${STEP_CSV_IMAGE:-}
+      DAGRON_STEP_SQL_IMAGE: ${STEP_SQL_IMAGE:-}
+      DAGRON_STEP_HTTP_IMAGE: ${STEP_HTTP_IMAGE:-}
+
+  # ── profile s3: an S3-compatible store beside the stack ─────────────────────
+  # Any S3-compatible server will do (ETL_S3_IMAGE). This one is MinIO's
+  # 2024-10-13 release as Bitnami packaged it, a frozen legacy image: fine for a
+  # laptop, not for keeping data in.
+  minio:
+    profiles: ["s3"]
+    image: ${ETL_S3_IMAGE:-docker.io/bitnamilegacy/minio:2024.10.13-debian-12-r0}
+    environment:
+      MINIO_ROOT_USER: ${ETL_S3_KEY:-etl-admin}
+      MINIO_ROOT_PASSWORD: ${ETL_S3_SECRET:-etl-admin-secret}
+      MINIO_DEFAULT_BUCKETS: etl
+    ports:
+      - "127.0.0.1:9000:9000"
+
+  # Copies the samples into s3://etl/samples/, once the store answers.
+  minio-seed:
+    profiles: ["s3"]
+    image: ${ETL_S3_IMAGE:-docker.io/bitnamilegacy/minio:2024.10.13-debian-12-r0}
+    depends_on: [minio]
+    environment:
+      S3_KEY: ${ETL_S3_KEY:-etl-admin}
+      S3_SECRET: ${ETL_S3_SECRET:-etl-admin-secret}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        until mc alias set local http://minio:9000 "$$S3_KEY" "$$S3_SECRET" >/dev/null 2>&1; do sleep 1; done
+        && mc mb --ignore-existing local/etl
+        && mc cp --quiet --recursive /etl/samples/ local/etl/samples/
+    volumes:
+      - "${ETL_DATA:?set ETL_DATA}:/etl:ro"
+    restart: "no"
+
+  # ── profile shop: what shop_daily extracts from ────────────────────────────
+  # One day of orders in Postgres; the task reaches it as shop-db:5432 on this
+  # network, as user `etl`, its password the SHOP_DB_PASSWORD secret.
+  shop-db:
+    profiles: ["shop"]
+    image: docker.io/library/postgres:16-alpine
+    environment:
+      POSTGRES_USER: etl
+      POSTGRES_PASSWORD: ${ETL_SHOP_DB_PASSWORD:-etl-shop-dev}
+      POSTGRES_DB: shop
+    volumes:
+      - "${ETL_DATA:?set ETL_DATA}/extract/shop.sql:/docker-entrypoint-initdb.d/shop.sql:ro"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U etl -d shop"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # The reviews API, paged by cursor, its token the REVIEWS_API_TOKEN secret.
+  reviews-api:
+    profiles: ["shop"]
+    image: docker.io/library/python:3.12-alpine
+    environment:
+      REVIEWS_API_TOKEN: ${ETL_REVIEWS_TOKEN:-etl-reviews-dev}
+    command: ["python3", "/etl/extract/reviews_api.py", "8765", "0.0.0.0"]
+    volumes:
+      - "${ETL_DATA:?set ETL_DATA}:/etl:ro"
+
+networks:
+  default:
+    name: dagron-etl

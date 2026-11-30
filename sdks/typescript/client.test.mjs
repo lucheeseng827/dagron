@@ -820,3 +820,136 @@ test("listGitRepos returns the registry object, not a bare list", async () => {
   assert.equal(repos.repos[0].id, "g1");
   assert.equal(repos.worker_online, true);
 });
+
+
+// ── conversations ───────────────────────────────────────────────────────────
+
+test("conversations: make, send, read and close", async () => {
+  respond("POST", "/api/conversations", 201, { id: "c1", agent: "triage" });
+  await client().createConversation("triage", { key: "ticket-7", state: { history: [] } });
+  assert.deepEqual(JSON.parse(last().body), { agent: "triage", key: "ticket-7", state: { history: [] } });
+
+  respond("POST", "/api/conversations/c1/events", 201, { seq: 1, duplicate: false });
+  assert.equal((await client().sendEvent("c1", { text: "hi" }, { idempotencyKey: "m-1" })).seq, 1);
+  assert.deepEqual(JSON.parse(last().body), { payload: { text: "hi" }, kind: "message", idempotency_key: "m-1" });
+  await client().sendEvent("c1", true, { kind: "approval" });
+  assert.deepEqual(JSON.parse(last().body), { payload: true, kind: "approval" });
+
+  respond("GET", "/api/conversations/c1/events", 200, []);
+  await client().conversationEvents("c1", { after: 3, limit: 10 });
+  assert.deepEqual(last().query, { after: ["3"], limit: ["10"] });
+  respond("GET", "/api/conversations/c1/journal", 200, []);
+  await client().conversationJournal("c1");
+  assert.deepEqual(last().query, { after: ["0"] });
+  respond("GET", "/api/conversations/c1", 200, { id: "c1" });
+  assert.equal((await client().getConversation("c1")).id, "c1");
+  respond("POST", "/api/conversations/c1/close", 200, { closed: true });
+  assert.equal((await client().closeConversation("c1")).closed, true);
+});
+
+test("agents: register, read and unregister", async () => {
+  respond("PUT", "/api/agents/triage", 201, { name: "triage", version: 1 });
+  assert.equal((await client().registerAgent("triage", { description: "sorts tickets" })).version, 1);
+  assert.deepEqual(JSON.parse(last().body), { description: "sorts tickets" });
+  await client().registerAgent("triage", { isolation: { runtime_class: "gvisor" }, budgetTokens: 5000, maxOpenConversations: 3 });
+  assert.deepEqual(JSON.parse(last().body), {
+    description: "", isolation: { runtime_class: "gvisor" }, budget: { tokens: 5000 }, max_open_conversations: 3,
+  });
+  respond("GET", "/api/agents/triage", 200, { name: "triage" });
+  assert.equal((await client().getAgent("triage")).name, "triage");
+  respond("GET", "/api/agents", 200, [{ name: "triage" }]);
+  assert.equal((await client().listAgents()).length, 1);
+  respond("DELETE", "/api/agents/triage", 200, { deleted: true });
+  assert.equal((await client().unregisterAgent("triage")).deleted, true);
+});
+
+test("a problem document's detail is the error's message", async () => {
+  respond("POST", "/api/conversations/c1/close", 409, { title: "Conflict", detail: "closed already" });
+  await assert.rejects(client().closeConversation("c1"), (e) => e instanceof DagronError && e.status === 409 && e.message.includes("closed already"));
+});
+
+// ── 0.12: steps, attempts, a run's artifacts, logs followed live ─────────────
+
+test("followRunLogs streams with its narrowing", async () => {
+  sseBody =
+    'event: start\ndata: {"task_id": "t-1", "task": "a", "cursor": "t-1:1:0:0"}\n\n' +
+    'event: log\ndata: {"task_id": "t-1", "task": "a", "cursor": "t-1:1:0:3", "text": "hi"}\n\n';
+  const events = [];
+  for await (const ev of client().followRunLogs("r-1", { tasks: ["a", "b"], start: "start", level: "error" })) {
+    events.push(ev);
+  }
+  assert.deepEqual(events.map((e) => e.event), ["start", "log"]);
+  assert.equal(events[1].data.text, "hi");
+  const req = last();
+  assert.equal(req.path, "/api/runs/r-1/logs/stream");
+  assert.deepEqual([req.query.task, req.query.from, req.query.level], [["a,b"], ["start"], ["error"]]);
+});
+
+test("followTaskLogs goes on from a cursor", async () => {
+  sseBody = 'event: end\ndata: {"status": "succeeded"}\n\n';
+  const events = [];
+  for await (const ev of client().followTaskLogs("r-1", "t-1", { cursor: "t-1:1:0:3" })) events.push(ev);
+  assert.equal(events[0].data.status, "succeeded");
+  assert.equal(last().path, "/api/runs/r-1/tasks/t-1/logs/stream");
+  assert.deepEqual(last().query.cursor, ["t-1:1:0:3"]);
+});
+
+test("getTaskOutput reads one window, readTaskOutput all of them", async () => {
+  respond("GET", "/api/runs/r-1/tasks/t-1/output", 200, {
+    output: "abc", offset: 5, next_offset: 8, size: 20, eof: false,
+  });
+  assert.equal((await client().getTaskOutput("r-1", "t-1", { offset: 5, window: 3 })).next_offset, 8);
+  assert.deepEqual(last().query, { offset: ["5"], window: ["3"] });
+  await client().getTaskOutput("r-1", "t-1");
+  assert.deepEqual(last().query, {});
+
+  requests = [];
+  respondEach(
+    "GET",
+    "/api/runs/r-1/tasks/t-1/output",
+    { status: 200, payload: { output: "hello ", offset: 0, next_offset: 6, size: 11, eof: false } },
+    { status: 200, payload: { output: "world", offset: 6, next_offset: 11, size: 11, eof: true } },
+  );
+  assert.equal(await client().readTaskOutput("r-1", "t-1", { window: 6 }), "hello world");
+  assert.deepEqual(requests.map((r) => r.query.offset), [["0"], ["6"]]);
+  assert.deepEqual(requests[1].query.window, ["6"]);
+
+  // A response without `size` is read on by `eof` and `next_offset`.
+  respondEach(
+    "GET",
+    "/api/runs/r-3/tasks/t-1/output",
+    { status: 200, payload: { output: "hello ", offset: 0, next_offset: 6, eof: false } },
+    { status: 200, payload: { output: "world", offset: 6, next_offset: 11, eof: true } },
+  );
+  assert.equal(await client().readTaskOutput("r-3", "t-1", { window: 6 }), "hello world");
+
+  respond("GET", "/api/runs/r-2/tasks/t-1/output", 200, {
+    output: null, offset: 0, next_offset: 0, size: 0, eof: true,
+  });
+  assert.equal(await client().readTaskOutput("r-2", "t-1"), "");
+});
+
+test("task attempts, a run's artifacts, steps and a step check", async () => {
+  respond("GET", "/api/runs/r-1/tasks/t-1/attempts", 200, { attempts: [], evicted: false });
+  assert.deepEqual((await client().getTaskAttempts("r-1", "t-1")).attempts, []);
+
+  respond("GET", "/api/runs/r-1/artifacts", 200, { artifacts: [{ task: "a", name: "x" }], next: "a/x" });
+  assert.equal((await client().listRunArtifacts("r-1", { limit: 1 })).next, "a/x");
+  assert.deepEqual(last().query, { limit: ["1"] });
+
+  respond("GET", "/api/steps", 200, [{ name: "csv-clean", versions: [1], with: ["input"] }]);
+  assert.equal((await client().listSteps())[0].name, "csv-clean");
+
+  respond("POST", "/api/steps/check", 200, { ok: false, error: "with: needs input" });
+  const verdict = await client().checkStep("csv-clean", { output: "x" });
+  assert.equal(verdict.ok, false);
+  assert.deepEqual(JSON.parse(last().body), { step: "csv-clean", with: { output: "x" } });
+});
+
+test("a run's attestations and a key's chain", async () => {
+  respond("GET", "/api/runs/r-1/attestation", 200, { attestations: [] });
+  assert.deepEqual((await client().runAttestations("r-1")).attestations, []);
+  respond("GET", "/api/attestations", 200, { records: [] });
+  await client().attestationChain("k1", { limit: 5 });
+  assert.deepEqual(last().query, { key_id: ["k1"], after: ["0"], limit: ["5"] });
+});

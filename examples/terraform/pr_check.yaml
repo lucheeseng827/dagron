@@ -7,8 +7,10 @@
 #
 # Trigger it from CI on every pull request (POST /api/runs or the MCP trigger tool) with
 # the branch checked out at `tf_dir`. There is no approval gate and no apply: the plan is
-# saved to nothing, takes no state lock (`-lock=false`), and its full text is the run log,
-# so the reviewer reads what the change would do without being able to do it.
+# saved only to a private temporary, takes no state lock (`-lock=false`), and its text,
+# every value in the clear, goes nowhere. The reviewer reads the plan graph (values masked)
+# and the log's summary: how many resources change, and which root outputs, by name.
+# Needs `dagron-step-tf` and `jq`.
 #
 # Standard conditions:
 #   any check fails     the run fails and the plan step never starts (it depends on all four);
@@ -67,14 +69,36 @@ tasks:
       - |
         exec 2>&1
         set -e
+        A="${DAGRON_ARTIFACTS:-/tmp/dagron-${DAGRON_RUN_ID:-demo}}/speculative_plan"; mkdir -p "$A"
+        # A pull request's run log is read widely: the plan's text, which is every
+        # value in the clear, never goes there, and the saved plan is a private
+        # temporary removed on exit. The graph (values masked) is what to read.
+        P=$(mktemp -d); trap 'rm -rf "$P"' EXIT
         terraform -chdir='{{ tf_dir }}' workspace select -or-create '{{ environment }}'
         set +e
-        terraform -chdir='{{ tf_dir }}' plan -input=false -no-color -lock=false -detailed-exitcode -var environment='{{ environment }}'
+        terraform -chdir='{{ tf_dir }}' plan -input=false -no-color -lock=false -detailed-exitcode -var environment='{{ environment }}' -out="$P/tfplan" > /dev/null
         rc=$?
         set -e
         case "$rc" in
           0) echo "RESULT: no changes" ;;
-          2) echo "RESULT: this change modifies infrastructure (see the plan above)" ;;
+          2)
+            plan_json=$(terraform -chdir='{{ tf_dir }}' show -json "$P/tfplan")
+            # The configuration's graph (addresses only, no values) lets the plan graph
+            # see through `locals`; if it cannot be made, the step reads the plan alone.
+            terraform -chdir='{{ tf_dir }}' graph > "$P/graph.dot" 2>/dev/null || : > "$P/graph.dot"
+            printf '%s' "$plan_json" | dagron-step-tf graph --dot "$P/graph.dot" > "$A/tfgraph.json"
+            # Exit 2 is any change, a root output's alone included: say which.
+            n=$(printf '%s' "$plan_json" | jq '[.resource_changes[]? | select(.change.actions != ["no-op"])] | length')
+            outs=$(printf '%s' "$plan_json" | jq -r '.output_changes // {} | to_entries[] | select(.value.actions != ["no-op"]) | .key')
+            if [ "$n" -gt 0 ]; then
+              echo "RESULT: this change modifies infrastructure ($n resources): open this task in the run for its plan graph"
+            else
+              echo "RESULT: no resource changes; only root outputs change"
+            fi
+            if [ -n "$outs" ]; then
+              echo "root outputs that change (values not shown):"
+              printf '%s\n' "$outs"
+            fi ;;
           *) exit "$rc" ;;
         esac
     timeout_secs: 1800

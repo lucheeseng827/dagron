@@ -415,3 +415,227 @@ test("Template#toSpec does not expose internal task state", () => {
   tpl.toSpec().tasks[0].command.push("mutated");
   assert.deepEqual(tpl.toSpec().tasks[0].command, ["true"]);
 });
+
+// ── 0.12: step tasks, services, envFrom and the rest ─────────────────────────
+
+test("a step task emits step and with, and no command", () => {
+  const dag = new Dag("etl");
+  dag.step("clean", "csv-clean@1", { input: "s3://raw/o.csv", recipe: { steps: [] } });
+  const t = dag.toSpec().tasks[0];
+  assert.equal(t.step, "csv-clean@1");
+  assert.equal(t.with.input, "s3://raw/o.csv");
+  assert.ok(!("command" in t));
+});
+
+test("a step's config is copied, not shared", () => {
+  const cfg = { input: "a", recipe: { steps: [] } };
+  const dag = new Dag("etl");
+  dag.step("clean", "csv-clean", cfg);
+  cfg.recipe.steps.push("mutated");
+  assert.deepEqual(dag.toSpec().tasks[0].with.recipe.steps, []);
+});
+
+test("a step task is exactly one kind", () => {
+  for (const opts of [
+    { step: "csv-clean", command: ["true"] },
+    { step: "csv-clean", workflowRef: "other" },
+    { step: "csv-clean", taskType: "approval" },
+  ]) {
+    const dag = new Dag("w");
+    dag.task("t", opts);
+    assert.throws(() => dag.toSpec(), Error, JSON.stringify(opts));
+  }
+  const bare = new Dag("w");
+  bare.task("t", { command: ["true"], with: { x: 1 } });
+  assert.throws(() => bare.toSpec(), /no `step:`/);
+  assert.throws(() => new Dag("w").task("t", { step: " " }), /step must name/);
+});
+
+test("services take the task's env shape, secrets included, in wire spelling", () => {
+  const dag = new Dag("w");
+  dag.task("test", {
+    image: "rust:1",
+    command: ["cargo", "test"],
+    services: [
+      {
+        name: "db",
+        image: "postgres:16-alpine",
+        env: [{ name: "POSTGRES_PASSWORD", valueFrom: "db-password" }],
+        ready: "pg_isready -h localhost",
+        readyIntervalSecs: 5,
+      },
+    ],
+  });
+  const svc = dag.toSpec().tasks[0].services[0];
+  assert.deepEqual(svc.env, [{ name: "POSTGRES_PASSWORD", value_from: { secret: "db-password" } }]);
+  assert.equal(svc.ready_interval_secs, 5);
+  assert.ok(!("readyIntervalSecs" in svc));
+  assert.throws(() => new Dag("w").task("t", { command: ["true"], services: [{ name: "db" }] }), /name.*image/);
+  assert.throws(
+    () => new Dag("w").task("t", { command: ["true"], services: [{ name: "db", image: "x", ports: [1] }] }),
+    /ports/,
+  );
+});
+
+test("an optional secret is kept", () => {
+  const dag = new Dag("w");
+  dag.task("t", { command: ["true"], env: [{ name: "K", valueFrom: { secret: "s", optional: true } }] });
+  assert.deepEqual(dag.toSpec().tasks[0].env[0].value_from, { secret: "s", optional: true });
+});
+
+test("envFrom and withOutputOf read a dependency", () => {
+  const dag = new Dag("w");
+  const a = dag.task("a", { command: ["ls"] });
+  dag.task("b", { command: ["true"], dependsOn: [a], envFrom: [{ name: "A", task: "a", read: "last_line" }] });
+  dag.task("c", { command: ["echo"], dependsOn: [a], withOutputOf: "a" });
+  const [, b, c] = dag.toSpec().tasks;
+  assert.deepEqual(b.env_from, [{ name: "A", task: "a", read: "last_line" }]);
+  assert.equal(c.with_output_of, "a");
+
+  const missing = new Dag("w");
+  missing.task("a", { command: ["true"] });
+  missing.task("b", { command: ["true"], envFrom: [{ name: "A", task: "a", read: "status" }] });
+  assert.throws(() => missing.toSpec(), /depend/);
+  assert.throws(
+    () => new Dag("w").task("b", { command: ["true"], envFrom: [{ name: "A", task: "a", read: "all" }] }),
+    /read must be/,
+  );
+  const both = new Dag("w");
+  both.task("a", { command: ["ls"] });
+  both.task("b", { command: ["true"], dependsOn: ["a"], withOutputOf: "a", withItems: [1] });
+  assert.throws(() => both.toSpec(), /exactly one/);
+});
+
+test("approval fields, and only on an approval gate", () => {
+  const dag = new Dag("w");
+  dag.approval("gate", {
+    approvalMessage: "Apply {{ stack }}?",
+    approvalShow: ["plan/plan.txt"],
+    approvers: ["group:sre"],
+    notTriggerer: true,
+  });
+  const t = dag.toSpec().tasks[0];
+  assert.deepEqual([t.approval_message, t.approval_show, t.approvers, t.not_triggerer], [
+    "Apply {{ stack }}?",
+    ["plan/plan.txt"],
+    ["group:sre"],
+    true,
+  ]);
+  assert.throws(() => new Dag("w").approval("g", { approvers: "" }), /approvers must be/);
+  assert.throws(() => new Dag("w").approval("g", { approvalShow: "" }), /approvalShow must be/);
+  const off = new Dag("w");
+  off.task("t", { command: ["true"], approvers: ["a"] });
+  assert.throws(() => off.toSpec(), /type: approval/);
+});
+
+test("pull policy, daemon, privileged, workspace and environment", () => {
+  const dag = new Dag("w");
+  dag.task("t", {
+    command: ["true"],
+    imagePullPolicy: "always",
+    dockerDaemon: true,
+    privileged: true,
+    workspace: { size: "5Gi" },
+    environment: "prod",
+  });
+  const t = dag.toSpec().tasks[0];
+  assert.deepEqual(
+    [t.image_pull_policy, t.docker_daemon, t.privileged, t.workspace, t.environment],
+    ["always", true, true, { size: "5Gi" }, "prod"],
+  );
+  assert.throws(() => new Dag("w").task("t", { command: ["true"], imagePullPolicy: "sometimes" }), /imagePullPolicy/);
+});
+
+test("concurrencyKey and whenFull need maxActiveRuns", () => {
+  const dag = new Dag("w", { maxActiveRuns: 1, concurrencyKey: "{{ stack }}", whenFull: "queue" });
+  dag.task("t", { command: ["true"] });
+  const spec = dag.toSpec();
+  assert.deepEqual([spec.concurrency_key, spec.when_full], ["{{ stack }}", "queue"]);
+  assert.throws(() => new Dag("w", { whenFull: "later" }), /whenFull/);
+  const lone = new Dag("w", { whenFull: "queue" });
+  lone.task("t", { command: ["true"] });
+  assert.throws(() => lone.toSpec(), /maxActiveRuns/);
+});
+
+// `sdks/spec-vector.json` is what this program builds, in both SDKs; the Python
+// test builds it too, and dagron-core's `tests/sdk_spec_vector.rs` has dagron's
+// own parser take it.
+test("the program builds the shared spec vector", async () => {
+  const { readFileSync } = await import("node:fs");
+  const dag = new Dag("sdk-vector", {
+    parameters: { day: "2026-11-01" },
+    maxActiveRuns: 1,
+    concurrencyKey: "{{ day }}",
+    whenFull: "queue",
+  });
+  const raw = dag.step(
+    "extract",
+    "sql-export",
+    {
+      engine: "postgres",
+      dsn: "postgres://shop@db:5432/shop",
+      query: "SELECT id, email FROM orders",
+      output: "s3://lake/raw/orders-{{ day }}.csv",
+    },
+    { env: [{ name: "SQL_PASSWORD", valueFrom: "shop-db-password" }] },
+  );
+  const clean = dag.step(
+    "clean",
+    "csv-clean@1",
+    {
+      input: "s3://lake/raw/orders-{{ day }}.csv",
+      output: "s3://lake/clean/orders-{{ day }}.csv",
+      recipe: { steps: [{ transform: { email: ["trim", "lower"] } }] },
+    },
+    { dependsOn: [raw] },
+  );
+  const shards = dag.task("shards", { image: "alpine", command: ["sh", "-c", "echo a; echo b"], dependsOn: [clean] });
+  dag.task("each", { image: "alpine", command: ["echo", "{{ item }}"], dependsOn: [shards], withOutputOf: "shards" });
+  const test_ = dag.task("test", {
+    image: "rust:1",
+    command: ["cargo", "test"],
+    dependsOn: [clean],
+    imagePullPolicy: "if_not_present",
+    envFrom: [{ name: "CLEAN", task: "clean", read: "status" }],
+    services: [
+      {
+        name: "db",
+        image: "postgres:16-alpine",
+        ready: "pg_isready -h localhost",
+        readyIntervalSecs: 2,
+        env: [{ name: "POSTGRES_PASSWORD", valueFrom: "db-password" }],
+      },
+    ],
+  });
+  dag.approval("ship", {
+    dependsOn: [test_],
+    approvalMessage: "Ship {{ day }}?",
+    approvers: ["group:sre"],
+    notTriggerer: true,
+  });
+  const want = JSON.parse(readFileSync(new URL("../spec-vector.json", import.meta.url), "utf8"));
+  assert.deepEqual(dag.toSpec(), want);
+});
+
+test("a refused task leaves no trace, its recipe's build included", async () => {
+  const { Recipe } = await import("./index.mjs");
+  const dag = new Dag("w");
+  assert.throws(() => dag.task("t", { command: ["true"], services: [{ name: "db" }] }), /name.*image/);
+  dag.task("t", { command: ["true"], services: [{ name: "db", image: "postgres:16" }] });
+  assert.deepEqual(dag.toSpec().tasks.map((t) => t.name), ["t"]);
+
+  const built = new Dag("w", { imageRepository: "registry.example/etl" });
+  const recipe = new Recipe("etl", "python:3.12-slim", { pip: ["pandas"] });
+  assert.throws(() => built.task("t", { image: recipe, command: ["true"], maxAttempts: 0 }), /maxAttempts/);
+  assert.equal(built._tasks.length, 0);
+  built.task("t", { image: recipe, command: ["true"] });
+  assert.deepEqual(built.toSpec().tasks.map((t) => t.name), ["build-etl", "t"]);
+});
+
+test("a refused duplicate keeps the task already there", () => {
+  const dag = new Dag("w");
+  dag.task("t", { command: ["true"] });
+  assert.throws(() => dag.task("t", { command: ["true"] }), /duplicate task/);
+  assert.throws(() => dag.task("t", { command: ["true"] }), /duplicate task/);
+  assert.deepEqual(dag.toSpec().tasks.map((t) => t.name), ["t"]);
+});

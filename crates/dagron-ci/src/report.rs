@@ -993,9 +993,53 @@ pub fn spawn(reporter: Arc<Reporter>, stop: watch::Receiver<bool>) -> JoinHandle
     })
 }
 
+/// The name of the host this process runs on, as the kernel has it (a
+/// container's or a pod's own), or `HOSTNAME`'s. None where neither says.
+fn host() -> Option<String> {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+}
+
+/// This process's report claim: `report-<host>/<id>`, so the process started
+/// again on that host knows the claims as its host's, or `report-<id>` where
+/// there is no host to name. A `/` in the name would cut it short, so a host
+/// with one is not named.
+fn reporter_claim(host: Option<&str>) -> String {
+    let id = uuid::Uuid::now_v7();
+    match host.filter(|h| !h.contains('/')) {
+        Some(h) => format!("report-{h}/{id}"),
+        None => format!("report-{id}"),
+    }
+}
+
 /// Post statuses, and tell the meter each end, until `stop`.
 async fn report(reporter: Arc<Reporter>, mut stop: watch::Receiver<bool>) {
-    let claim = format!("report-{}", uuid::Uuid::now_v7());
+    let claim = reporter_claim(host().as_deref());
+    // Started again on its host (a container restarted in its pod, after a
+    // SIGKILL or an OOM): the runs its killed process was looking at are due
+    // at once, not at their leases' end. A host it
+    // cannot name keeps the old way: they fall due when their leases pass.
+    // ponytail: two dagron-ci processes on one host let go of each other's
+    // claims at start; a look then ends unwritten and is looked at again.
+    if let Some((prefix, _)) = claim.split_once('/') {
+        match reporter
+            .db
+            .release_report_claims(&format!("{prefix}/"))
+            .await
+        {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(
+                runs = n,
+                "commit statuses: taken back from this host's reporter before it stopped"
+            ),
+            Err(e) => {
+                tracing::warn!(error = %e, "commit statuses: could not take back this host's claims")
+            }
+        }
+    }
     // A meter that refused an end, or did not take it in time, is let be
     // for as long as that end's lease, and the commit statuses go on.
     let mut meter_resumes: Option<tokio::time::Instant> = None;
@@ -1304,6 +1348,24 @@ pub(crate) fn status_kind<'a>(repo: &crate::db::Repo, kind: &'a str) -> &'a str 
         // A run that answers another's failure: not one that failed.
         "failed" => "after_failure",
         kind => kind,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_reporter_s_claim_names_its_host_so_its_next_process_takes_it_back() {
+    let a = reporter_claim(Some("dagron-ci-7f9c"));
+    let (prefix, id) = a.split_once('/').unwrap();
+    assert_eq!(prefix, "report-dagron-ci-7f9c");
+    assert!(uuid::Uuid::parse_str(id).is_ok(), "{a}");
+    assert_ne!(
+        a,
+        reporter_claim(Some("dagron-ci-7f9c")),
+        "each process its own"
+    );
+    for unnamed in [None, Some("a/b")] {
+        let claim = reporter_claim(unnamed);
+        assert!(!claim.contains('/'), "nothing to take back by: {claim}");
     }
 }
 

@@ -72,13 +72,74 @@ const TASK_OPTION_KEYS = Object.freeze([
   "retryMaxDelaySecs", "retryOnTimeout", "retryBudgets", "timeoutSecs", "env",
   "resources", "serviceAccount", "runnerClass", "pool", "priority", "cache",
   "repeat", "produces", "gang", "isolation",
+  // 0.12: step tasks, services, variables from earlier tasks, and the rest.
+  "step", "with", "withOutputOf", "services", "envFrom", "workspace",
+  "imagePullPolicy", "dockerDaemon", "privileged", "approvalMessage",
+  "approvalShow", "approvers", "notTriggerer", "environment",
 ]);
+
+/** When a task's image is pulled (`imagePullPolicy`), as the engine reads it. */
+const IMAGE_PULL_POLICIES = Object.freeze(["if_not_present", "always", "never"]);
+
+/** What becomes of a run that arrives at `maxActiveRuns` (`whenFull`). */
+const WHEN_FULL = Object.freeze(["refuse", "queue", "supersede"]);
+
+/** What a variable given from an earlier task reads of it (`envFrom`). */
+const ENV_FROM_READS = Object.freeze(["status", "last_line"]);
+
+/**
+ * A service's keys, as an options bag spells them, and as the wire does. The
+ * server refuses any other key.
+ */
+const SERVICE_KEYS = Object.freeze({
+  name: "name",
+  image: "image",
+  args: "args",
+  env: "env",
+  ready: "ready",
+  readyTimeoutSecs: "ready_timeout_secs",
+  readyIntervalSecs: "ready_interval_secs",
+  readyProbeTimeoutSecs: "ready_probe_timeout_secs",
+  resources: "resources",
+});
+
+/** One `services:` entry as the server takes it. */
+function normalizeService(service) {
+  if (!service || typeof service !== "object") {
+    throw new TypeError("each service must be an object with at least `name` and `image`");
+  }
+  rejectUnknownOptions(service, Object.keys(SERVICE_KEYS), "service");
+  if (!service.name || !service.image) throw new Error("a service needs a `name` and an `image`");
+  const out = {};
+  for (const [key, wire] of Object.entries(SERVICE_KEYS)) {
+    if (service[key] === undefined) continue;
+    out[wire] = structuredClone(service[key]);
+  }
+  if (out.env !== undefined) out.env = normalizeEnv(out.env);
+  if (out.args !== undefined) {
+    if (!Array.isArray(out.args)) throw new TypeError("a service's args must be an array of strings");
+    out.args = out.args.map(String);
+  }
+  return out;
+}
+
+/** One `envFrom` entry: `{name, task, read}`, `read` being `status` or `last_line`. */
+function normalizeEnvFrom(given) {
+  const keys = given && typeof given === "object" ? Object.keys(given).sort().join(",") : "";
+  if (keys !== "name,read,task") {
+    throw new TypeError("each envFrom entry must be {name, task, read}");
+  }
+  if (!ENV_FROM_READS.includes(given.read)) {
+    throw new Error(`envFrom read must be one of ${ENV_FROM_READS.join(", ")}`);
+  }
+  return { name: String(given.name), task: String(given.task), read: given.read };
+}
 
 /** Every option the `Dag` constructor accepts. Same reasoning as above. */
 const DAG_OPTION_KEYS = Object.freeze([
   "runnerClass", "parameters", "tags", "environment", "taskDefaults",
   "runTimeoutSecs", "maxActiveRuns", "resultFrom", "budget", "deadline",
-  "notify", "onDatasets", "datasetsMode",
+  "notify", "onDatasets", "datasetsMode", "concurrencyKey", "whenFull",
   // The three that matter only when a task's `image` is a Recipe.
   "imageRepository", "buildRunnerClass", "buildTimeoutSecs",
 ]);
@@ -116,7 +177,11 @@ function normalizeEnv(env) {
     if (from !== undefined) {
       const secret = typeof from === "string" ? from : from?.secret;
       if (!secret) throw new TypeError("env valueFrom must be {secret} (or the name itself)");
-      const entry = { name: String(item.name), value_from: { secret: String(secret) } };
+      const ref = { secret: String(secret) };
+      // Empty where the run's environment holds none of the name, rather than
+      // a failed task.
+      if (typeof from === "object" && from.optional) ref.optional = true;
+      const entry = { name: String(item.name), value_from: ref };
       if (item.value !== undefined) entry.value = String(item.value);
       return entry;
     }
@@ -659,6 +724,30 @@ class TaskSet {
    * @returns {string}
    */
   task(name, opts = {}) {
+    // A task that is refused is not half added: its name, and any build task
+    // its recipe injected, are taken back, so the corrected call can use the
+    // same name. What a call adds is noted as it starts, not copied: the
+    // lengths of the task list and the build map (both grow only at their
+    // ends) and whether the name was free, so a call costs the same however
+    // many tasks there are.
+    const wasFree = !this._names.has(name);
+    const tasks = this._tasks.length;
+    const builds = this._builds.size;
+    try {
+      return this._addTask(name, opts);
+    } catch (err) {
+      if (wasFree) this._names.delete(name);
+      for (const [tag, buildName] of [...this._builds].slice(builds)) {
+        this._builds.delete(tag);
+        this._names.delete(buildName);
+      }
+      this._tasks.length = tasks;
+      throw err;
+    }
+  }
+
+  /** {@link task}'s work, which `task` takes back whole if it throws. */
+  _addTask(name, opts) {
     if (!name) throw new Error("task requires a name");
     rejectUnknownOptions(opts, TASK_OPTION_KEYS, "task");
     let image = opts.image;
@@ -743,9 +832,52 @@ class TaskSet {
       t.gang = typeof opts.gang === "number" ? { size: opts.gang } : { ...opts.gang };
     }
     if (opts.isolation !== undefined) t.isolation = { ...opts.isolation };
+    if (opts.step !== undefined) {
+      if (!String(opts.step).trim()) throw new Error("step must name a step (e.g. 'csv-clean')");
+      t.step = opts.step;
+    }
+    if (opts.with !== undefined) t.with = structuredClone(opts.with);
+    if (opts.withOutputOf !== undefined) t.with_output_of = opts.withOutputOf;
+    if (opts.services !== undefined) t.services = opts.services.map(normalizeService);
+    if (opts.envFrom !== undefined) t.env_from = opts.envFrom.map(normalizeEnvFrom);
+    if (opts.workspace !== undefined) t.workspace = structuredClone(opts.workspace);
+    if (opts.imagePullPolicy !== undefined) {
+      if (!IMAGE_PULL_POLICIES.includes(opts.imagePullPolicy)) {
+        throw new Error(`imagePullPolicy must be one of ${IMAGE_PULL_POLICIES.join(", ")}`);
+      }
+      t.image_pull_policy = opts.imagePullPolicy;
+    }
+    if (opts.dockerDaemon) t.docker_daemon = true;
+    if (opts.privileged) t.privileged = true;
+    if (opts.approvalMessage !== undefined) t.approval_message = opts.approvalMessage;
+    if (opts.approvalShow !== undefined) {
+      if (!Array.isArray(opts.approvalShow)) {
+        throw new TypeError("approvalShow must be an array of '<task>/<name>' keys");
+      }
+      if (opts.approvalShow.length) t.approval_show = [...opts.approvalShow];
+    }
+    if (opts.approvers !== undefined) {
+      if (!Array.isArray(opts.approvers)) {
+        throw new TypeError("approvers must be an array of identities or 'group:<name>'");
+      }
+      if (opts.approvers.length) t.approvers = [...opts.approvers];
+    }
+    if (opts.notTriggerer) t.not_triggerer = true;
+    if (opts.environment) t.environment = opts.environment;
 
     this._tasks.push(t);
     return name;
+  }
+
+  /**
+   * Add a step task: `step` (`"csv-clean"`, `"sql-export"`, `"http-extract"`,
+   * `"file-fetch"`, `"connector"`; `@<n>` pins a version of its `with:`)
+   * configured by `config`. The step supplies the command and image; `image`
+   * overrides the image. {@link Client#listSteps} says which steps a server
+   * knows and what each takes.
+   */
+  step(name, step, config, opts = {}) {
+    return this.task(name, { ...opts, step, with: config });
   }
 
   /**
@@ -833,25 +965,55 @@ class TaskSet {
           );
         }
       }
-      const kinds = [Boolean(t.command?.length), "template" in t, "workflow_ref" in t];
+      if ("with" in t && !("step" in t)) {
+        throw new Error(
+          `task '${name}' sets \`with:\` but no \`step:\` — \`with:\` configures the step a task names`,
+        );
+      }
+      const kinds = [Boolean(t.command?.length), "template" in t, "workflow_ref" in t, "step" in t];
       const kindCount = kinds.filter(Boolean).length;
       if (COMMANDLESS_TASK_TYPES.includes(t.type)) {
         if (kindCount > 0) {
           throw new Error(
             `task '${name}' is a command-less kind (approval / workflow / wait) and cannot ` +
-              "set `command`, `template` or `workflowRef`",
+              "set `command`, `step`, `template` or `workflowRef`",
           );
         }
       } else if (kindCount === 0) {
         throw new Error(
-          `task '${name}' needs a \`command\` (leaf), a \`template\` (sub-DAG call) or a ` +
-            "`workflowRef` (chain)",
+          `task '${name}' needs a \`command\` (leaf), a \`step\` (a step dagron knows), a ` +
+            "`template` (sub-DAG call) or a `workflowRef` (chain)",
         );
       } else if (kindCount > 1) {
         throw new Error(
-          `task '${name}' sets more than one of \`command\` / \`template\` / \`workflowRef\` — ` +
-            "use exactly one",
+          `task '${name}' sets more than one of \`command\` / \`step\` / \`template\` / ` +
+            "`workflowRef` — use exactly one",
         );
+      }
+      for (const given of t.env_from ?? []) {
+        if (!(t.depends_on ?? []).includes(given.task)) {
+          throw new Error(
+            `task '${name}' envFrom reads '${given.task}' but does not depend on it — add it to dependsOn`,
+          );
+        }
+      }
+      if (t.with_output_of !== undefined) {
+        if (!(t.depends_on ?? []).includes(t.with_output_of)) {
+          throw new Error(
+            `task '${name}' withOutputOf '${t.with_output_of}' but does not depend on it — add it to dependsOn`,
+          );
+        }
+        if ("with_items" in t || "with_param" in t) {
+          throw new Error(
+            `task '${name}' sets more than one of \`withItems\` / \`withParam\` / \`withOutputOf\` — use exactly one`,
+          );
+        }
+      }
+      const approvalOnly = ["approval_message", "approval_show", "approvers", "not_triggerer"].find(
+        (k) => k in t,
+      );
+      if (approvalOnly && t.type !== "approval") {
+        throw new Error(`task '${name}' sets \`${approvalOnly}\` but is not \`type: approval\``);
       }
       if (t.type === "workflow") {
         if (!String(t.workflow ?? "").trim()) {
@@ -1054,6 +1216,11 @@ export class Dag extends TaskSet {
     this.notify = opts.notify;
     this.onDatasets = [...(opts.onDatasets ?? [])];
     this.datasetsMode = opts.datasetsMode;
+    this.concurrencyKey = opts.concurrencyKey;
+    if (opts.whenFull !== undefined && !WHEN_FULL.includes(opts.whenFull)) {
+      throw new Error(`whenFull must be one of ${WHEN_FULL.join(", ")}`);
+    }
+    this.whenFull = opts.whenFull;
     /** @type {Template[]} */
     this._templates = [];
   }
@@ -1101,6 +1268,11 @@ export class Dag extends TaskSet {
         `invalid runTimeoutSecs=${this.runTimeoutSecs} in DAG '${this.name}'; expected >= 1 (or omit)`,
       );
     }
+    if ((this.concurrencyKey || this.whenFull) && this.maxActiveRuns == null) {
+      throw new Error(
+        `DAG '${this.name}' sets concurrencyKey or whenFull without maxActiveRuns — both scope the cap it sets`,
+      );
+    }
     const templateNames = this._templates.map((t) => t.name);
     this._validate(templateNames);
     for (const tpl of this._templates) tpl._validate(templateNames);
@@ -1116,6 +1288,8 @@ export class Dag extends TaskSet {
     if (this.taskDefaults) spec.task_defaults = { ...this.taskDefaults };
     if (this.runTimeoutSecs != null) spec.run_timeout_secs = this.runTimeoutSecs;
     if (this.maxActiveRuns != null) spec.max_active_runs = this.maxActiveRuns;
+    if (this.concurrencyKey) spec.concurrency_key = this.concurrencyKey;
+    if (this.whenFull) spec.when_full = this.whenFull;
     if (this.resultFrom) spec.result_from = this.resultFrom;
     if (this.budget) spec.budget = { ...this.budget };
     if (this.deadline) spec.deadline = { ...this.deadline };
@@ -1261,6 +1435,9 @@ export class DagronError extends Error {
       const parsed = JSON.parse(text);
       if (parsed && typeof parsed === "object" && typeof parsed.error === "string") {
         message = parsed.error;
+      } else if (parsed && typeof parsed === "object" && typeof parsed.detail === "string") {
+        // An RFC 9457 problem document, as the runner protocol answers.
+        message = parsed.detail;
       }
     } catch {
       // not JSON — keep the raw text
@@ -1496,6 +1673,56 @@ export class Client {
     return this._request("GET", `/api/runs/${seg(runId)}/logs`, { params });
   }
 
+  /**
+   * A task's earlier attempts (its retries and loop iterations), each with its
+   * output, scoped to its run. Takes the log filter grammar. An empty
+   * `attempts` list is an answer: `evicted` says whether there were more than
+   * retention kept.
+   */
+  async getTaskAttempts(runId, taskId, filter = {}) {
+    return this._request("GET", `/api/runs/${seg(runId)}/tasks/${seg(taskId)}/attempts`, {
+      params: logFilterParams(filter),
+    });
+  }
+
+  /**
+   * One window of a task's whole output: its stdout as it ended, the value
+   * `when:` and `{{ tasks.x.output }}` read. `getRun` carries only its end,
+   * less its trailing whitespace (`output_truncated` says when it was cut).
+   *
+   * `window` characters (1 to 4 Mi; 4 Mi when absent) from `offset`. Go on from
+   * `next_offset`; `size` is the whole length and `eof` is true on the last
+   * window of a finished task. Not the task's log (`getTaskLogs`, stdout and
+   * stderr together). `readTaskOutput` reads all of it.
+   */
+  async getTaskOutput(runId, taskId, { offset, window } = {}) {
+    const params = {};
+    if (offset !== undefined && offset !== null) params.offset = offset;
+    if (window !== undefined && window !== null) params.window = window;
+    return this._request("GET", `/api/runs/${seg(runId)}/tasks/${seg(taskId)}/output`, { params });
+  }
+
+  /**
+   * A task's whole output as one string, read a window at a time with
+   * `getTaskOutput`. `""` for a task with no output; for a task still running,
+   * what it has written so far: its windows are read one after another, not as
+   * one snapshot, so the output can change between them.
+   */
+  async readTaskOutput(runId, taskId, { window } = {}) {
+    const parts = [];
+    let offset = 0;
+    for (;;) {
+      const page = await this.getTaskOutput(runId, taskId, { offset, window });
+      parts.push(page.output ?? "");
+      const next = page.next_offset ?? offset;
+      // A response without `size` is read on by `eof` and `next_offset` alone,
+      // never taken as an empty output's end.
+      const size = page.size ?? null;
+      if (page.eof || next <= offset || (size !== null && next >= size)) return parts.join("");
+      offset = next;
+    }
+  }
+
   async cancelRun(runId) {
     return (await this._request("POST", `/api/runs/${seg(runId)}/cancel`)).cancelled;
   }
@@ -1555,9 +1782,48 @@ export class Client {
     yield* this._stream("/api/events/stream", { timeout });
   }
 
+  /**
+   * Follow a run's task logs live, as Server-Sent Events: `start` before a
+   * task's text (and again when another attempt begins or its log is
+   * rewritten), `log` with `{task_id, task, attempt, cursor, text}` (or
+   * `lines` under a filter), and `end` when a task's log is over. `tasks`
+   * (ids or names) and `statuses` choose the tasks; `start` is `"start"` or
+   * `"end"`, the default being the end of each, where a failure's answer is.
+   */
+  async *followRunLogs(runId, { tasks, statuses, start, timeout, ...filter } = {}) {
+    const params = logFilterParams(filter);
+    if (tasks?.length) params.task = tasks.join(",");
+    if (statuses?.length) params.status = statuses.join(",");
+    if (start !== undefined) params.from = start;
+    yield* this._stream(`/api/runs/${seg(runId)}/logs/stream`, { params, timeout });
+  }
+
+  /**
+   * Follow one task's log live. Every `log` event carries a `cursor`; pass the
+   * last one seen as `cursor` to go on from there after a dropped connection,
+   * with no line lost or sent twice.
+   */
+  async *followTaskLogs(runId, taskId, { cursor, start, timeout, ...filter } = {}) {
+    const params = logFilterParams(filter);
+    if (cursor !== undefined) params.cursor = cursor;
+    if (start !== undefined) params.from = start;
+    yield* this._stream(`/api/runs/${seg(runId)}/tasks/${seg(taskId)}/logs/stream`, {
+      params,
+      timeout,
+    });
+  }
+
   /** Open one SSE connection and yield its parsed events until it closes. */
-  async *_stream(path, { timeout } = {}) {
-    const url = this.baseUrl + path;
+  async *_stream(path, { params, timeout } = {}) {
+    let url = this.baseUrl + path;
+    if (params) {
+      const usp = new URLSearchParams();
+      for (const [k, v] of Object.entries(params)) {
+        if (v !== undefined && v !== null) usp.append(k, String(v));
+      }
+      const qs = usp.toString();
+      if (qs) url += `?${qs}`;
+    }
     const headers = { accept: "text/event-stream" };
     if (this.token) headers.authorization = `Bearer ${this.token}`;
     const ctrl = new AbortController();
@@ -1920,7 +2186,100 @@ export class Client {
     return this._request("POST", `/api/backfills/${seg(backfillId)}/cancel`);
   }
 
+  // ── conversations ─────────────────────────────────────────────────────────
+
+  /**
+   * Make a conversation for `agent` (`[a-z0-9_-]`, at most 58). With a `key`
+   * the agent already has, the conversation made under it is returned
+   * unchanged instead. A worker serving `agent` takes it once an event is sent.
+   */
+  async createConversation(agent, { key, state } = {}) {
+    const body = { agent };
+    if (key != null) body.key = key;
+    if (state != null) body.state = state;
+    return this._request("POST", "/api/conversations", { body });
+  }
+
+  async getConversation(conversationId) {
+    return this._request("GET", `/api/conversations/${seg(conversationId)}`);
+  }
+
+  /**
+   * Append an event to a conversation's inbox: `{seq, duplicate}`. A
+   * `message` is a turn of the agent's handler; any other `kind` is a signal a
+   * handler waits for. Under an `idempotencyKey` it is appended once.
+   */
+  async sendEvent(conversationId, payload, { kind = "message", idempotencyKey } = {}) {
+    const body = { payload, kind };
+    if (idempotencyKey != null) body.idempotency_key = idempotencyKey;
+    return this._request("POST", `/api/conversations/${seg(conversationId)}/events`, { body });
+  }
+
+  /** A conversation's inbox after `after`, oldest first. */
+  async conversationEvents(conversationId, { after = 0, limit } = {}) {
+    return this._request("GET", `/api/conversations/${seg(conversationId)}/events`, {
+      params: { after, limit },
+    });
+  }
+
+  /** A conversation's step journal after `after`, in order. */
+  async conversationJournal(conversationId, { after = 0, limit } = {}) {
+    return this._request("GET", `/api/conversations/${seg(conversationId)}/journal`, {
+      params: { after, limit },
+    });
+  }
+
+  /** Close a conversation: it takes no more events and is not taken again. */
+  async closeConversation(conversationId) {
+    return this._request("POST", `/api/conversations/${seg(conversationId)}/close`);
+  }
+
+  // ── agents ──────────────────────────────────────────────────────────────────
+
+  /** Register `name` (an admin's call), or change what is registered: the
+   *  agent, with its `version`. Registering an agent is what lets its
+   *  conversations start runs. */
+  async registerAgent(name, { description = "", isolation, budgetTokens, maxOpenConversations } = {}) {
+    const body = { description };
+    if (isolation !== undefined) body.isolation = isolation;
+    if (budgetTokens !== undefined) body.budget = { tokens: budgetTokens };
+    if (maxOpenConversations !== undefined) body.max_open_conversations = maxOpenConversations;
+    return this._request("PUT", `/api/agents/${seg(name)}`, { body });
+  }
+
+  async getAgent(name) {
+    return this._request("GET", `/api/agents/${seg(name)}`);
+  }
+
+  async listAgents() {
+    return this._request("GET", "/api/agents");
+  }
+
+  /** Unregister an agent (an admin's call): its conversations start no more runs. */
+  async unregisterAgent(name) {
+    return this._request("DELETE", `/api/agents/${seg(name)}`);
+  }
+
   // ── dead letters ────────────────────────────────────────────────────────────
+
+  /**
+   * A run's attestations: the signed records of what it executed, one per end,
+   * where the engine is given a signing key. Each carries the exact `bytes`
+   * signed and its `signature`; where dagron-api trusts keys
+   * (`DAGRON_ATTEST_PUBKEYS`), `verified` and `linked` say whether it checks
+   * out and still links to the record before it.
+   */
+  async runAttestations(runId) {
+    return this._request("GET", `/api/runs/${seg(runId)}/attestation`);
+  }
+
+  /**
+   * A page of a signing key's chain after `after`, in order (an admin's call):
+   * what `dagron attest verify` checks whole.
+   */
+  async attestationChain(keyId, { after = 0, limit } = {}) {
+    return this._request("GET", "/api/attestations", { params: { key_id: keyId, after, limit } });
+  }
 
   async listDeadLetters({ limit = 100 } = {}) {
     return this._request("GET", "/api/dead-letters", { params: { limit } });
@@ -2191,6 +2550,34 @@ export class Client {
   /** An artifact's (decrypted) bytes as a Uint8Array. 404 when it does not exist. */
   async getArtifact(runId, task, name) {
     return this._request("GET", artifactPath(runId, task, name), { rawResponse: true });
+  }
+
+  /**
+   * A run's complete artifacts, by task and name, a page at a time. Resolves
+   * to `{artifacts, next}`; pass `next` back as `after` until it is absent.
+   */
+  async listRunArtifacts(runId, { after, limit } = {}) {
+    return this._request("GET", `/api/runs/${seg(runId)}/artifacts`, { params: { after, limit } });
+  }
+
+  /**
+   * The steps this server knows (`step: csv-clean` and the rest), each
+   * `{name, versions, with, description, recipe_schema}`: what
+   * {@link Dag#step} may name and the keys its config takes.
+   */
+  async listSteps() {
+    return this._request("GET", "/api/steps");
+  }
+
+  /**
+   * Check a step's `with:` by the step's own rules, as saving the workflow
+   * would, without saving anything. Resolves to `{ok: true}` or
+   * `{ok: false, error}`.
+   */
+  async checkStep(step, config) {
+    const body = { step };
+    if (config !== undefined) body.with = config;
+    return this._request("POST", "/api/steps/check", { body });
   }
 
   /** Whether an artifact exists, without transferring it. */

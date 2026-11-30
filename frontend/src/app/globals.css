@@ -430,6 +430,27 @@ input[type="radio"] {
   background: var(--accent-soft);
   border-color: rgba(245, 166, 35, 0.4);
 }
+/* A list column header that sorts: reads as the header it is, with the arrow
+   saying the order and a hover saying it is a control. */
+.dy-sorthead {
+  all: unset;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font: inherit;
+  color: var(--muted);
+  text-transform: inherit;
+  letter-spacing: inherit;
+}
+.dy-sorthead:hover {
+  color: var(--fg);
+}
+.dy-sorthead:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
 
 .dy-btn {
   padding: 7px 14px;
@@ -835,6 +856,12 @@ a {
    Components convey hover via color/background instead. */
 a:hover {
   text-decoration: none;
+}
+/* A link out to a forge (ForgeLink) leaves the console, so it says so on
+   hover — the one kind of link here that does. */
+a.dy-forge-link:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 /* ── overview: needs-attention panel ───────────────────────────────────────
@@ -1352,4 +1379,584 @@ a:hover {
     width: min(340px, 100vw);
     box-shadow: -18px 0 40px -20px rgba(0, 0, 0, 0.8);
   }
+}
+
+/* ── job log: a run's job logs, full page (/runs/job) ──────────────────────────
+   The log is the page. Chrome is kept to one header row, one row for the job
+   and one toolbar, so the lines get the height; the sidebar is the jobs, and
+   the steps of the one being read, to move by. */
+.dy-loghead {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  row-gap: 6px;
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--border);
+  background: var(--side);
+}
+
+.dy-jobnav {
+  width: 264px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 10px 6px 16px;
+  overflow: auto;
+  background: var(--panel);
+  border-right: 1px solid var(--border);
+}
+.dy-jobnav-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  padding: 2px 8px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--dim);
+}
+.dy-jobnav-group {
+  margin-top: 2px;
+}
+.dy-jobnav-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  color: var(--fg);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.dy-jobnav-item:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+.dy-jobnav-item[aria-current="true"] {
+  font-weight: 600;
+  background: var(--accent-soft);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.dy-jobnav-item:focus-visible,
+.dy-steps button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+/* A job's name over its instances, where no task bears it: a heading, not a
+   thing to open. */
+.dy-jobnav-label,
+.dy-jobnav-label:hover {
+  cursor: default;
+  background: none;
+  color: var(--muted);
+}
+.dy-jobnav-sub {
+  padding-left: 24px;
+  font-size: 12.5px;
+}
+.dy-jobnav-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dy-jobnav-meta {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--dim);
+  white-space: nowrap;
+}
+
+/* The steps of the job being read, hung off it. */
+.dy-steps {
+  list-style: none;
+  margin: 2px 0 6px 15px;
+  padding: 0 0 0 6px;
+  border-left: 1px solid var(--border-strong);
+}
+.dy-steps button {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 4px 8px;
+  border: none;
+  border-radius: 5px;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.dy-steps button:hover {
+  color: var(--fg);
+  background: rgba(255, 255, 255, 0.04);
+}
+.dy-steps button[aria-current="step"] {
+  color: var(--fg);
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.dy-jobhead {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  row-gap: 6px;
+  min-height: 50px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+}
+.dy-jobhead-name {
+  font-size: 15px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dy-jobhead-meta {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+/* The attempts behind the current one, a menu off the job's header. */
+.dy-attempts {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 30;
+  width: 380px;
+  max-height: 60vh;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 5px;
+  background: var(--panel);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.4);
+}
+.dy-attempts-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 9px;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  color: var(--fg);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.dy-attempts-item:hover {
+  background: var(--panel-2);
+}
+.dy-attempts-item[aria-pressed="true"] {
+  background: var(--accent-soft);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.dy-attempts-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.dy-attempts-note {
+  margin: 4px 9px 6px;
+  font-size: 11.5px;
+  color: var(--dim);
+}
+/* Said above the log while an earlier attempt is shown, so it is never read
+   as the current one. */
+.dy-attempt-note {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  row-gap: 6px;
+  padding: 7px 16px;
+  border-bottom: 1px solid rgba(88, 166, 255, 0.3);
+  background: rgba(88, 166, 255, 0.08);
+  font-size: 12.5px;
+}
+.dy-attempt-note .dy-pill {
+  font-size: 12px;
+  padding: 3px 10px;
+}
+
+.dy-logbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 7px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--side);
+}
+.dy-logbar .dy-pill {
+  font-size: 12px;
+  padding: 3px 10px;
+}
+.dy-logfind {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex: 1 1 280px;
+  max-width: 520px;
+  padding: 0 4px 0 8px;
+  background: var(--bg);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+}
+.dy-logfind:focus-within {
+  border-color: var(--accent);
+}
+.dy-logfind input,
+.dy-logfind input:focus-visible {
+  flex: 1;
+  min-width: 60px;
+  padding: 5px 4px;
+  border: none;
+  outline: none;
+  background: transparent;
+  font-size: 12.5px;
+}
+.dy-logfind input[aria-invalid="true"] {
+  color: var(--amber);
+}
+.dy-logfind-btn {
+  flex: none;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 5px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.dy-logfind-btn:hover:not(:disabled) {
+  color: var(--fg);
+  background: rgba(255, 255, 255, 0.06);
+}
+.dy-logfind-btn[aria-pressed="true"] {
+  color: var(--fg);
+  background: var(--accent-soft);
+  border-color: rgba(245, 166, 35, 0.4);
+}
+.dy-logfind-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.dy-iconbtn-on {
+  color: var(--fg);
+  border-color: rgba(245, 166, 35, 0.4);
+  background: var(--accent-soft);
+}
+
+/* A two-way switch: one control, two states, the one in force lit. */
+.dy-seg {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.dy-seg button {
+  padding: 3px 10px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.dy-seg button[aria-pressed="true"] {
+  color: var(--fg);
+  background: var(--accent-soft);
+  border-color: rgba(245, 166, 35, 0.4);
+}
+
+.dy-loghelp {
+  position: absolute;
+  top: 46px;
+  right: 16px;
+  z-index: 5;
+  width: 320px;
+  padding: 10px 12px;
+  background: var(--panel-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  box-shadow: 0 12px 32px -12px rgba(0, 0, 0, 0.8);
+}
+.dy-loghelp dl {
+  display: grid;
+  gap: 5px;
+  margin: 0;
+  font-size: 12px;
+}
+.dy-loghelp dl > div {
+  display: grid;
+  grid-template-columns: 128px 1fr;
+  gap: 8px;
+  align-items: baseline;
+}
+.dy-loghelp dt {
+  margin: 0;
+}
+.dy-loghelp dd {
+  margin: 0;
+  color: var(--muted);
+}
+
+/* The lines. A size container, so a step's header can be as wide as the view
+   (100cqw) and stay put while unwrapped lines scroll sideways under it. */
+.dy-log {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  container-type: inline-size;
+  background: var(--bg);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 18px;
+  padding-bottom: 24px;
+}
+.dy-log:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.dy-log-empty {
+  padding: 16px 20px;
+  font-family: var(--font-sans-stack);
+  font-size: 13px;
+  color: var(--dim);
+}
+.dy-log-report {
+  position: sticky;
+  left: 0;
+  width: 100cqw;
+  padding: 12px 16px 4px;
+  font-family: var(--font-sans-stack);
+}
+.dy-log-stephead {
+  position: sticky;
+  top: 0;
+  left: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100cqw;
+  padding: 6px 16px;
+  border: none;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--fg);
+  font-family: var(--font-sans-stack);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.dy-log-stephead:hover {
+  background: var(--panel-2);
+}
+.dy-log-stephead:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.dy-log-stepname {
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dy-log-stepmeta {
+  margin-left: auto;
+  color: var(--dim);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.dy-log-stephits {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  line-height: 17px;
+}
+.dy-log-none {
+  padding: 4px 16px 4px 80px;
+  color: var(--dim);
+}
+/* A block off screen is not laid out; its height is taken from its line count
+   until it has been drawn once, and remembered after (`auto`). */
+.dy-log-chunk {
+  content-visibility: auto;
+}
+.dy-log-line {
+  display: flex;
+  min-height: 18px;
+  /* Clear of the sticky step header when a line is scrolled to. */
+  scroll-margin-top: 44px;
+  scroll-margin-bottom: 12px;
+}
+.dy-log-line:hover {
+  background: rgba(255, 255, 255, 0.035);
+}
+.dy-log-line[data-sel] {
+  background: var(--accent-soft);
+}
+.dy-log-n {
+  flex: none;
+  width: 64px;
+  padding-right: 14px;
+  text-align: right;
+  color: var(--dim);
+  text-decoration: none;
+  user-select: none;
+}
+.dy-log-n:hover {
+  color: var(--fg);
+  text-decoration: underline;
+}
+.dy-log-line[data-sel] .dy-log-n {
+  color: var(--accent);
+}
+.dy-log-text {
+  flex: 1;
+  min-width: 0;
+  padding-right: 16px;
+  color: var(--fg);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+/* A `::group::` line: the header its lines fold under. */
+.dy-log-fold {
+  display: block;
+  padding: 0 16px 0 0;
+  border: none;
+  background: none;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.dy-log-fold:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.dy-log-foldmark {
+  display: inline-block;
+  width: 14px;
+  color: var(--dim);
+  user-select: none;
+}
+.dy-log-foldsize {
+  color: var(--dim);
+}
+/* A workflow command a job printed: `::debug::` quiet, the rest in the
+   colour of what they say. */
+.dy-log-line[data-cmd] {
+  box-shadow: inset 2px 0 0 var(--cmd);
+}
+.dy-log-line[data-cmd] .dy-log-text {
+  color: var(--cmd);
+}
+.dy-log-line[data-cmd="debug"] {
+  --cmd: var(--dim);
+}
+.dy-log-line[data-cmd="debug"] .dy-log-text {
+  font-style: italic;
+}
+.dy-log-line[data-cmd="notice"] {
+  --cmd: var(--blue);
+}
+.dy-log-line[data-cmd="warning"] {
+  --cmd: var(--amber);
+}
+.dy-log-line[data-cmd="error"] {
+  --cmd: var(--red);
+}
+/* A step that never ran. */
+.dy-log-stephead[data-skipped] .dy-log-stepname {
+  color: var(--dim);
+  font-weight: 500;
+}
+/* Unwrapped: a line is as long as it is, and the number stays in view. */
+.dy-log[data-wrap="off"] .dy-log-sect {
+  width: max-content;
+  min-width: 100%;
+}
+.dy-log[data-wrap="off"] .dy-log-text {
+  white-space: pre;
+  word-break: normal;
+}
+.dy-log[data-wrap="off"] .dy-log-n {
+  position: sticky;
+  left: 0;
+  background: var(--bg);
+}
+.dy-log[data-wrap="off"] .dy-log-line[data-sel] .dy-log-n {
+  background: color-mix(in srgb, var(--accent) 13%, var(--bg));
+}
+.dy-log-hit {
+  padding: 0;
+  border-radius: 2px;
+  background: rgba(245, 166, 35, 0.28);
+  color: inherit;
+}
+.dy-log-hit-cur {
+  background: var(--accent);
+  color: var(--accent-ink);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+/* Below this the sidebar would leave the lines too narrow to read. */
+@media (max-width: 900px) {
+  .dy-jobnav {
+    width: 200px;
+  }
+}
+
+/* Example gallery cards (StarterGallery): the whole card is the button. */
+.dy-starter-card {
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  background: var(--bg);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  cursor: pointer;
+}
+.dy-starter-card:hover,
+.dy-starter-card:focus-visible {
+  border-color: var(--accent);
+  background: var(--accent-soft);
 }

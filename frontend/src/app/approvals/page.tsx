@@ -5,11 +5,17 @@
 
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
+import dynamic from "next/dynamic";
 import { useToast } from "@/components/Toasts";
 import { approveTask, listApprovals, rejectTask } from "@/lib/dagron-api";
 import { errMsg } from "@/lib/err";
 import { absTime, timeAgo } from "@/lib/time";
+import { envelopeOf, gateHref } from "@/lib/state-pending";
+import { tfGraphOf } from "@/lib/tf-graph";
 import type { PendingApproval } from "@/types/dagron";
+
+// React Flow is loaded only when a gate has a plan graph to draw.
+const PlanGraph = dynamic(() => import("@/components/tf/PlanGraph"), { ssr: false });
 
 export default function ApprovalsPage() {
   const toast = useToast();
@@ -86,6 +92,16 @@ export default function ApprovalsPage() {
                 <Link href={`/runs/detail/?id=${a.run_id}&task=${encodeURIComponent(a.task_name)}`} className="mono" style={{ color: "var(--blue)" }}>
                   run {a.run_id.slice(0, 8)}
                 </Link>
+                {/* A state plan's gate: its envelope reads as a table of models,
+                    with the SQL and the warnings, under State plans. */}
+                {envelopeOf(a) && (
+                  <>
+                    {" · "}
+                    <Link href={gateHref(a)} style={{ color: "var(--blue)" }}>
+                      open the plan in State plans
+                    </Link>
+                  </>
+                )}
               </div>
             </div>
             {(a.approvers.length > 0 || a.not_triggerer) && (
@@ -127,6 +143,20 @@ export default function ApprovalsPage() {
                     ))}
                   </div>
                 )}
+                {/* A Terraform/OpenTofu plan's gate: what it changes, drawn. */}
+                {(() => {
+                  const g = tfGraphOf(a);
+                  return (
+                    g && (
+                      <details open>
+                        <summary style={{ cursor: "pointer", color: "var(--dim)" }}>Plan graph</summary>
+                        <div style={{ marginTop: 8 }}>
+                          <PlanGraph url={g.url} listedSha256={g.bound ? g.sha256 : null} />
+                        </div>
+                      </details>
+                    )
+                  );
+                })()}
               </div>
             )}
             <input

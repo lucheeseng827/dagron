@@ -266,6 +266,10 @@ pub struct Metrics {
     /// Images a task was given without a pull: held already, or pinned for
     /// its run.
     pub image_cache_hits: AtomicU64,
+    /// Requests to the Kubernetes API that waited for the executor's budget
+    /// (`DAGRON_KUBE_QPS`), and the microseconds they waited in all.
+    pub kube_api_budget_waits: AtomicU64,
+    pub kube_api_budget_wait_micros: AtomicU64,
     /// Tasks resolved from the memoization cache without executing (#22).
     pub cache_hits: AtomicU64,
     /// Remote jobs this engine gave up trying to tear down (`defer:`).
@@ -329,6 +333,22 @@ pub struct Metrics {
     pub admission_refused_disk: AtomicU64,
     /// Runs refused because DAGRON_ADMISSION_FILE was closed.
     pub admission_refused_gate: AtomicU64,
+    /// Runs refused at the in-flight run cap (`MAX_INFLIGHT_RUNS`) by the
+    /// engine's `POST /runs` ([`crate::inflight`]).
+    pub admission_refused_inflight_runs: AtomicU64,
+    /// Runs refused because their tasks would pass the in-flight task cap
+    /// (`MAX_INFLIGHT_TASKS`), by the same door.
+    pub admission_refused_inflight_tasks: AtomicU64,
+    /// Runs refused at their team's cap (`MAX_INFLIGHT_RUNS_PER_TEAM`), by the
+    /// same door.
+    pub admission_refused_inflight_team_runs: AtomicU64,
+    /// Terminal runs past the retention window that GC purged, with their
+    /// tasks and edges (`GC_RETENTION_SECS`), whether archived first or not.
+    pub gc_runs_purged: AtomicU64,
+    /// The rows GC purged, by table, in [`crate::db::Purged::by_table`]'s
+    /// order: the runs, their tasks, the tasks' edges, and the definitions
+    /// no run referred to any more.
+    pub gc_rows_purged: [AtomicU64; 4],
     /// `1` while the pressure file (`DAGRON_PRESSURE_FILE`) is holding new
     /// claims at zero, else `0`. A state gauge like the catch-up gauges:
     /// the reconcile loop is the single writer, re-publishing its verdict
@@ -461,6 +481,8 @@ impl Default for Metrics {
             image_pulls: AtomicU64::new(0),
             image_pull_failures: AtomicU64::new(0),
             image_cache_hits: AtomicU64::new(0),
+            kube_api_budget_waits: AtomicU64::new(0),
+            kube_api_budget_wait_micros: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0),
             external_orphans: AtomicU64::new(0),
             orphan_workloads_reaped: AtomicU64::new(0),
@@ -473,6 +495,11 @@ impl Default for Metrics {
             dataset_fires: AtomicU64::new(0),
             admission_refused_disk: AtomicU64::new(0),
             admission_refused_gate: AtomicU64::new(0),
+            admission_refused_inflight_runs: AtomicU64::new(0),
+            admission_refused_inflight_tasks: AtomicU64::new(0),
+            admission_refused_inflight_team_runs: AtomicU64::new(0),
+            gc_runs_purged: AtomicU64::new(0),
+            gc_rows_purged: std::array::from_fn(|_| AtomicU64::new(0)),
             claims_paused: AtomicU64::new(0),
             clock_steps: AtomicU64::new(0),
             notifications: AtomicU64::new(0),
@@ -578,6 +605,22 @@ impl Metrics {
         }
         self.image_pull.observe(secs);
     }
+    /// One request to the Kubernetes API that waited `waited` for the
+    /// executor's budget.
+    pub fn observe_kube_api_budget_wait(&self, waited: std::time::Duration) {
+        Self::bump(&self.kube_api_budget_waits);
+        let micros = u64::try_from(waited.as_micros()).unwrap_or(u64::MAX);
+        self.kube_api_budget_wait_micros
+            .fetch_add(micros, Ordering::Relaxed);
+    }
+    /// The requests that waited for the Kubernetes budget, and the seconds
+    /// they waited in all.
+    pub fn kube_api_budget_waits(&self) -> (u64, f64) {
+        (
+            self.kube_api_budget_waits.load(Ordering::Relaxed),
+            self.kube_api_budget_wait_micros.load(Ordering::Relaxed) as f64 / 1e6,
+        )
+    }
     /// One image a task was given without a pull.
     pub fn inc_image_cache_hits(&self) {
         Self::bump(&self.image_cache_hits);
@@ -617,6 +660,28 @@ impl Metrics {
     /// One run refused by the free-disk floor (`DAGRON_MIN_FREE_BYTES`).
     pub fn inc_admission_refused_disk(&self) {
         Self::bump(&self.admission_refused_disk);
+    }
+    /// One run refused by the in-flight valve, at the cap it would pass.
+    pub fn inc_admission_refused_inflight(&self, why: &crate::inflight::Refused) {
+        match why {
+            crate::inflight::Refused::Runs { .. } => {
+                Self::bump(&self.admission_refused_inflight_runs)
+            }
+            crate::inflight::Refused::Tasks { .. }
+            | crate::inflight::Refused::TasksPastRoom { .. } => {
+                Self::bump(&self.admission_refused_inflight_tasks)
+            }
+            crate::inflight::Refused::TeamRuns { .. } => {
+                Self::bump(&self.admission_refused_inflight_team_runs)
+            }
+        }
+    }
+    /// What one retention GC sweep purged: its runs, and every table's rows.
+    pub fn add_gc_purged(&self, purged: &crate::db::Purged) {
+        self.gc_runs_purged.fetch_add(purged.runs, Ordering::Relaxed);
+        for (i, (_, n)) in purged.by_table().iter().enumerate() {
+            self.gc_rows_purged[i].fetch_add(*n, Ordering::Relaxed);
+        }
     }
     /// Re-publish the pressure gate's verdict for this tick (the reconcile
     /// loop is the single writer).
@@ -785,7 +850,7 @@ impl Metrics {
     pub fn render(&self, snap: &MetricsSnapshot, pool: Option<&DbPoolStats>) -> String {
         let mut out = String::with_capacity(2048);
 
-        let counters: [(&str, &str, u64); 31] = [
+        let counters: [(&str, &str, u64); 35] = [
             ("scheduler_runs_created_total", "Runs created by this scheduler since boot.",
              self.runs_created.load(Ordering::Relaxed)),
             ("scheduler_tasks_dispatched_total", "Tasks dispatched to the worker pool.",
@@ -828,6 +893,14 @@ impl Metrics {
              self.admission_refused_disk.load(Ordering::Relaxed)),
             ("scheduler_admission_refused_gate_total", "Runs refused because the admission gate (DAGRON_ADMISSION_FILE) was closed.",
              self.admission_refused_gate.load(Ordering::Relaxed)),
+            ("scheduler_admission_refused_inflight_runs_total", "Runs refused by POST /runs at the in-flight run cap (MAX_INFLIGHT_RUNS).",
+             self.admission_refused_inflight_runs.load(Ordering::Relaxed)),
+            ("scheduler_admission_refused_inflight_tasks_total", "Runs refused by POST /runs because their tasks would pass the in-flight task cap (MAX_INFLIGHT_TASKS).",
+             self.admission_refused_inflight_tasks.load(Ordering::Relaxed)),
+            ("scheduler_admission_refused_inflight_team_runs_total", "Runs refused by POST /runs at their team's in-flight run cap (MAX_INFLIGHT_RUNS_PER_TEAM).",
+             self.admission_refused_inflight_team_runs.load(Ordering::Relaxed)),
+            ("scheduler_gc_runs_purged_total", "Terminal runs past the retention window (GC_RETENTION_SECS) purged by GC, with their tasks and edges.",
+             self.gc_runs_purged.load(Ordering::Relaxed)),
             ("scheduler_clock_steps_total", "Wall-clock steps caught by the clock detector (wall vs monotonic past DAGRON_CLOCK_STEP_TOLERANCE_MS).",
              self.clock_steps.load(Ordering::Relaxed)),
             ("scheduler_quota_refusals_total", "Dispatches refused by a full Kubernetes namespace ResourceQuota and returned to the queue without consuming an attempt.",
@@ -854,6 +927,18 @@ impl Metrics {
             let _ = writeln!(out, "# TYPE {name} counter");
             let _ = writeln!(out, "{name} {value}");
         }
+        // The Kubernetes executor's budget (DAGRON_KUBE_QPS): 0 on every other
+        // executor, and with no budget set.
+        let (waits, waited) = self.kube_api_budget_waits();
+        let _ = writeln!(out, "# HELP scheduler_kube_api_budget_waits_total Times the executor's budget (DAGRON_KUBE_QPS) held the Kubernetes client's queue: the request at its head waited for a token.");
+        let _ = writeln!(out, "# TYPE scheduler_kube_api_budget_waits_total counter");
+        let _ = writeln!(out, "scheduler_kube_api_budget_waits_total {waits}");
+        let _ = writeln!(out, "# HELP scheduler_kube_api_budget_wait_seconds_total Seconds the budget held the client's queue, in all: the requests behind its head waited them too. Not each request's time in the queue.");
+        let _ = writeln!(
+            out,
+            "# TYPE scheduler_kube_api_budget_wait_seconds_total counter"
+        );
+        let _ = writeln!(out, "scheduler_kube_api_budget_wait_seconds_total {waited}");
         #[cfg(feature = "enterprise")]
         {
             let ee_counters: [(&str, &str, u64); 2] = [
@@ -912,6 +997,19 @@ impl Metrics {
                 "scheduler_signpost_hits_total{{gate=\"{}\"}} {}",
                 gate.as_str(),
                 signpost_hits(gate)
+            );
+        }
+
+        // The rows retention GC purged, by table (SCALE_ROADMAP 0.5): what a
+        // sweep reclaimed, which the runs alone do not say. Every table is
+        // emitted, at zero too, so `increase()` holds from boot.
+        let _ = writeln!(out, "# HELP scheduler_gc_rows_purged_total Rows retention GC purged, by table: the runs, their tasks, the tasks' dependency edges, and the definitions no run referred to any more.");
+        let _ = writeln!(out, "# TYPE scheduler_gc_rows_purged_total counter");
+        for (i, (table, _)) in crate::db::Purged::default().by_table().iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "scheduler_gc_rows_purged_total{{table=\"{table}\"}} {}",
+                self.gc_rows_purged[i].load(Ordering::Relaxed)
             );
         }
 
@@ -1492,6 +1590,31 @@ mod process {
 #[cfg(all(test, feature = "ops"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kube_api_budget_waits_render_from_zero() {
+        let m = Metrics::new();
+        let text = m.render(&MetricsSnapshot::default(), None);
+        assert!(
+            text.contains("scheduler_kube_api_budget_waits_total 0\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("scheduler_kube_api_budget_wait_seconds_total 0\n"),
+            "{text}"
+        );
+        m.observe_kube_api_budget_wait(std::time::Duration::from_millis(250));
+        m.observe_kube_api_budget_wait(std::time::Duration::from_millis(500));
+        let text = m.render(&MetricsSnapshot::default(), None);
+        assert!(
+            text.contains("scheduler_kube_api_budget_waits_total 2\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("scheduler_kube_api_budget_wait_seconds_total 0.75\n"),
+            "{text}"
+        );
+    }
 
     #[test]
     fn render_emits_counters_and_gauges() {

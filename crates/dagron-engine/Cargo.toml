@@ -74,7 +74,7 @@ opentelemetry = { version = "0.32", optional = true }
 tracing-opentelemetry = { version = "0.33", optional = true }
 # `fs` and `io-util` for the actions cache service's uploads, kept on disk
 # until they are finalized (`actions_cache`).
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "sync", "time", "net", "fs", "io-util"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "sync", "time", "net", "fs", "io-util", "signal"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"

@@ -15,7 +15,7 @@ default = []
 # Kubernetes pod executor (EXECUTOR=kubernetes). Pure-Rust client; compiles
 # without a cluster, runs only against a live apiserver.
 # A task pod's log is followed as a futures `AsyncRead`.
-kubernetes = ["dep:kube", "dep:k8s-openapi", "dep:rustls", "futures-util/io"]
+kubernetes = ["dep:kube", "dep:k8s-openapi", "dep:rustls", "dep:tower", "futures-util/io"]
 
 [dependencies]
 # Core types: ExecContext borrows dag::{EnvVar, ResourceRequirements}; the worker
@@ -36,3 +36,20 @@ futures-util = "0.3"
 kube = { version = "3", default-features = false, features = ["client", "rustls-tls"], optional = true }
 k8s-openapi = { version = "0.27", features = ["v1_31"], optional = true }
 rustls = { version = "0.23", features = ["ring"], optional = true }
+# The budget for the Kubernetes client's requests (`kube_budget`), a layer of
+# its service stack: the traits alone.
+tower = { version = "0.5", default-features = false, optional = true }
+
+# Signals to a local task's process group, as dagron-ci-exec sends its steps'.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# A local task's Job Object on Windows (`local_child`).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[dev-dependencies]
+# The Kubernetes budget's tests run on a paused clock, and through tower's
+# buffer as kube's client puts it in front of the budget.
+tokio = { version = "1", features = ["macros", "rt", "test-util", "time"] }
+tower = { version = "0.5", default-features = false, features = ["buffer", "util"] }

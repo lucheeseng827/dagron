@@ -34,6 +34,7 @@
 //! | `DAGRON_MCP_STEP_ARGS_FILE` | read them from a file instead (`-` = stdin) |
 //! | `DAGRON_MCP_STEP_OUTPUT` | write the result here instead of stdout |
 //! | `DAGRON_MCP_STEP_TIMEOUT_SECS` | whole-exchange deadline (default 300) |
+//! | `DAGRON_TASK_TIMEOUT_SECS` | set by the engine: the task's wall clock. Where it is shorter than the step's own deadline the step says so as it starts ([`step_deadline`]) |
 
 pub mod gateway;
 
@@ -199,6 +200,57 @@ fn kind_of(v: &Value) -> &'static str {
         Value::Array(_) => "an array",
         Value::Object(_) => "an object",
     }
+}
+
+/// Which clock ends a call that runs long: the step's own deadline, or the
+/// shorter one its task is held to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bound {
+    /// `DAGRON_MCP_STEP_TIMEOUT_SECS`, or its default.
+    Step,
+    /// The task's wall clock (`DAGRON_TASK_TIMEOUT_SECS`) is the shorter: the
+    /// engine kills a call that outlasts it.
+    Task {
+        /// The task's wall clock, in seconds.
+        task_secs: u64,
+    },
+}
+
+impl Bound {
+    /// What to say as the step starts, where its task's clock is the shorter:
+    /// the one a workflow author can do something about.
+    pub fn explain(&self) -> Option<String> {
+        match self {
+            Bound::Step => None,
+            Bound::Task { task_secs } => Some(format!(
+                "the task's timeout ({task_secs} s) is shorter than this step's own deadline: \
+                 the engine kills a tool call that outlasts it; set `timeout_secs` on the task \
+                 for a call that needs longer (a task that sets none gets the engine's short default)"
+            )),
+        }
+    }
+}
+
+/// The step's deadline in seconds (`DAGRON_MCP_STEP_TIMEOUT_SECS`, default
+/// 300), and which clock ends a long call: its own, or its task's where that
+/// is the shorter.
+///
+/// The engine tells a task the wall clock it holds it to
+/// (`DAGRON_TASK_TIMEOUT_SECS`). The step does not end its call early to
+/// pre-empt that clock: an exit of its own would be an ordinary failure, and
+/// a task that says `retry_on_timeout: false` would be retried; the engine's
+/// kill is a timeout. It says which clock is the shorter as it starts, which
+/// reaches the task's log. An absent or unreadable task clock (an engine
+/// from before it was set, a runner that does not set it) is no clock.
+pub fn step_deadline(step: Option<String>, task: Option<String>) -> Result<(u64, Bound)> {
+    let own = parse_timeout_secs(step)?;
+    let task_secs = task
+        .and_then(|t| t.trim().parse::<u64>().ok())
+        .filter(|n| *n > 0);
+    Ok(match task_secs {
+        Some(task_secs) if task_secs < own => (own, Bound::Task { task_secs }),
+        _ => (own, Bound::Step),
+    })
 }
 
 /// Parse `DAGRON_MCP_STEP_TIMEOUT_SECS`: unset is the default, `0` is rejected
@@ -703,6 +755,27 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(e.contains(">= 1"), "got: {e}");
+    }
+
+    /// The step keeps its own deadline whatever its task's clock (its own
+    /// exit would be a failure, not a timeout), and says when the task's is
+    /// the shorter.
+    #[test]
+    fn the_step_keeps_its_deadline_and_says_when_its_task_s_clock_is_shorter() {
+        let s = |v: &str| Some(v.to_string());
+        // The engine's 25 s default under the step's 300 s: the task's is shorter.
+        assert_eq!(step_deadline(None, s("25")).unwrap(), (300, Bound::Task { task_secs: 25 }));
+        assert_eq!(step_deadline(s("60"), s("600")).unwrap(), (60, Bound::Step));
+        assert_eq!(step_deadline(s("60"), s("60")).unwrap(), (60, Bound::Step));
+        assert_eq!(step_deadline(s("60"), s("59")).unwrap(), (60, Bound::Task { task_secs: 59 }));
+        for unread in [None, s(""), s("0"), s("soon")] {
+            assert_eq!(step_deadline(None, unread).unwrap(), (DEFAULT_TIMEOUT_SECS, Bound::Step));
+        }
+        // The step's own value is still checked.
+        assert!(step_deadline(s("0"), s("25")).is_err());
+        let why = Bound::Task { task_secs: 25 }.explain().unwrap();
+        assert!(why.contains("25 s") && why.contains("timeout_secs"), "got: {why}");
+        assert_eq!(Bound::Step.explain(), None);
     }
 
     /// The common case, and the one worth making ergonomic: all-text content

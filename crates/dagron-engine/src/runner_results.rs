@@ -53,6 +53,10 @@ pub(crate) fn as_task_result(r: RunnerResult) -> Option<TaskResult> {
         retry_delay_secs,
         retry_max_delay_secs,
         retry_on_timeout,
+        // The runner's word: `false` where it could not see the task's
+        // process go, which the retry branch then does not try again, as it
+        // does not one of this engine's own.
+        retryable: r.retryable,
         fence: r.fence,
         finished: Instant::now(),
         spec: spec.map(Box::new),
@@ -81,10 +85,28 @@ mod tests {
             outcome: outcome.into(),
             exit_code: Some(3),
             output: Some("boom".into()),
+            retryable: true,
             run_id: Some("run1".into()),
             attempt: 1,
             input: input.map(str::to_string),
         }
+    }
+
+    /// A runner's timeout whose process it could not see go is not to be
+    /// tried again, however many attempts its spec allows; one it saw go is.
+    #[test]
+    fn a_runner_s_unconfirmed_end_is_not_to_be_tried_again() {
+        let spec = r#"{"name":"build","command":["make"],"max_attempts":3}"#;
+        let mut unconfirmed = word("timed_out", Some(spec));
+        unconfirmed.retryable = false;
+        let r = as_task_result(unconfirmed).unwrap();
+        assert!(r.timed_out && r.retry_on_timeout && r.max_attempts == 3);
+        assert!(!r.retryable);
+        assert!(
+            as_task_result(word("timed_out", Some(spec)))
+                .unwrap()
+                .retryable
+        );
     }
 
     #[test]

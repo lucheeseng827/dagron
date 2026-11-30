@@ -109,6 +109,20 @@ splice values into it, and resubmit the result as new YAML.
 `GET /api/workflows` has no server-side paging, so `dagron_list_workflows`
 offers `tag` and returns the registry whole.
 
+### Write step tasks
+
+| Tool | Arguments | dagron-api | Hints |
+|---|---|---|---|
+| `dagron_list_steps` | — | `GET /api/steps` — each step's `with:` versions, keys and recipe schema | read-only |
+| `dagron_check_step` | `step`, `with?` | `POST /api/steps/check` — `{ok}` or `{ok: false, error}`, nothing saved, no connection made | read-only |
+
+A spec may run a **step** dagron knows instead of a command: `step: csv-clean`
+(or `sql-export`, `http-extract`, `file-fetch`, `connector`) with its `with:`.
+`dagron_list_steps` tells an agent which steps there are and what each `with:`
+takes, and `dagron_check_step` runs a `with:` through the step's own rules
+before anything is saved, so an agent writing ETL is not guessing at keys. Both
+are reads, and stay on a read-only server.
+
 ### Recover from a failure
 
 | Tool | Arguments | dagron-api | Hints |
@@ -142,8 +156,10 @@ start and then never finish.
 
 | Tool | Arguments | dagron-api | Hints |
 |---|---|---|---|
-| `dagron_get_task_logs` | `run_id`, `task_id`, + [log filter](API.md#log-filter) | `GET /api/runs/{id}/tasks/{tid}/logs` | read-only |
+| `dagron_get_task_logs` | `run_id`, `task_id`, `offset?`, `window?` (a long log a window at a time), + [log filter](API.md#log-filter) | `GET /api/runs/{id}/tasks/{tid}/logs` | read-only |
+| `dagron_get_task_output` | `run_id`, `task_id`, `offset?`, `window?` | `GET /api/runs/{id}/tasks/{tid}/output` — the task's whole stdout, of which `dagron_get_run` carries the end | read-only |
 | `dagron_get_run_logs` | `run_id`, `task`, + [log filter](API.md#log-filter) | `GET /api/runs/{id}/logs` | read-only |
+| `dagron_get_task_attempts` | `run_id`, `task_id`, + [log filter](API.md#log-filter) | `GET /api/runs/{id}/tasks/{tid}/attempts` — the attempts the task view does not show | read-only |
 | `dagron_get_run_graph` | `run_id` | `GET /api/runs/{id}/graph` — `{nodes[], edges[]}` | read-only |
 | `dagron_get_run_spec` | `run_id` | `GET /api/runs/{id}/spec` — the YAML a run was actually made from | read-only |
 | `dagron_get_artifact` | `run_id`, `task`, `name` | `GET /api/runs/{run_id}/artifacts/{task}/{name}` | read-only |
@@ -243,8 +259,8 @@ without asking only when it declares `readOnlyHint: true`, so before these
 existed every dagron call waited for a person, `dagron_list_runs` included.
 
 They are derived rather than written per tool. `readOnlyHint` is the same
-read/write split `DAGRON_MCP_READONLY` enforces, so the 24 tools a client may
-run unasked are exactly the 24 a read-only server keeps. A write cannot be
+read/write split `DAGRON_MCP_READONLY` enforces, so the 30 tools a client may
+run unasked are exactly the 30 a read-only server keeps. A write cannot be
 declared without its other three hints, and it states all three, `false` ones
 included, because the spec reads an absent `destructiveHint` or `openWorldHint`
 as `true`. For the same reason every read declares `openWorldHint: false`
@@ -352,7 +368,7 @@ well as hidden because a composing server (a composing server may build its own
 catalogue on top of this one) must not be able to smuggle a write past the
 switch.
 
-The read half — 24 tools — stays fully available: an agent that can only look is
+The read half — 30 tools — stays fully available: an agent that can only look is
 still worth pointing at a failing cluster.
 
 ### Bounded by construction
@@ -484,15 +500,17 @@ the model step is real, and Send submits a run.
 
 ### Full coverage matrix
 
-Every `dagron-api` route on 0.9.1 with its disposition, so nothing is untracked.
+Every `dagron-api` route on 0.9.1 with its disposition, so nothing is untracked,
+and the 0.12 routes this server wraps (steps, a task's attempts, a task's output). Routes added
+since 0.9.1 that it does not wrap are not yet listed here.
 `P3†` is "deferred pending budgets", not "declined".
 
 | Tier | Pairs |
 |---|---|
-| ✅ shipped | 42 |
+| ✅ shipped | 46 |
 | P3 declined | 33 |
 | P3† deferred | 9 |
-| **Total** | **84** |
+| **Total** | **88** |
 
 **Auth, session & instance**
 
@@ -529,7 +547,9 @@ Every `dagron-api` route on 0.9.1 with its disposition, so nothing is untracked.
 | `GET /api/runs/{id}/graph` | ✅ | `dagron_get_run_graph` |
 | `GET /api/runs/{id}/spec` | ✅ | `dagron_get_run_spec` |
 | `GET /api/runs/{id}/logs` | ✅ | `dagron_get_run_logs` |
+| `GET /api/runs/{id}/tasks/{tid}/attempts` | ✅ | `dagron_get_task_attempts` |
 | `GET /api/runs/{id}/tasks/{tid}/logs` | ✅ | `dagron_get_task_logs` |
+| `GET /api/runs/{id}/tasks/{tid}/output` | ✅ | `dagron_get_task_output` |
 | `GET /api/runs/{id}/stream` | ✅ | `dagron_get_run_events` |
 | `GET /api/events/stream` | P3 | account-wide firehose — no bounded-window story |
 | `POST /api/runs/{id}/cancel` | ✅ | `dagron_cancel_run` |
@@ -614,13 +634,23 @@ Every `dagron-api` route on 0.9.1 with its disposition, so nothing is untracked.
 | `POST /api/artifacts/rotate` | P3 | admin KEK re-key |
 | `POST /api/artifacts/sync` | P3 | admin tiered-store drain |
 
+**Steps**
+
+| Route | Status | Tool / disposition |
+|---|---|---|
+| `GET /api/steps` | ✅ | `dagron_list_steps` |
+| `POST /api/steps/check` | ✅ | `dagron_check_step` — a check, nothing saved |
+
 ### Still open
 
 - **List pagination on `GET /api/workflows`.** The route returns the whole
   registry, so `dagron_list_workflows` has nothing to page with. Paging belongs
   on the route, not faked in the client — a client-side truncation would report
   a total it cannot see.
-- **`P3†` schedules and backfills**, pending per-caller budgets.
+- **`P3†` schedules and backfills**, pending per-caller budgets. Decided
+  (2026-11-25): after 0.12.0, a read-only schedule listing (paged; names,
+  cron and next fire, no inputs) comes first, as the one tool the P3 test
+  lets through by name; schedule writes and backfills wait for the budgets.
 
 ### Provenance
 
@@ -691,6 +721,7 @@ Full example: [`examples/ai/mcp_tool_step.yaml`](../examples/ai/mcp_tool_step.ya
 | `DAGRON_MCP_STEP_ARGS_FILE` | read them from a file instead (`-` = stdin) |
 | `DAGRON_MCP_STEP_OUTPUT` | write the result here instead of stdout |
 | `DAGRON_MCP_STEP_TIMEOUT_SECS` | whole-exchange deadline (default 300) |
+| `LOG_LEVEL` / `RUST_LOG` | how much the step logs, to stderr (default `warn`: stdout is the task's output, and the Docker and Kubernetes executors keep stderr in it too, a warning included). A spawned server's own stderr is the step's, and is there too, whatever the level |
 
 ### Calling through a gateway
 

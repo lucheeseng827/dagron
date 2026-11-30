@@ -926,6 +926,14 @@ fn a_service_is_what_dagron_takes_for_one() {
         ("- { name: pg, image: x, ready: \"true\", ready_timeout_secs: 0 }", false),
         ("- { name: pg, image: x, ready: \"true\", ready_timeout_secs: 601 }", false),
         ("- { name: pg, image: x, ready: \"true\", ready_timeout_secs: 1.5 }", false),
+        ("- { name: pg, image: x, ready: \"true\", ready_interval_secs: 5, ready_probe_timeout_secs: 5, ready_timeout_secs: 200 }", false),
+        ("- { name: pg, image: x, ready: \"true\", ready_interval_secs: ~, ready_probe_timeout_secs: ~ }", false),
+        ("- { name: pg, image: x, ready_interval_secs: 5 }", false),
+        ("- { name: pg, image: x, ready_probe_timeout_secs: 5 }", false),
+        ("- { name: pg, image: x, ready: \"true\", ready_interval_secs: 0 }", false),
+        ("- { name: pg, image: x, ready: \"true\", ready_interval_secs: 601 }", false),
+        ("- { name: pg, image: x, ready: \"true\", ready_probe_timeout_secs: 0 }", false),
+        ("- { name: pg, image: x, ready: \"true\", ready_probe_timeout_secs: 2.5 }", false),
         ("- { name: pg, image: x, args: ~ }", false),
         ("- { name: pg, image: x, args: a }", false),
         ("- { name: pg, image: x, env: ~ }", false),
@@ -933,7 +941,9 @@ fn a_service_is_what_dagron_takes_for_one() {
         ("- { name: pg, image: x, env: [{ value: y }] }", false),
         ("- { name: pg, image: x, env: [{ name: X, value: ~ }] }", true),
         ("- { name: pg, image: x, env: [{ name: X, value: a }, { name: X, value: b }] }", false),
-        ("- { name: pg, image: x, env: [{ name: X, value_from: { secret: S } }] }", false),
+        // dagron reads a service's variable from a secret since 0.12; a pipeline
+        // still gives a service plain values alone, on purpose (the case above).
+        ("- { name: pg, image: x, env: [{ name: X, value_from: { secret: S } }] }", true),
         // dagron drops a key it does not know in a variable, without a word.
         ("- { name: pg, image: x, env: [{ name: X, value: a, extra: b }] }", true),
         ("- { name: pg, image: x, ports: [5432] }", false),
@@ -995,10 +1005,16 @@ fn the_schema_names_what_a_service_takes() {
         schema["$defs"]["task"]["properties"]["services"]["maxItems"],
         MAX_SERVICES
     );
-    assert_eq!(
-        schema["$defs"]["service"]["properties"]["ready_timeout_secs"]["maximum"],
-        MAX_READY_TIMEOUT_SECS
-    );
+    for key in [
+        "ready_timeout_secs",
+        "ready_interval_secs",
+        "ready_probe_timeout_secs",
+    ] {
+        assert_eq!(
+            schema["$defs"]["service"]["properties"][key]["maximum"], MAX_READY_TIMEOUT_SECS,
+            "{key}"
+        );
+    }
 }
 
 #[test]
@@ -1067,5 +1083,96 @@ fn on_failed_names_the_pipelines_whose_failures_run_this_one() {
     refused(
         &with("{ failed: [fix] }"),
         "a pipeline does not run on its own failure",
+    );
+}
+
+/// `stop_grace_secs`: the grace a job's steps have once asked to stop, which
+/// an `env:` may not set (it is a `CI_` variable). A `terraform apply` given
+/// ten seconds is killed holding the state's lock.
+#[test]
+fn a_job_names_how_long_its_steps_have_to_stop() {
+    assert_eq!(
+        compile::STEP_GRACE_ENV,
+        dagron_executor::executor::ENV_STEP_GRACE,
+        "the executor reads the grace under the name the job is compiled with"
+    );
+    // The variable the compiled task carries, read from the task dagron reads.
+    let grace = |tasks: &str, task: &str| -> Option<String> {
+        let read = parse(&with_tasks(tasks)).unwrap();
+        let event = compile::Event {
+            kind: "push".into(),
+            git_ref: "refs/heads/main".into(),
+            sha: "a".repeat(40),
+            trust: "trusted".into(),
+            repo: "acme/infra".into(),
+            forge_host: "github.com".into(),
+            ..Default::default()
+        };
+        let Ok(compile::Outcome::Run(c)) = compile::compile(&read, &event, &Default::default())
+        else {
+            panic!("not compiled: {tasks}")
+        };
+        assert!(
+            !c.yaml.contains("stop_grace_secs"),
+            "the key is dagron-ci's, not dagron's: {}",
+            c.yaml
+        );
+        let g = dagron_core::dag::DagGraph::from_yaml_with_params(&c.yaml, &c.parameters)
+            .unwrap_or_else(|e| panic!("{e:#}"));
+        let spec = g
+            .task_spec(task)
+            .unwrap_or_else(|| panic!("no task {task}"));
+        spec.env
+            .iter()
+            .find(|e| e.name == "CI_STEP_GRACE_SECS")
+            .map(|e| e.value.clone())
+    };
+    assert_eq!(
+        grace("  - { name: apply, stop_grace_secs: 600, steps: [{ run: infra/ci/apply.sh network }] }", "apply").as_deref(),
+        Some("600")
+    );
+    // No grace at all is a grace too: stop at once.
+    assert_eq!(
+        grace(
+            "  - { name: a, stop_grace_secs: 0, steps: [{ run: x }] }",
+            "a"
+        )
+        .as_deref(),
+        Some("0")
+    );
+    // A job with a command, not steps: its executor reads the same variable.
+    assert_eq!(
+        grace("  - { name: a, stop_grace_secs: 30, command: [x] }", "a").as_deref(),
+        Some("30")
+    );
+    // Longer than the job may run is allowed: the grace begins at the stop.
+    assert_eq!(
+        grace(
+            "  - { name: a, stop_grace_secs: 600, timeout_secs: 60, steps: [{ run: x }] }",
+            "a"
+        )
+        .as_deref(),
+        Some("600")
+    );
+    assert_eq!(grace("  - { name: a, steps: [{ run: x }] }", "a"), None);
+    // A job that runs nothing has nothing to stop: said, not ignored.
+    for kind in ["type: approval", "template: t"] {
+        refused(
+            &with_tasks(&format!("  - {{ name: a, {kind}, stop_grace_secs: 60 }}")),
+            "runs nothing to stop",
+        );
+    }
+    for bad in ["601", "-1", "ten", "1.5"] {
+        refused(
+            &with_tasks(&format!(
+                "  - {{ name: a, stop_grace_secs: {bad}, steps: [{{ run: x }}] }}"
+            )),
+            "stop_grace_secs: must be a whole number of seconds from 0 to 600",
+        );
+    }
+    // And it is still no `env:`'s to set.
+    refused(
+        &with_tasks("  - { name: a, steps: [{ run: x }], env: [{ name: CI_STEP_GRACE_SECS, value: \"600\" }] }"),
+        "CI_ variables are set by dagron-ci",
     );
 }

@@ -13,9 +13,9 @@ flowchart LR
   tr -->|"HTTP — clickhouse"| store[("analytical store")]
   tr -->|"MySQL wire — starrocks · doris · mysql"| store
   tr -->|"Postgres wire — postgres · redshift"| store
-  tr -->|"statement API — snowflake · bigquery · databricks<br/>submit · poll · page · cancel at the deadline"| store
+  tr -->|"statement API — snowflake · bigquery · databricks<br/>submit · poll · page · cancel at the deadline or a stop"| store
   store --> mode{"SQL_MODE"}
-  mode -->|"exec · script"| logged["logged only — nothing on stdout"]
+  mode -->|"exec · script"| logged["logged only, at info — nothing on stdout"]
   mode -->|scalar| stdout["stdout, 1 KiB cap<br/>→ the task's output column"]
   mode -->|rows| art["NDJSON into DAGRON_ARTIFACTS<br/>budget checked per row"]
 ```
@@ -53,7 +53,7 @@ sequenceDiagram
     Note over Step: Budget::admit — over budget means stop reading and write nothing
   end
   alt exec
-    Step-->>Engine: nothing on stdout; outcome logged
+    Step-->>Engine: nothing on stdout; outcome logged at info
   else scalar
     Step-->>Engine: one value on stdout, for a downstream when:
   else rows
@@ -68,14 +68,11 @@ That already works, and the docs say so. Two things it cannot do:
 1. **A bounded result contract** instead of `SELECT *` into an uncapped column.
 2. One image instead of N vendor CLIs baked into N task images.
 
-**What this step is not, yet.** Having a binary here leaves room for a cancel hook
-(`KILL QUERY <query_id>`) and a defer handle, and **neither is built**. On the wire
-and ClickHouse transports nothing captures a query id, so a cancelled run abandons
-the statement exactly as an opaque `command:` would. The [statement
-APIs](#statement-apis-snowflake-bigquery-databricks) do hold a handle, and cancel
-their statement at the step's own deadline, but not when dagron cancels the run.
-This step never prints `dagron::handle=`, so `defer:` on a `dagron-step-sql` task
-would park on nothing — a 40-minute query holds its worker for 40 minutes.
+**What a binary here buys: the cancel.** An opaque `command:` that dagron stops
+abandons its statement, and the store runs it to the end. This step cancels it:
+see [Stopped](#stopped-sigterm). **What it is not, yet: deferred.** It never prints
+`dagron::handle=`, so `defer:` on a `dagron-step-sql` task would park on nothing — a
+40-minute query holds its worker for 40 minutes.
 [`dagron-step-spark`](../dagron-step-spark/) is the deferred one.
 
 ## The output contract is the point
@@ -115,10 +112,149 @@ an exit code nobody can explain.
 
 | `SQL_MODE` | What it writes |
 |---|---|
-| `exec` | **nothing to stdout** — the outcome is logged, and what the log carries differs by transport, so it is not something to gate on. For INSERT / MERGE / DDL |
+| `exec` | **nothing to stdout** — the outcome is logged (at `info`, [below](#logs)), and what the log carries differs by transport, so it is not something to gate on. For INSERT / MERGE / DDL |
 | `scalar` | exactly one row, one column, to stdout — so a downstream `when:` can gate on it. **Both are enforced**: more than one row is refused rather than having its first taken, because without an `ORDER BY` there is no first row. Bounded by `MAX_SCALAR_BYTES` (1 KiB), **not** by `SQL_MAX_BYTES`: this is the one mode that writes to the uncapped `output` column on purpose, so it gets the stricter limit |
 | `rows` | NDJSON into `$DAGRON_ARTIFACTS`. Never stdout |
 | `script` | **nothing to stdout**, like `exec` — but for several statements run in order on one session. Not on ClickHouse; see [Scripts](#scripts) |
+| `export` | a query's rows into `SQL_OUTPUT`, a file or an object, as CSV, JSON lines or Parquet. **Nothing to stdout**, no row budget (the output is a file, not the task's `output` column). Postgres; see [Export](#export) |
+
+### Logs
+
+The step's own lines — what a mode did, a statement API's progress, the drivers'
+— go to **stderr**, and only warnings and errors unless `LOG_LEVEL` or `RUST_LOG`
+asks for more. Stdout is the task's output, and stderr alone would not keep the
+lines out of it: the local executor stores a successful task's stdout, but the
+Docker and Kubernetes executors store both streams, so a `scalar` that logged its
+progress would put it beside its value, and `when:` would compare both. A
+statement that took a second or more is said at `info` too, and so is a
+statement API's read that is retried: sqlx warns of the one unless told
+otherwise, and either would put a line beside the value of a check that met it.
+`LOG_LEVEL=info` has the progress back, where nothing reads the output.
+
+A warning still goes there, on Docker and Kubernetes: a Postgres `WARNING`
+notice (`RAISE WARNING`, `pg_advisory_unlock` of a lock not held), or a DSN
+parameter sqlx does not know (`connect_timeout`). A `scalar` whose value a
+`when:` reads on those executors can set `LOG_LEVEL=error`. A `LOG_LEVEL` the
+step cannot read (`LOG_LEVEL=WARNING`, say) is passed over for the default, and
+a `RUST_LOG` for `LOG_LEVEL`; in a task neither is said on stderr, as a line
+saying so would sit beside the value too.
+
+## Export
+
+`SQL_MODE=export` is the extract half of `extract → clean`: a query's rows land
+where the clean step (`dagron-step-csv`) reads them, written by the same code it
+reads them with (`dagron-files`).
+
+```yaml
+  - name: extract
+    step: sql-export
+    env:
+      - { name: SQL_PASSWORD, value_from: { secret: SHOP_DB_PASSWORD } }
+    with:
+      engine: postgres
+      dsn: postgres://etl@shop-db:5432/shop
+      query: SELECT * FROM orders WHERE updated_at >= date '{{ ds }}' AND updated_at < date '{{ ds }}' + 1 ORDER BY id
+      output: s3://lake/raw/shop/orders/ds={{ ds }}/orders.parquet
+```
+
+`step: sql-export` (or `sql-export@1`) is a step dagron knows: it supplies the
+command and the image (this release's `mancube/dagron-step-sql`, or the
+operator's `DAGRON_STEP_SQL_IMAGE`) and checks `with:` when the workflow is
+saved, synced or run. It takes `engine` (`postgres`), `dsn` (a `postgres://`
+URL with the user, never the password: a DSN that carries one, in any form, or
+whose scheme is another, is refused there, before it is stored; the rest of
+the URL is read when the step connects), `query` and `output` (a path or a URL,
+or `{ url, format, …options }`
+as the clean step's locations are: `{ url: …, null_as: NULL }`); its deadline
+is the task's `timeout_secs`. The password is `SQL_PASSWORD`, from a secret in
+the task's `env:`; the `SQL_` variables `with:` stands for are refused beside
+it. As an ordinary task, the same export is the variables:
+
+```yaml
+  - name: extract
+    docker_image: mancube/dagron-step-sql:0.12
+    command: ["dagron-step-sql"]
+    env:
+      - { name: SQL_ENGINE,    value: postgres }
+      - { name: SQL_DSN,       value: "postgres://etl@shop-db:5432/shop" }
+      - { name: SQL_PASSWORD,  value_from: { secret: SHOP_DB_PASSWORD } }
+      - { name: SQL_MODE,      value: export }
+      - { name: SQL_STATEMENT, value: "SELECT * FROM orders WHERE updated_at >= date '{{ ds }}' AND updated_at < date '{{ ds }}' + 1 ORDER BY id" }
+      - { name: SQL_OUTPUT,    value: "s3://lake/raw/shop/orders/ds={{ ds }}/orders.parquet" }
+```
+
+`{{ ds }}` is spliced into the statement as text, before the step runs. Hold it
+to a date in the workflow, so a value passed with a run (a backfill's) can be
+nothing else; the rule is checked before any task exists:
+
+```yaml
+param_schema:
+  ds: { required: true, pattern: '\d{4}-\d{2}-\d{2}' }
+```
+
+* **Where and as what.** `SQL_OUTPUT` is a path or an `s3://`, `gs://`, `az://` or
+  `file://` URL; its suffix says the format (`.csv`, `.ndjson`/`.jsonl`,
+  `.parquet`, then `.gz`/`.zst`), or `SQL_OUTPUT_FORMAT` does. `SQL_OUTPUT_OPTIONS`
+  is a YAML mapping: `delimiter` for CSV, `row_group_rows` for Parquet, `null_as`
+  for any (below). Its name
+  and format are checked before the store is asked anything, and the output is
+  opened before the query runs: a local path the step cannot write, or an
+  object-store URL it cannot use, fails the step before the COPY starts. An object
+  store's bucket and credentials are first used by the first part uploaded.
+* **Streamed, and whole or not at all.** The rows go from the store to the output a
+  chunk at a time, never all in memory. A local file is written beside its target
+  and renamed into place once the last row is in; an object is a multipart upload
+  completed only then. A query that fails part-way, or a stopped step (SIGTERM, its
+  COPY cancelled on the server), leaves nothing at the output.
+* **Postgres, through `COPY (…) TO STDOUT`.** The server writes every value as
+  text in its own canonical form, so no type needs a driver's support: `490.30`
+  stays `490.30`, a date is `2026-11-18`, a `timestamptz` is `2026-11-18
+  09:30:00+00` (the session is in UTC), a boolean `true`/`false`.
+* **NULL or an empty string: `null_as`.** By default a NULL and an empty string
+  are one empty cell, as everywhere in dagron's cells (null in JSON lines and
+  Parquet). `SQL_OUTPUT_OPTIONS: '{ null_as: NULL }'` (or `'\N'`, any text) keeps
+  them apart:
+
+  | | NULL | empty string | the text `NULL` |
+  |---|---|---|---|
+  | CSV | `NULL` | an empty field (`""` when it is a row's only field) | `"NULL"`, quoted |
+  | JSON lines | `null` | `""` | `"NULL"` |
+  | Parquet | null | `""` in a text column | `NULL` |
+
+  The CSV quotes a value that is the text itself, so a reader that keeps quotes
+  (Postgres's `COPY … FROM … WITH (FORMAT csv, NULL 'NULL')`) reads it back
+  as the text and the bare `NULL` as a NULL. dagron's own CSV reader does not keep
+  quotes: for an export the clean step reads, leave `null_as` unset, or export
+  JSON lines or Parquet, whose null is their own. Unquoted, YAML reads `NULL` as
+  its own null; `null_as: NULL` is taken as the text `NULL`, as meant.
+* **`infinity` has no Parquet date.** A `date` or `timestamp` column holding
+  Postgres's `infinity` or `-infinity` fails a Parquet export, naming the column and
+  the fix: map it in the query (`NULLIF(d, 'infinity')`), or export to CSV or JSON
+  lines, which keep it as text. A float's `NaN` and `Infinity` are exported as they
+  are.
+* **It reads.** The session is read-only, so a statement that writes (`DELETE …
+  RETURNING`, `UPDATE … RETURNING`, a `nextval`) is refused by Postgres. Allowed, it
+  would change the table before the output was published, and lose the rows if it
+  were not. A `;` after the query, and comments after it, are taken off.
+* **No deadline of its own.** `SQL_TIMEOUT_SECS` does not apply to `export`: it runs
+  as long as its rows take. Bound it with the task's `timeout_secs`; a task past it
+  is stopped, and a stop cancels the COPY. A stop before the decision to publish
+  commits nothing; one after it finds the output being committed, and published
+  if the commit succeeds (see [Stopped](#stopped-sigterm)).
+* **Typed at the edge.** The query is described first, and the columns' types type
+  a Parquet output: integers INT64, floats DOUBLE, `date` DATE, `timestamp` and
+  `timestamptz` TIMESTAMP. `numeric` stays its exact text; its scale is the clean
+  step's `decimal(N)` to give. JSON lines write the typed columns as numbers.
+* **The same bytes on a re-run.** With an `ORDER BY`, the same query over the same
+  rows writes the same file, so re-running a day (`{{ ds }}`) is idempotent and a
+  backfill is a re-run with another `ds`.
+* **Other stores unload through their own statement**, as `exec`, which is faster
+  at scale than any client: ClickHouse `INSERT INTO FUNCTION s3(…)`, Snowflake
+  `COPY INTO @stage`, BigQuery `EXPORT DATA`, Redshift `UNLOAD` (Redshift has no
+  `COPY TO STDOUT`). `export` on them is refused, saying so.
+
+Built with the `export` feature (it brings `postgres`, and `dagron-files` with
+object storage, Parquet and compression); the image has it.
 
 ## Scripts
 
@@ -230,7 +366,8 @@ other credential this step takes:
 
 **The deadline cancels.** `SQL_TIMEOUT_SECS` (default 300) covers every call: submit,
 polls and pages. A statement still running when it passes is **cancelled** through
-its API, and so is one whose polls stop being answered. Without the cancel, the
+its API, and so is one whose polls stop being answered, or that is
+[stopped](#stopped-sigterm). Without the cancel, the
 warehouse would go on spending on a statement nobody is waiting for. Snowflake is
 also sent the deadline as its own statement `timeout`, which holds even when the step
 is killed outright. A poll or a page that fails in transit (no connection, `429`,
@@ -254,8 +391,7 @@ integer microseconds (`useInt64Timestamp`). A scalar prints the text as the API 
 it, so write a `when:` against that text, and cast in the statement
 (`SELECT IFF(count(*) > 0, 1, 0)`) when the gate wants a number.
 
-**Not built:** cancelling when dagron cancels the run (the statement then runs out
-its own timeout, which only Snowflake is given); results beyond an API's inline
+**Not built:** results beyond an API's inline
 JSON (Databricks' 25 MiB `INLINE` limit, Arrow and external links); minting a
 Snowflake key-pair JWT, a Google token from a key file, or a Databricks OAuth token.
 
@@ -296,13 +432,55 @@ its `postgres` extension. So it runs `exec` and `script`, and refuses `rows` and
   `PGPORT`, `PGDATABASE`, `PGUSER` on the task, and `SQL_PASSWORD`, which the step
   hands the CLI as `PGPASSWORD`. A script that writes `ATTACH '' AS pg (TYPE postgres)`
   names no host and holds no secret, which is how Freshet renders one.
-* **`SQL_TIMEOUT_SECS` kills it**, which ends the statement and rolls it back.
+* **`SQL_TIMEOUT_SECS` kills it**, which ends the statement and rolls it back. So
+  does a [stop](#stopped-sigterm): the CLI is this step's child, and left behind it
+  would go on writing to the stage and the attached Postgres.
 * **Extensions**: `INSTALL postgres` fetches it on first use. An image that cannot
   reach the network bakes the extensions it needs in.
 
 **Tested against a stand-in CLI** (`tests/duckdb.rs`), which pins stdin, the exit
 status, stderr, stdout kept off the task's output, and the deadline. What DuckDB does
 with Freshet's SQL is shown by the move rehearsal, against a real DuckDB and Postgres.
+
+## Stopped (SIGTERM)
+
+dagron cancels a run by sending its task SIGTERM and, once the grace has passed
+(`CI_STEP_GRACE_SECS`, 10 s by default), SIGKILL. A process that died of the SIGTERM
+would leave its statement running, and the warehouse charging for it. So the step
+catches SIGTERM (and SIGINT), sends a cancel for what it is running, and exits
+`128 + signal`, 143 for SIGTERM, with `stopped by SIGTERM: …` saying what became of
+the statement. Every cancel is sent at once and bounded at 5 s, inside the default
+grace. A second signal exits at once.
+
+| Transport | What a stop cancels, and by what |
+|---|---|
+| statement APIs | the statement, through its API, by the handle the submit returned. A stop during the submit waits for its answer, since only that names the statement |
+| `postgres` | the statement, by `pg_cancel_backend` on a second connection, for the backend whose `application_name` is the step's own (`dagron-step-sql/<pid>-<nanos>-<n>`). Never by a pid read earlier: behind a transaction-pooling proxy that pid can be another client's by then. A DSN that sets its own `application_name` is not cancelled, and the stop says so |
+| `redshift` | the statement, by `pg_cancel_backend(<pid>)`, the pid read on connecting. Redshift's `pg_stat_activity` has no `application_name`, and a pooler in front of it is rare |
+| `clickhouse` | the query, by `KILL QUERY WHERE query_id = …`: the step names each query (`query_id`, or the DSN's own) |
+| `duckdb` | the CLI, killed, and with it the transaction its script had open |
+| `starrocks`, `doris`, `mysql` | **nothing.** A connection id has a pid's hazard behind a multiplexing proxy (ProxySQL). The step still stops at once, and says the statement may still be running |
+
+A statement that fails because the cancel reached it reports the stop, with the
+store's own words for it after. `parity` stops both sides the same way.
+
+An `export` decides whether to publish its output on the thread that then commits
+it, just before it does. A stop before that decision leaves nothing at the output
+(exit 143). A stop after it finds the output being committed, and is not let undo
+it: a commit cannot be half undone, and what it publishes is whole. If the commit
+succeeds, the output is published and the step exits `0`. If it fails, the failure
+is reported as the stop (exit 143) that has come: a local output is then not
+published, but an object store may have completed the upload and lost only its
+answer, so after a failed commit to `s3://`, `gs://` or `az://`, check the
+destination before relying on its absence. After a
+successful commit the step checks for a stop once more, and warns of one recorded
+by then (`stopped as the output was published`); one that comes after that check
+finds a step that has finished.
+
+Shown against the stand-ins (`tests/statement_api.rs`, `tests/http_stop.rs`,
+`tests/duckdb.rs`) and a live Postgres (`tests/wire_stop.rs`, in CI): the backend
+stops at once rather than sleeping out a `pg_sleep(30)`. Redshift's cancel, and each
+statement API's answer to its cancel, are not yet run against the services.
 
 ## Parity: `dagron-step-sql parity`
 
@@ -375,9 +553,38 @@ exact tie at the last place differently.
 With `$DAGRON_ARTIFACTS` set, `parity.json` records both sides' numbers, every column
 and how it was compared, whatever the verdict.
 
+**A difference is narrowed to its rows.** Once a partition is shown different, each
+side's rows are bucketed by their hash (4096 buckets, by `MOD`), and the buckets whose
+count or checksum differ are the ones holding a row that does. Their hashes are listed
+on both sides and compared, which names exactly the rows one side has and the other
+does not, duplicates counted. Up to `PARITY_NARROW_ROWS` (default 10; `0` turns it
+off) of them per side are read back, each column as the store prints it:
+
+```text
+parity: nar_s.events and nar_t.events are not shown equal: both have 50000 row(s), but their checksums differ (…).
+parity: narrowed to 4 of 4096 bucket(s): 2 row(s) on the source only, 2 on the target only
+  source only: {"amount":"1165.50","dt":"2026-06-20","note":"n777","user_id":"777"}
+  source only: {"amount":"1851.00","dt":"2026-06-20","note":"n1234","user_id":"1234"}
+  target only: {"amount":"9.99","dt":"2026-06-20","note":"n777","user_id":"777"}
+  target only: {"amount":"63.00","dt":"2026-06-20","note":"n42","user_id":"42"}
+```
+
+A changed row is one of each (`777`, old and new); a deleted one is on the source only
+(`1234`); a duplicate is one copy more on the target (`42`). `parity.json` gets the same
+as `narrowed`. It costs three more reads of the partition per side, made only once it
+is already shown different, and it never changes the verdict. When the differing
+buckets hold more than 100,000 rows on a side, it stops at the buckets and says how
+many rows they hold.
+
+**The rows shown are the warehouse's own values**, every column of them, in the task's
+log and in `parity.json`. Without narrowing, parity writes only counts and checksums.
+Where the task's logs and artifacts are readable by people the tables are not (or kept
+longer than they are), set `PARITY_NARROW_ROWS=0`: nothing is narrowed, and the log
+and `parity.json` keep only the counts, checksums and columns, no value.
+
 **Executed against Postgres** (`tests/parity.rs`: a faithful copy equal; a dropped, a
-duplicated and a changed row caught; NULL against the empty string; reordered and
-widened columns; a missing column; a refused type). CI runs it against the Postgres
+duplicated and a changed row caught, and each narrowed to that row; NULL against the
+empty string; reordered and widened columns; a missing column; a refused type). CI runs it against the Postgres
 `scripts/ci-test.sh` starts. Redshift, Snowflake, BigQuery and Databricks get the same
 canonical forms in their own SQL, pinned by unit tests and written from each vendor's
 documented functions, and not yet run against those services.
@@ -387,19 +594,22 @@ documented functions, and not yet run against those services.
 | Variable | Meaning |
 |---|---|
 | `SQL_ENGINE` | which store (table above) — **required** |
-| `SQL_DSN` | how to reach it — **required** |
+| `SQL_DSN` | how to reach it — **required**. Never a password, in its userinfo or as `password=` in its query: refused. A Postgres Unix socket is `postgresql://user@/db?host=/var/run/postgresql` (or `user=` in the query) |
 | `SQL_STATEMENT` / `SQL_STATEMENT_FILE` | the one statement to run — in `script` mode, the script |
-| `SQL_MODE` | `exec` · `scalar` · `rows` · `script` |
-| `SQL_USER` | username, when the DSN does not carry one. Not used by the statement APIs, which authenticate by token alone |
+| `SQL_MODE` | `exec` · `scalar` · `rows` · `script` · `export` |
+| `SQL_USER` | username for ClickHouse over HTTP, when the DSN does not carry one. The wire transports (Postgres, MySQL) and `export` take the user from the DSN; the statement APIs authenticate by token alone |
 | `SQL_PASSWORD` | the credential — for the statement APIs, the bearer token. **Always pass via `value_from: { secret: … }`** |
 | `SQL_TOKEN_TYPE` | Snowflake only: `programmatic_access_token` (default), `oauth` or `keypair_jwt` |
 | `GCE_METADATA_HOST` | BigQuery only, with no `SQL_PASSWORD`: where the metadata server is (default `metadata.google.internal`) |
 | `SQL_MAX_ROWS` | row budget, refused before anything is written (default `10000`) |
 | `SQL_MAX_BYTES` | byte budget, same (default `8 MiB`) |
-| `SQL_TIMEOUT_SECS` | statement deadline (default `300`). On the statement APIs it covers every call, and a statement still running at it is cancelled |
+| `SQL_TIMEOUT_SECS` | statement deadline (default `300`). On the statement APIs it covers every call, and a statement still running at it is cancelled. Not applied to `export`, which the task's `timeout_secs` bounds |
 | `SQL_OUTPUT_NAME` | artifact filename in `rows` mode (default `result.ndjson`) |
+| `SQL_OUTPUT` | `export` only: where the rows land, a path or an object-store URL — **required** in that mode |
+| `SQL_OUTPUT_FORMAT`, `SQL_OUTPUT_OPTIONS` | `export` only: the format when the suffix does not say it (`csv`, `ndjson`, `parquet`), and its options as YAML (`{ delimiter: ";" }`, `{ row_group_rows: 50000 }`, `{ null_as: NULL }`, the text a NULL is written as, which keeps it apart from an empty string) |
 | `SQL_DUCKDB` | DuckDB only: the CLI to run (default `duckdb` on `PATH`) |
-| `PARITY_SOURCE_…`, `PARITY_TARGET_…`, `PARITY_FLOAT_DIGITS` | `parity` only: [see above](#parity-dagron-step-sql-parity) |
+| `PARITY_SOURCE_…`, `PARITY_TARGET_…`, `PARITY_FLOAT_DIGITS`, `PARITY_NARROW_ROWS` | `parity` only: [see above](#parity-dagron-step-sql-parity) |
+| `LOG_LEVEL` / `RUST_LOG` | how much the step logs, to stderr (default `warn`; `error` for a `scalar` a `when:` reads on Docker or Kubernetes: [Logs](#logs)) |
 
 **A credential inline in the DSN is refused, not warned about.** The engine's
 redactor masks task env vars by *name*, so a password inside `SQL_DSN` would be
@@ -408,6 +618,7 @@ logged in full — the refusal points at `SQL_PASSWORD`, which is masked.
 ## Features
 
 `mysql` and `postgres` are **not** default features (each also enables `sqlx/any`).
+Nor is `export` (`SQL_MODE=export`), which brings `postgres` and `dagron-files`.
 The default build carries the HTTP transports only (ClickHouse and the three
 statement APIs, which need no driver beyond the HTTP client); the published image is
 built with both. CI lints and tests both worlds.

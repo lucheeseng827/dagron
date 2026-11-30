@@ -1,0 +1,7 @@
+id: int
+email: text
+full_name: text
+amount: decimal(2)
+country: text
+signup_date: date
+status: text

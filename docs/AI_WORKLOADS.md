@@ -35,6 +35,7 @@ Injected into every task's environment at dispatch:
 | Variable | When | Meaning |
 |---|---|---|
 | `DAGRON_RUN_ID` / `DAGRON_TASK` / `DAGRON_TASK_ID` | always | The task's identity — what the checkpoint report route needs. |
+| `DAGRON_TASK_TIMEOUT_SECS` | always, from the engine's own executors | The wall clock the task is held to and killed at: its `timeout_secs`, or the engine's default (25 s) where it names none, under `DAGRON_MAX_TASK_TIMEOUT_SECS`. A task can plan its work to it; `dagron-step-mcp` warns as it starts where it is shorter than its own deadline. A kill on the default clock says so in the task's failure. A model call routinely outlasts 25 s: give such a task a `timeout_secs`. |
 | `DAGRON_ARTIFACTS` | artifact store on (`DAGRON_ARTIFACT_DIR`) | The run's shared artifact dir (pass files between tasks). |
 | `DAGRON_CHECKPOINT_DIR` | artifact store on | Per-task checkpoint dir under the run's artifacts. |
 | `DAGRON_ARTIFACTS_URL` | cloud store on (`DAGRON_ARTIFACT_URL`) | The run's cloud location (`s3://…/<run>`) — reach it with your own tooling. |

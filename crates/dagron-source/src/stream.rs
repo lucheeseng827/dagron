@@ -448,9 +448,9 @@ impl ShardedStreamSource {
     /// reconcile children with what we actually hold.
     async fn upkeep(&mut self) -> Result<()> {
         let now = std::time::Instant::now();
-        let scan_due = self.last_scan.map_or(true, |t| now.duration_since(t) >= PARTITION_SCAN_EVERY);
+        let scan_due = self.last_scan.is_none_or(|t| now.duration_since(t) >= PARTITION_SCAN_EVERY);
         let renew_due =
-            self.last_renew.map_or(true, |t| now.duration_since(t) >= PARTITION_RENEW_EVERY);
+            self.last_renew.is_none_or(|t| now.duration_since(t) >= PARTITION_RENEW_EVERY);
         if !scan_due && !renew_due {
             return Ok(());
         }
@@ -606,8 +606,8 @@ mod tests {
         std::env::temp_dir().join(format!("m54-stream-{}-{name}", uuid::Uuid::new_v4()))
     }
 
-    fn drain_cfg(path: &PathBuf) -> StreamConfig {
-        let mut cfg = StreamConfig::new(path.clone());
+    fn drain_cfg(path: &std::path::Path) -> StreamConfig {
+        let mut cfg = StreamConfig::new(path.to_path_buf());
         cfg.follow = false;
         cfg.poll_interval = Duration::from_millis(10);
         cfg

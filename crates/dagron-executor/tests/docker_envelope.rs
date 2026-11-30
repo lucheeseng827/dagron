@@ -434,19 +434,18 @@ async fn a_task_that_must_not_be_root_is_refused_an_image_that_is() {
         return;
     }
     let exec = DockerExecutor::connect(BASE).await.unwrap();
-    let non_root = Some(IsolationSpec {
+    let non_root = IsolationSpec {
         run_as_non_root: Some(true),
         ..Default::default()
-    });
+    };
 
     let id = a_task_id();
     let mut ctx = task("id -u", &id);
-    ctx.isolation = non_root.clone();
+    ctx.isolation = Some(non_root.clone());
     let err = exec
         .execute(&ctx)
         .await
-        .err()
-        .expect("alpine runs as root")
+        .expect_err("alpine runs as root")
         .to_string();
     assert!(
         err.contains("isolation.run_as_non_root")
@@ -466,7 +465,7 @@ async fn a_task_that_must_not_be_root_is_refused_an_image_that_is() {
     ctx.docker_image = None;
     ctx.isolation = Some(IsolationSpec {
         run_as_user: Some(1234),
-        ..non_root.unwrap()
+        ..non_root
     });
     let out = exec.execute(&ctx).await.unwrap();
     assert_eq!(out.output.trim(), "1234");

@@ -225,11 +225,6 @@ async fn send(
     }
 }
 
-fn internal(err: sqlx::Error) -> StatusCode {
-    tracing::error!(error = ?err, "db query failed");
-    StatusCode::INTERNAL_SERVER_ERROR
-}
-
 fn internal_msg(err: sqlx::Error) -> (StatusCode, String) {
     tracing::error!(error = ?err, "db query failed");
     (StatusCode::INTERNAL_SERVER_ERROR, "internal error".to_string())

@@ -28,6 +28,36 @@ const WORKSPACE_VOLUME: &str = "workspace";
 const TOOLS_VOLUME: &str = "dagron-tools";
 const ACTIONS_VOLUME: &str = "dagron-actions";
 
+/// A task that asks for tools (`workspace.tools`: a `step: connector`'s
+/// adapter, Node.js for an action) where no image installs them: refused,
+/// rather than started to fail at a program that is not there.
+pub fn tools_need_an_installer(ws: &WorkspaceSpec, ci_exec_image: Option<&str>) -> Result<(), String> {
+    if ws.tools.is_empty() || ci_exec_image.is_some() {
+        return Ok(());
+    }
+    Err(format!(
+        "this task asks for {} (workspace.tools), which the init container from {ENV_CI_EXEC_IMAGE} installs at \
+         {TOOLS_DIR}, and this engine names none: set it to the dagron-ci-exec image of this release",
+        ws.tools.join(", ")
+    ))
+}
+
+/// A task whose program is a tool dagron installs into a task's container
+/// (`/dagron/bin/…`: a `step: connector` task's adapter) where it is not on
+/// this host: what the local executor, which installs nothing, says rather
+/// than start it to fail at "no such file".
+pub fn installed_tool_missing_here(command: &[String]) -> Option<String> {
+    let program = command.first()?;
+    if !program.starts_with(&format!("{TOOLS_DIR}/")) || std::path::Path::new(program).exists() {
+        return None;
+    }
+    Some(format!(
+        "this task runs {program}, a tool dagron installs into a task's container from {ENV_CI_EXEC_IMAGE} \
+         (workspace.tools), which the Docker and Kubernetes executors do; this executor runs tasks as \
+         processes of its own and installs none"
+    ))
+}
+
 /// What the init container runs, after its image's entrypoint: the step
 /// runner into [`TOOLS_DIR`], and with it each tool the workspace asks for
 /// (`--with node`).

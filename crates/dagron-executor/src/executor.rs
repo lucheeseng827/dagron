@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::time::{timeout, Duration};
+use tokio::time::Duration;
 
 // ── Shared types ─────────────────────────────────────────────────────────────
 
@@ -1240,6 +1240,17 @@ pub struct ExecContext {
 }
 
 impl ExecContext {
+    /// The task's variables and its services': what a redactor of the
+    /// attempt's output masks. A service's secret, and a variable of a
+    /// service's that a sensitive name marks, are masked as the task's are.
+    pub fn masked_env(&self) -> Vec<dagron_core::dag::EnvVar> {
+        self.env
+            .iter()
+            .chain(self.services.iter().flat_map(|s| s.env.iter()))
+            .cloned()
+            .collect()
+    }
+
     /// Build a minimal context (no env / resources / service account) — used by
     /// tests and the internal no-op fallback path.
     pub fn new(command: Vec<String>, timeout_secs: Option<u64>, docker_image: Option<String>) -> Self {
@@ -1287,6 +1298,13 @@ pub const ENV_STEP_GRACE: &str = "CI_STEP_GRACE_SECS";
 pub const DEFAULT_STOP_GRACE_SECS: u64 = 10;
 /// The longest grace a task may name, as `dagron-ci-exec` has it.
 pub const MAX_STOP_GRACE_SECS: u64 = 600;
+/// How long past a stopped task's grace its stop is waited for before it is
+/// said not to be confirmed: a local process killed and not yet reaped, a
+/// container the daemon has not said is gone, a pod still `Terminating`.
+/// Each backend bounds its own wait by it, and the worker's bound is a
+/// little past it (`worker::stop_cap`). A stop that is not confirmed in it
+/// still ends the task: `cancelled`, said to be unconfirmed.
+pub const STOP_CONFIRM_SECS: u64 = 15;
 
 // ── Executor trait ────────────────────────────────────────────────────────────
 
@@ -1789,6 +1807,9 @@ impl Executor for LocalExecutor {
         if let Some(why) = dagron_core::service::not_run_locally(&ctx.services) {
             anyhow::bail!(why);
         }
+        if let Some(why) = crate::workspace::installed_tool_missing_here(&ctx.command) {
+            anyhow::bail!(why);
+        }
         // A workspace task starts in a directory made for this attempt, unless
         // the operator chose the directory every task starts in.
         let scratch = match (&ctx.workspace, &self.workdir) {
@@ -1863,21 +1884,21 @@ impl Executor for LocalExecutor {
             });
         }
         // Stream line-by-line when a live-log sink is wired (#17); otherwise use
-        // the byte-exact buffered path (unchanged behaviour).
-        let run = async {
-            match &ctx.log_sink {
-                Some(sink) => {
-                    run_command_streaming(&ctx.command, ctx.timeout_secs, &env, cwd, sink).await
-                }
-                None => run_command_in(&ctx.command, ctx.timeout_secs, &env, cwd).await,
-            }
+        // the byte-exact buffered path (unchanged behaviour). Either hears the
+        // stop: the claim is gone, and the task's process group is told, given
+        // the task's grace, killed, and reaped before this returns
+        // ([`ClaimLost`]), or said not to have been seen to go
+        // ([`ClaimLost::unseen`]). Its directory goes below, as on every other
+        // path.
+        let ending = Ending {
+            stop: &ctx.stop,
+            grace: Duration::from_secs(ctx.stop_grace_secs()),
         };
-        let ran = tokio::select! {
-            ran = run => ran,
-            // The claim is gone. Dropping the run ends the child
-            // (`kill_on_drop`), which is all of this attempt there is; its
-            // directory goes below, as on every other path.
-            _ = ctx.stop.requested() => Err(anyhow::Error::new(ClaimLost)),
+        let ran = match &ctx.log_sink {
+            Some(sink) => {
+                run_command_streaming(&ctx.command, ctx.timeout_secs, &env, cwd, sink, ending).await
+            }
+            None => run_command_until(&ctx.command, ctx.timeout_secs, &env, cwd, ending).await,
         };
         if let Some(scratch) = scratch {
             scratch.remove().await;
@@ -2009,22 +2030,146 @@ fn build_command(
 /// (inside the 30 s lease) and is clamped by [`effective_timeout_secs`].
 /// `env` is layered on top of the inherited environment — or replaces it, where
 /// the pool isolates ([`crate::pool`]).
-/// `kill_on_drop` ensures the child is reaped if the future is dropped.
+/// The child leads a process group of its own, and at its timeout the group
+/// is stopped as a stopped task's is ([`Ending`]), with
+/// [`DEFAULT_STOP_GRACE_SECS`], and reaped before the [`TimeoutError`] is
+/// returned. Dropping the future kills the group, unreaped.
 pub async fn run_command(
     command: &[String],
     timeout_secs: Option<u64>,
     env: &[dagron_core::dag::EnvVar],
 ) -> Result<(i32, String)> {
-    run_command_in(command, timeout_secs, env, None).await
+    let never = Stop::default();
+    let ending = Ending {
+        stop: &never,
+        grace: Duration::from_secs(DEFAULT_STOP_GRACE_SECS),
+    };
+    run_command_until(command, timeout_secs, env, None, ending).await
 }
 
-/// [`run_command`] in the directory `cwd`; the engine's own when `None`.
-async fn run_command_in(
+/// How a local task's process is ended when it does not end by itself: at
+/// its timeout, or when `stop` is asked. Either way its process group is sent
+/// SIGTERM, given `grace`, sent SIGKILL, and its process reaped
+/// ([`crate::local_child`]): a timeout is said once that is done, and a stop
+/// as [`ClaimLost`], or as [`ClaimLost::unseen`] where the process was not
+/// seen to go.
+#[derive(Clone, Copy)]
+pub(crate) struct Ending<'a> {
+    pub(crate) stop: &'a Stop,
+    pub(crate) grace: Duration,
+}
+
+/// Why a local task's process was ended before it ended by itself.
+enum Cut {
+    TimedOut,
+    Stopped,
+    /// Its streams or its process could not be read or waited for.
+    Failed(anyhow::Error),
+}
+
+/// How long a local task that timed out, or whose streams failed, and whose
+/// process a stop could not see go, is held back before its end is said:
+/// while it is held, the task reads running, which it may well be, its lease
+/// is renewed, and a cancel ends it as any stop. Said within it, once the
+/// process is seen gone, the end is the task's as ever, and tried again as
+/// its policy says. Said at it, the end carries [`EndUnconfirmed`], and is
+/// not tried again: a retry would run beside a process nobody saw go.
+const UNCONFIRMED_HOLD: Duration = Duration::from_secs(300);
+
+/// Beside a timeout or a failure of a local task whose process was not seen
+/// to go within [`UNCONFIRMED_HOLD`]: the task is not tried again, since its
+/// next attempt could run beside what is left of this one.
+#[derive(Debug)]
+pub struct EndUnconfirmed(pub String);
+
+impl std::fmt::Display for EndUnconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "its process was not seen to stop ({}), so it is not tried again", self.0)
+    }
+}
+
+/// Wait for `child` to end by itself, having read all of `read` (its
+/// streams), unless its timeout or a stop comes first: then end it as
+/// `ending` says, and say why it was ended.
+async fn supervise<T>(
+    mut child: crate::local_child::TaskChild,
+    read: impl std::future::Future<Output = Result<T>>,
+    secs: u64,
+    ending: Ending<'_>,
+) -> Result<(std::process::ExitStatus, T)> {
+    let cut = tokio::select! {
+        ran = async {
+            let read = read.await?;
+            let status = child.wait().await?;
+            Ok::<_, anyhow::Error>((status, read))
+        } => match ran {
+            Ok(ran) => return Ok(ran),
+            Err(e) => Cut::Failed(e),
+        },
+        _ = tokio::time::sleep(Duration::from_secs(secs)) => Cut::TimedOut,
+        _ = ending.stop.requested() => Cut::Stopped,
+    };
+    // A process whose streams failed is told nothing first: it is killed.
+    let grace = match cut {
+        Cut::Failed(_) => Duration::ZERO,
+        Cut::TimedOut | Cut::Stopped => ending.grace,
+    };
+    let mut stopped = child.stop(grace).await;
+    // A timeout or a failure is not said while the process may still run:
+    // it is held back until the process is seen gone, a stop is asked, or
+    // the hold is out. A stop is bounded by the worker, which says it was
+    // not confirmed.
+    if let (Err(why), Cut::TimedOut | Cut::Failed(_)) = (&stopped, &cut) {
+        tracing::warn!(
+            pid = child.pid(), %why,
+            "the task's process was not seen to stop: its end is held back until it is"
+        );
+        let hold = child.hold(UNCONFIRMED_HOLD);
+        let why = why.clone();
+        tokio::select! {
+            seen = child.reaped_within(hold) => {
+                if seen {
+                    stopped = Ok(());
+                }
+            }
+            _ = ending.stop.requested() => {
+                child.reap_in_background();
+                return Err(ClaimLost::unseen(why));
+            }
+        }
+    }
+    if let Err(why) = &stopped {
+        tracing::warn!(
+            pid = child.pid(), %why,
+            "the task's process was told to stop and was not seen to go; it is waited for in \
+             the background"
+        );
+        child.reap_in_background();
+    }
+    match (cut, stopped) {
+        (Cut::TimedOut, Ok(())) => Err(anyhow::Error::new(TimeoutError { secs })),
+        (Cut::TimedOut, Err(why)) => {
+            Err(anyhow::Error::new(TimeoutError { secs }).context(EndUnconfirmed(why)))
+        }
+        (Cut::Failed(e), Ok(())) => Err(e),
+        (Cut::Failed(e), Err(why)) => Err(e.context(EndUnconfirmed(why))),
+        (Cut::Stopped, Ok(())) => Err(anyhow::Error::new(ClaimLost)),
+        (Cut::Stopped, Err(why)) => Err(ClaimLost::unseen(why)),
+    }
+}
+
+/// [`run_command`] in the directory `cwd` (the engine's own when `None`),
+/// ended as `ending` says.
+async fn run_command_until(
     command: &[String],
     timeout_secs: Option<u64>,
     env: &[dagron_core::dag::EnvVar],
     cwd: Option<&std::path::Path>,
+    ending: Ending<'_>,
 ) -> Result<(i32, String)> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+
     if command.is_empty() {
         bail!("empty command");
     }
@@ -2033,14 +2178,22 @@ async fn run_command_in(
         bail!("timeout_secs must be >= 1 when provided");
     }
     let mut cmd = build_command(command, env, cwd)?;
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = crate::local_child::spawn(cmd)?;
+    let mut out = child.child_mut().stdout.take().expect("piped stdout");
+    let mut err = child.child_mut().stderr.take().expect("piped stderr");
+    // Both read to their end at once, as `output()` reads them, so that
+    // neither fills while the other is read.
+    let read = async {
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        tokio::try_join!(out.read_to_end(&mut stdout), err.read_to_end(&mut stderr))?;
+        Ok((stdout, stderr))
+    };
+    let (status, (stdout, stderr)) = supervise(child, read, secs, ending).await?;
 
-    let output = timeout(Duration::from_secs(secs), cmd.output())
-        .await
-        .map_err(|_| anyhow::Error::new(TimeoutError { secs }))??;
-
-    let exit_code = output.status.code().unwrap_or(-1);
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let exit_code = status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr).into_owned();
     // A task's stderr is part of its output, and nothing wrong with the
     // engine: noted in the engine's own log only at `debug`, where a task that
     // succeeded drew a warning before. Sensitive env values are masked out of
@@ -2126,6 +2279,7 @@ async fn run_command_streaming(
     env: &[dagron_core::dag::EnvVar],
     cwd: Option<&std::path::Path>,
     sink: &LogSink,
+    ending: Ending<'_>,
 ) -> Result<(i32, String)> {
     use std::process::Stdio;
 
@@ -2139,9 +2293,9 @@ async fn run_command_streaming(
     let mut cmd = build_command(command, env, cwd)?;
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-    let mut child = cmd.spawn()?;
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
+    let mut child = crate::local_child::spawn(cmd)?;
+    let stdout = child.child_mut().stdout.take().expect("piped stdout");
+    let stderr = child.child_mut().stderr.take().expect("piped stderr");
 
     // Both streams go to the live log in arrival order; `output` stays stdout.
     // `log` and the sink take each line in the one order, under `log`'s lock,
@@ -2154,9 +2308,9 @@ async fn run_command_streaming(
         log.push_str(&chunk);
         sink.append(&chunk);
     };
-    let combined = async {
-        // Read both pipes concurrently so neither backpressures the child into
-        // a deadlock.
+    // Read both pipes concurrently so neither backpressures the child into
+    // a deadlock.
+    let read = async {
         let stdout_fut = async {
             let mut lines = BufReader::new(stdout).lines();
             let mut acc = String::new();
@@ -2177,14 +2331,16 @@ async fn run_command_streaming(
             }
             Ok::<String, anyhow::Error>(acc)
         };
-        let (out, err) = tokio::try_join!(stdout_fut, stderr_fut)?;
-        let status = child.wait().await?;
-        Ok::<_, anyhow::Error>((status, out, err))
+        tokio::try_join!(stdout_fut, stderr_fut)
     };
 
-    let finished = timeout(Duration::from_secs(secs), combined).await;
-    sink.seal(&log.lock().expect("log lock"));
-    let (status, stdout_s, stderr_s) = finished.map_err(|_| anyhow::Error::new(TimeoutError { secs }))??;
+    let finished = supervise(child, read, secs, ending).await;
+    // A stopped attempt's log is not sealed here: its claim is gone, and the
+    // worker says how it ended.
+    if !matches!(&finished, Err(e) if e.is::<ClaimLost>()) {
+        sink.seal(&log.lock().expect("log lock"));
+    }
+    let (status, (stdout_s, stderr_s)) = finished?;
 
     // At `debug`, as above: the lines themselves are already in the task's log.
     if !stderr_s.is_empty() && tracing::enabled!(tracing::Level::DEBUG) {
@@ -2237,6 +2393,29 @@ mod timeout_ceiling_tests {
 mod tests {
     use super::*;
     use tokio::sync::mpsc;
+
+    /// A service's secret is masked in what the attempt says, as the task's
+    /// own are: the worker's redactor is built from [`ExecContext::masked_env`].
+    #[test]
+    fn a_service_s_secret_is_masked_with_the_task_s() {
+        use dagron_core::dag::{EnvVar, SecretRef};
+        let mut ctx = ExecContext::new(vec!["true".into()], None, None);
+        let mut pg: dagron_core::service::ServiceSpec =
+            serde_json::from_value(serde_json::json!({ "name": "pg", "image": "postgres:16" }))
+                .unwrap();
+        pg.env = vec![EnvVar {
+            name: "DB_PW".into(),
+            value: "pg-plaintext-value".into(),
+            value_from: Some(SecretRef {
+                secret: "db-pw".into(),
+                optional: false,
+            }),
+        }];
+        ctx.services = vec![pg];
+        let redactor = crate::redact::Redactor::from_task_env(&ctx.masked_env());
+        let said = redactor.redact("service pg said: auth pg-plaintext-value refused");
+        assert!(!said.contains("pg-plaintext-value"), "{said}");
+    }
 
     fn ident() -> TaskIdentity {
         TaskIdentity {
@@ -2480,6 +2659,17 @@ mod tests {
         assert!(!std::path::Path::new(again).exists());
     }
 
+    /// A task whose program is a tool dagron installs into a task's container
+    /// (a `step: connector` task's adapter) is refused here, where none is
+    /// installed, saying where it runs; not started to fail at "no such file".
+    #[tokio::test]
+    async fn a_task_running_an_installed_tool_is_refused_where_none_is_installed() {
+        let ctx = ExecContext::new(vec!["/dagron/bin/dagron-step-connector-not-here".into()], Some(10), None);
+        let e = LocalExecutor::default().execute(&ctx).await.unwrap_err().to_string();
+        assert!(e.contains("/dagron/bin/dagron-step-connector-not-here") && e.contains("DAGRON_CI_EXEC_IMAGE"), "{e}");
+        assert!(crate::workspace::installed_tool_missing_here(&["sh".into(), "-c".into(), "true".into()]).is_none());
+    }
+
     /// Where the operator set the directory every task starts in, a task works
     /// there, workspace or not, and the directory is the operator's to keep.
     #[cfg(unix)]
@@ -2602,6 +2792,210 @@ mod tests {
         };
         let err = LocalExecutor::default().execute(&ctx).await.expect_err("must time out");
         assert!(err.is::<TimeoutError>(), "streaming timeout must be a TimeoutError, got: {err}");
+    }
+
+    /// What a test's command is run with where nothing stops it.
+    fn never_stopped() -> Ending<'static> {
+        static NEVER: std::sync::OnceLock<Stop> = std::sync::OnceLock::new();
+        Ending {
+            stop: NEVER.get_or_init(Stop::default),
+            grace: Duration::from_secs(DEFAULT_STOP_GRACE_SECS),
+        }
+    }
+
+    /// A local task told to stop that ignores SIGTERM is killed once its
+    /// grace is out, and its process is reaped before the execution
+    /// returns: nothing is left of it in the process table, not even a
+    /// zombie, when the worker says the work is gone. On both paths.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_stopped_local_task_is_reaped_before_its_execution_returns() {
+        for streamed in [false, true] {
+            let pid_file =
+                std::env::temp_dir().join(format!("m54-reap-{}.pid", uuid::Uuid::new_v4()));
+            let mut ctx = ExecContext::new(
+                vec![
+                    "sh".into(),
+                    "-c".into(),
+                    format!("trap '' TERM; echo $$ > {}; while :; do sleep 1; done", pid_file.display()),
+                ],
+                Some(600),
+                None,
+            );
+            ctx.env.push(dagron_core::dag::EnvVar {
+                name: ENV_STEP_GRACE.into(),
+                value: "2".into(),
+                value_from: None,
+            });
+            let (tx, _rx) = mpsc::unbounded_channel::<LogChunk>();
+            if streamed {
+                ctx.log_sink =
+                    Some(LogSink::new(tx, "t".into(), 1, crate::redact::Redactor::default()));
+            }
+            let stop = ctx.stop.clone();
+            let run = tokio::spawn(async move { LocalExecutor::default().execute(&ctx).await });
+            let pid = loop {
+                if let Some(pid) = std::fs::read_to_string(&pid_file)
+                    .ok()
+                    .and_then(|p| p.trim().parse::<u32>().ok())
+                {
+                    break pid;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            let _ = std::fs::remove_file(&pid_file);
+            let listed = || std::path::Path::new(&format!("/proc/{pid}")).exists();
+            assert!(listed(), "the task runs");
+
+            let asked = std::time::Instant::now();
+            stop.request();
+            let err = tokio::time::timeout(Duration::from_secs(30), run)
+                .await
+                .expect("the stop is bounded")
+                .unwrap()
+                .expect_err("a stopped task has no result of its own");
+            let took = asked.elapsed();
+            assert!(
+                err.is::<ClaimLost>() && !err.is::<TeardownUnseen>(),
+                "seen to stop: {err:#}"
+            );
+            assert!(took >= Duration::from_secs(2), "it was given its grace: {took:?}");
+            assert!(
+                !listed(),
+                "reaped before the execution returned (streamed: {streamed}): {:?}",
+                std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            );
+        }
+    }
+
+    /// A timeout ends the task as a stop does: told, then killed, and reaped
+    /// before the error is returned.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_timed_out_local_task_is_reaped_before_its_error_is_returned() {
+        let pid_file = std::env::temp_dir().join(format!("m54-tmo-{}.pid", uuid::Uuid::new_v4()));
+        let mut ctx = ExecContext::new(
+            vec![
+                "sh".into(),
+                "-c".into(),
+                // And one it leaves running in its group, which ignores TERM too.
+                format!(
+                    "trap '' TERM; sleep 300 >/dev/null 2>&1 & echo \"$$ $!\" > {}; while :; do sleep 1; done",
+                    pid_file.display()
+                ),
+            ],
+            Some(1),
+            None,
+        );
+        ctx.env.push(dagron_core::dag::EnvVar {
+            name: ENV_STEP_GRACE.into(),
+            value: "1".into(),
+            value_from: None,
+        });
+        let err = LocalExecutor::default().execute(&ctx).await.expect_err("must time out");
+        assert!(err.is::<TimeoutError>(), "{err:#}");
+        let said = std::fs::read_to_string(&pid_file).unwrap();
+        let _ = std::fs::remove_file(&pid_file);
+        let (pid, left) = said.trim().split_once(' ').unwrap();
+        let (pid, left): (u32, u32) = (pid.parse().unwrap(), left.parse().unwrap());
+        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists(), "reaped");
+        // What it left in its group is killed with it. Not this process's
+        // child, so whoever adopted it reaps it: gone, or a zombie.
+        let running = || {
+            std::fs::read_to_string(format!("/proc/{left}/stat")).is_ok_and(|stat| {
+                !stat.rsplit_once(')').is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
+            })
+        };
+        let gone = async {
+            while running() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), gone).await.expect("its group was killed");
+    }
+
+    /// A task of `secs` whose process no signal reaches (a test's stand-in
+    /// for one the kernel cannot kill), with a short kill wait and `hold_ms`
+    /// to hold its end back; the file its pid goes to.
+    #[cfg(target_os = "linux")]
+    fn unkillable(hold_ms: u64) -> (ExecContext, std::path::PathBuf) {
+        let pid_file = std::env::temp_dir().join(format!("m54-unk-{}.pid", uuid::Uuid::new_v4()));
+        let mut ctx = ExecContext::new(
+            vec![
+                "sh".into(),
+                "-c".into(),
+                format!("echo $$ > {}; while :; do sleep 1; done", pid_file.display()),
+            ],
+            Some(1),
+            None,
+        );
+        for (name, value) in [
+            (ENV_STEP_GRACE, "0".to_string()),
+            ("DAGRON_TEST_UNKILLABLE", "1".to_string()),
+            ("DAGRON_TEST_KILL_WAIT_MS", "200".to_string()),
+            ("DAGRON_TEST_HOLD_MS", hold_ms.to_string()),
+        ] {
+            ctx.env.push(dagron_core::dag::EnvVar {
+                name: name.into(),
+                value,
+                value_from: None,
+            });
+        }
+        (ctx, pid_file)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn kill_group_of(pid_file: &std::path::Path) {
+        let pid: i32 = std::fs::read_to_string(pid_file).unwrap().trim().parse().unwrap();
+        let _ = std::fs::remove_file(pid_file);
+        // SAFETY: the test's own task's group.
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+
+    /// A timed-out task whose process cannot be seen gone is not said to
+    /// have timed out while it may still run: its end is held back, and
+    /// once the hold is out, it says so and is not to be tried again.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_timeout_not_seen_through_is_held_and_then_not_to_be_tried_again() {
+        let (ctx, pid_file) = unkillable(700);
+        let began = std::time::Instant::now();
+        let err = LocalExecutor::default().execute(&ctx).await.expect_err("must time out");
+        let took = began.elapsed();
+        kill_group_of(&pid_file);
+        assert!(err.is::<TimeoutError>(), "{err:#}");
+        assert!(err.is::<EndUnconfirmed>(), "said not to be seen gone: {err:#}");
+        assert!(
+            took >= Duration::from_millis(1_000 + 200 + 700),
+            "the timeout, the kill wait, then the hold: {took:?}"
+        );
+    }
+
+    /// A timed-out task whose process is seen gone during the hold is a
+    /// timeout as any other, tried again as its policy says: once it is gone,
+    /// and not before.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_timeout_held_until_its_process_goes_is_then_an_ordinary_timeout() {
+        let (ctx, pid_file) = unkillable(30_000);
+        let killer = {
+            let pid_file = pid_file.clone();
+            tokio::spawn(async move {
+                // Past the timeout and the kill wait, into the hold.
+                tokio::time::sleep(Duration::from_millis(2_500)).await;
+                kill_group_of(&pid_file);
+            })
+        };
+        let began = std::time::Instant::now();
+        let err = LocalExecutor::default().execute(&ctx).await.expect_err("must time out");
+        let took = began.elapsed();
+        killer.await.unwrap();
+        assert!(err.is::<TimeoutError>(), "{err:#}");
+        assert!(!err.is::<EndUnconfirmed>(), "seen gone in the end: {err:#}");
+        assert!(took >= Duration::from_millis(2_500), "held until it went: {took:?}");
+        assert!(took < Duration::from_secs(20), "and no longer: {took:?}");
     }
 
     /// [`Backpressure`] is found by its type, as [`TimeoutError`] is, and by
@@ -4216,7 +4610,7 @@ mod tests {
             "-c".to_string(),
             "seq 1 200000".to_string(),
         ];
-        let (code, out) = run_command_streaming(&command, Some(60), &[], None, &sink)
+        let (code, out) = run_command_streaming(&command, Some(60), &[], None, &sink, never_stopped())
             .await
             .unwrap();
         assert_eq!(code, 0);
@@ -4247,7 +4641,7 @@ mod tests {
         let (sink, mut rx) = tail_sink(4096, 2048);
         let script = "seq 1 20000 | while read i; do echo \"out $i\"; echo \"err $i\" >&2; done";
         let command = vec!["sh".to_string(), "-c".to_string(), script.to_string()];
-        let (code, out) = run_command_streaming(&command, Some(120), &[], None, &sink)
+        let (code, out) = run_command_streaming(&command, Some(120), &[], None, &sink, never_stopped())
             .await
             .unwrap();
         assert_eq!(code, 0);

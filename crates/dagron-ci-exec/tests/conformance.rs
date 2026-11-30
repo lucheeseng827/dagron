@@ -18,8 +18,33 @@ use dagron_ci::pipeline::{self, compile};
 
 const BIN: &str = env!("CARGO_BIN_EXE_dagron-ci-exec");
 
-/// Where the compiled command looks first; where the test cannot keep it out.
+/// Where the compiled command looks for dagron-ci-exec: here first, then on
+/// `PATH`. A job dagron-ci runs has one at both, so each run points the
+/// command past them ([`pointed`]).
 const INSTALLED: &str = "/dagron/bin/dagron-ci-exec";
+const ON_PATH: &str = "\"$(command -v dagron-ci-exec 2>/dev/null)\"";
+
+/// `command`, looking for dagron-ci-exec only on `PATH` (`on_path`), or
+/// nowhere: the fallback's run must not find the one a dagron-ci job has, and
+/// dagron-ci-exec's run must find this build's, not that one.
+fn pointed(command: &[String], on_path: bool) -> Vec<String> {
+    let script = command.join("\n");
+    assert!(
+        script.contains(INSTALLED) && script.contains(ON_PATH),
+        "the command finds dagron-ci-exec another way now; point pointed() past it:\n{script}"
+    );
+    command
+        .iter()
+        .map(|arg| {
+            let arg = arg.replace(INSTALLED, "/nonexistent/dagron-ci-exec");
+            if on_path {
+                arg
+            } else {
+                arg.replace(ON_PATH, "\"\"")
+            }
+        })
+        .collect()
+}
 
 /// The one task `pipeline` compiles to for a push to main: its command, and
 /// its environment as dagron gives it (task defaults, then its own, with the
@@ -98,13 +123,9 @@ fn run(command: &[String], env: &[(String, String)], path: &str) -> Ran {
 
 /// Run `pipeline`'s task both ways and hold them to each other.
 fn conforms(pipeline: &str) -> Ran {
-    assert!(
-        !std::path::Path::new(INSTALLED).exists(),
-        "{INSTALLED} exists here, so the fallback cannot be run"
-    );
     let (command, env) = compiled(pipeline);
     let path = std::env::var("PATH").unwrap();
-    let fallback = run(&command, &env, &path);
+    let fallback = run(&pointed(&command, false), &env, &path);
     assert!(
         !fallback.stderr.contains("::dagron-ci::result::"),
         "the fallback ran dagron-ci-exec: {}",
@@ -113,7 +134,11 @@ fn conforms(pipeline: &str) -> Ran {
 
     let dir = tempfile::tempdir().unwrap();
     std::os::unix::fs::symlink(BIN, dir.path().join("dagron-ci-exec")).unwrap();
-    let exec = run(&command, &env, &format!("{}:{path}", dir.path().display()));
+    let exec = run(
+        &pointed(&command, true),
+        &env,
+        &format!("{}:{path}", dir.path().display()),
+    );
     let (markers, result) = exec
         .stderr
         .trim_end_matches('\n')

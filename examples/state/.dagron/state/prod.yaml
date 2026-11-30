@@ -1,0 +1,35 @@
+# The prod target's setup: how each model in a plan for prod is rebuilt.
+# Written once, and checked before any plan exists:
+#
+#   dagron-state validate            # every manifest in .dagron/state
+#
+# `options` is a plan envelope's `options`, verbatim. The plan itself is not
+# here — it changes with every commit, and `dagron-state envelope` joins the two.
+target: prod                       # the file is named after it; runs are tagged target.prod
+contract: planner-embed/7          # the wire revision the planner that plans prod speaks
+graph: state-graph.json            # {model: [upstreams]}, from the repository root: the pruning %
+options:
+  workflow_name: state-plan-prod
+  # The planner renders each model's SQL (`freshet plan --sql postgres`), and
+  # dagron-step-sql runs it, in order, on one session. The statements travel in
+  # the env, where no shell quotes them, and the approved envelope holds them:
+  # what is reviewed is what runs.
+  command_template: ["dagron-step-sql"]
+  env:
+    SQL_ENGINE: "{{ dialect }}"
+    SQL_DSN: "postgresql://etl@warehouse/analytics"
+    SQL_MODE: script
+    SQL_STATEMENT: "{{ sql }}"
+  # A secret's name, never its value: dagron resolves it when the task starts.
+  secret_env:
+    SQL_PASSWORD: WAREHOUSE_PROD_PASSWORD
+  max_attempts: 3
+  timeout_secs: 3600
+  tags: [state-plan]
+# Which plans for prod apply without a reviewer: up to this many models, with no
+# warning (a widened write, statements that are not atomic). A restatement is
+# always reviewed. Leave the block out to review every plan.
+#
+#   dagron-state verdict .dagron/state/prod.yaml state-envelope.json
+auto_approve:
+  max_models: 3

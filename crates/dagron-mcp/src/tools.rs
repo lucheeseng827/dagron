@@ -342,6 +342,27 @@ fn log_filter_query(args: &Value) -> Result<String> {
     Ok(q.finish())
 }
 
+/// `dagron_get_task_logs`' query: the shared filter, then the task view's own
+/// window (`offset`, `window`), which the other log tools neither declare nor
+/// pass on, joined into one query string.
+fn task_logs_query(args: &Value) -> Result<String> {
+    let a = Args::new(args);
+    let mut query = log_filter_query(args)?;
+    let mut w = Query::new();
+    w.opt("offset", a.opt_str("offset")?);
+    w.opt("window", a.opt_str("window")?);
+    let w = w.finish();
+    if !w.is_empty() {
+        let w = if query.is_empty() {
+            w
+        } else {
+            w.replacen('?', "&", 1)
+        };
+        query.push_str(&w);
+    }
+    Ok(query)
+}
+
 // ── Schema helpers ────────────────────────────────────────────────────────────
 
 fn obj(props: Value, required: &[&str]) -> Value {
@@ -421,7 +442,8 @@ and filtering client-side.",
         Access::Read,
         "dagron_get_run",
         "Get one workflow run's detail by id, including its task rows and (when it failed) \
-a failure summary.",
+a failure summary. Each task's `output` is the end of its stdout, its last 16384 characters \
+(`output_truncated` says when it was cut); dagron_get_task_output reads the whole of it.",
         obj(json!({ "run_id": sstr("the run id") }), &["run_id"]),
     ));
     t.push(tool(
@@ -431,7 +453,11 @@ a failure summary.",
         "dagron_submit_run",
         "Submit a new workflow run from an ad-hoc DAG YAML spec. Pass `parameters` to bind the \
 spec's declared `parameters:`. Pass `idempotency_key` when retrying a submit you are not sure \
-landed: a repeat with the same key returns the SAME run_id instead of creating a second run.",
+landed: a repeat with the same key returns the SAME run_id instead of creating a second run. \
+Besides `command:` tasks, a spec may use a step dagron knows (`step: csv-clean` with its \
+`with:`; dagron_list_steps names them and the keys each takes, dagron_check_step checks a \
+`with:` before you submit), `services:` (containers beside a task, e.g. a database; a service's \
+`env` may name a secret with `value_from`) and `env_from:` (a variable from an earlier task).",
         obj(
             json!({
                 "yaml": sstr("the DAG spec (YAML)"),
@@ -683,8 +709,41 @@ worth reading in three months, so write one.",
         Access::Read,
         "dagron_get_task_logs",
         "Read a task's captured logs/output within a run. Accepts the same log filter as \
-dagron_get_run_logs.",
-        obj(log_tool_props(&[("task_id", json!({ "type": "string" }))]), &["run_id", "task_id"]),
+dagron_get_run_logs. A long log is read a window at a time: `window` characters from `offset`; \
+the response's `next_offset` is where to go on from, `size` the whole length, and `eof` is \
+true on the last window of a finished task.",
+        obj(
+            log_tool_props(&[
+                ("task_id", json!({ "type": "string" })),
+                (
+                    "offset",
+                    sstr("start this many characters into the log (default 0)"),
+                ),
+                (
+                    "window",
+                    sstr("at most this many characters (1 to 4194304); the whole log when absent"),
+                ),
+            ]),
+            &["run_id", "task_id"],
+        ),
+    ));
+    t.push(tool(
+        Access::Read,
+        "dagron_get_task_output",
+        "Read a task's whole output: its stdout as it ended, the value `when:` and \
+`{{ tasks.x.output }}` read, of which dagron_get_run carries only the end. Not its log (that is \
+dagron_get_task_logs, stdout and stderr together). Read a window at a time: `window` characters \
+from `offset`; `next_offset` is where to go on from, `size` the whole length, `eof` the end of a \
+finished task's output.",
+        obj(
+            json!({
+                "run_id": { "type": "string" },
+                "task_id": { "type": "string" },
+                "offset": sstr("start this many characters into the output (default 0)"),
+                "window": sstr("at most this many characters (1 to 4194304, the default)"),
+            }),
+            &["run_id", "task_id"],
+        ),
     ));
     t.push(tool(
         // The tool an agent should reach for first when a run failed: one call
@@ -708,6 +767,15 @@ to keep surrounding lines. Prefer this over per-task reads when diagnosing a fai
     ));
 
     // ── Run structure & provenance ───────────────────────────────────────────
+    t.push(tool(
+        Access::Read,
+        "dagron_get_task_attempts",
+        "A task's earlier attempts (its retries and loop iterations), each with how it ended and \
+the end of what it printed. The task view shows only the latest attempt; this is the rest. An \
+empty list is an answer: `evicted` says whether there were more than retention kept. Accepts \
+the same log filter as dagron_get_run_logs.",
+        obj(log_tool_props(&[("task_id", json!({ "type": "string" }))]), &["run_id", "task_id"]),
+    ));
     t.push(tool(
         Access::Read,
         "dagron_get_run_graph",
@@ -763,7 +831,9 @@ matching the whole value, `description`) — read these before `dagron_run_workf
         "dagron_create_workflow",
         "Register a named workflow from a DAG YAML spec. Registration is what makes a \
 `type: workflow` task able to invoke it by name — a parent/child DAG is unreachable without \
-this. The name defaults to the spec's own; 409 on a duplicate.",
+this. The name defaults to the spec's own; 409 on a duplicate. The spec takes what \
+dagron_submit_run's does, step tasks (`step:`/`with:`, see dagron_list_steps) included; a step's \
+`with:` is checked by the step's own rules when the workflow is saved.",
         obj(
             json!({
                 "spec": sstr("the DAG spec (YAML)"),
@@ -937,6 +1007,37 @@ human name (\"the nightly ETL\") and need an id — every other tool takes ids."
                 "limit": sint("per-category cap (default 8)", 1, 20),
             }),
             &["q"],
+        ),
+    ));
+
+    // ── Steps ────────────────────────────────────────────────────────────────
+    t.push(tool(
+        Access::Read,
+        "dagron_list_steps",
+        "The steps this dagron knows (`csv-clean`, `sql-export`, `http-extract`, `file-fetch`, \
+`connector`): each one's `with:` versions (`csv-clean@1` pins one), the keys its `with:` takes, \
+what it does, and the JSON Schema of its `with.recipe` where it takes one. Read this before \
+writing a `step:` task.",
+        no_args(),
+    ));
+    t.push(tool(
+        // A POST that changes nothing: the step's own rules run over the
+        // `with:` and say what saving the workflow would.
+        Access::Read,
+        "dagron_check_step",
+        "Check a step task's `with:` by the step's own rules, as saving the workflow would, \
+without saving or running anything. The check is static: it parses and validates the `with:` \
+and makes no connection to any host, URL or database it names. Returns `{ok: true}` or \
+`{ok: false, error}` in the words saving would use.",
+        obj(
+            json!({
+                "step": sstr("the step, as `step:` names it (`csv-clean`, or `csv-clean@1`)"),
+                "with": {
+                    "type": "object",
+                    "description": "the step's configuration, as the task's `with:` would hold it",
+                },
+            }),
+            &["step"],
         ),
     ));
 
@@ -1143,7 +1244,7 @@ async fn upload_bundle(
     let kept: Value =
         serde_json::from_str(&resp.body).context("dagron-ci's answer to the bundle is not JSON")?;
     // A run that names no bundle is a run of the ref: never what was asked.
-    if !kept["id"].as_str().is_some_and(|id| !id.is_empty()) {
+    if kept["id"].as_str().is_none_or(|id| id.is_empty()) {
         anyhow::bail!("dagron-ci kept the bundle and gave no id: {}", resp.body);
     }
     Ok(json!({
@@ -1391,15 +1492,34 @@ pub async fn call_tool_with_progress(
         // ── Logs ─────────────────────────────────────────────────────────────
         "dagron_get_task_logs" => {
             let (run, task) = (a.id("run_id")?, a.id("task_id")?);
+            let query = task_logs_query(args)?;
+            get(client, &format!("/api/runs/{run}/tasks/{task}/logs{query}")).await
+        }
+        "dagron_get_task_output" => {
+            let (run, task) = (a.id("run_id")?, a.id("task_id")?);
+            let mut q = Query::new();
+            q.opt("offset", a.opt_str("offset")?);
+            q.opt("window", a.opt_str("window")?);
             get(
                 client,
-                &format!("/api/runs/{run}/tasks/{task}/logs{}", log_filter_query(args)?),
+                &format!("/api/runs/{run}/tasks/{task}/output{}", q.finish()),
             )
             .await
         }
         "dagron_get_run_logs" => {
             let run = a.id("run_id")?;
             get(client, &format!("/api/runs/{run}/logs{}", log_filter_query(args)?)).await
+        }
+        "dagron_get_task_attempts" => {
+            let (run, task) = (a.id("run_id")?, a.id("task_id")?);
+            get(
+                client,
+                &format!(
+                    "/api/runs/{run}/tasks/{task}/attempts{}",
+                    log_filter_query(args)?
+                ),
+            )
+            .await
         }
 
         // ── Run structure & provenance ───────────────────────────────────────
@@ -1538,6 +1658,19 @@ pub async fn call_tool_with_progress(
                     .request(Method::Delete, &format!("/api/dead-letters/{id}"), None, &[])
                     .await?,
             )
+        }
+
+        // ── Steps ────────────────────────────────────────────────────────────
+        "dagron_list_steps" => get(client, "/api/steps").await,
+        "dagron_check_step" => {
+            let step = a.str("step")?;
+            let mut payload = json!({ "step": step });
+            match args.get("with") {
+                None | Some(Value::Null) => {}
+                Some(with @ Value::Object(_)) => payload["with"] = with.clone(),
+                Some(_) => anyhow::bail!("`with` must be an object: the step's configuration"),
+            }
+            post(client, "/api/steps/check", body(payload)).await
         }
 
         // ── Lineage ──────────────────────────────────────────────────────────
@@ -2113,6 +2246,11 @@ mod tests {
             "dagron_list_archived_runs",
             "dagron_get_archived_run",
             "dagron_put_artifact",
+            // 0.12 — authoring with steps, and a task's earlier attempts
+            "dagron_list_steps",
+            "dagron_check_step",
+            "dagron_get_task_attempts",
+            "dagron_get_task_output",
         ] {
             assert!(have.contains(&expected.to_string()), "missing roadmap tool {expected}");
         }
@@ -2221,6 +2359,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_step_s_with_must_be_an_object_before_any_request() {
+        // Refused by this server's own check of the arguments: the test client
+        // points at an address nothing answers on, so a request would have
+        // come back as a transport error, not this message.
+        let err = call(
+            "dagron_check_step",
+            json!({ "step": "csv-clean", "with": "input: x" }),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("`with` must be an object"), "got {err:?}");
+        let err = call("dagron_check_step", json!({ "with": {} }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("`step`"), "got {err:?}");
+    }
+
+    /// The step tools and the attempts read are reads: an agent on a
+    /// read-only server can still learn what a step takes and check a `with:`.
+    #[test]
+    fn the_step_tools_and_attempts_are_reads() {
+        for name in [
+            "dagron_list_steps",
+            "dagron_check_step",
+            "dagron_get_task_attempts",
+            "dagron_get_task_output",
+        ] {
+            assert_eq!(tool_access(name), Some(Access::Read), "{name}");
+            assert!(
+                tool_defs_for(true).iter().any(|t| t["name"] == name),
+                "{name} is hidden from a read-only server"
+            );
+        }
+    }
+
+    /// The read-only gate is the tool's declared access, not its HTTP method:
+    /// `dagron_check_step` is a POST that a read-only server still dispatches.
+    #[tokio::test]
+    async fn a_read_only_server_still_checks_a_step() {
+        let ro = client().with_readonly(true);
+        let err = call_tool(
+            &ro,
+            "dagron_check_step",
+            &json!({ "step": "csv-clean", "with": {} }),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(!err.contains("read-only"), "refused as a write: {err}");
+    }
+
+    /// `docs/MCP.md` says how many tools a read-only server keeps; that number
+    /// is this catalogue's, so the prose cannot drift from the code again.
+    #[test]
+    fn the_docs_read_tool_count_is_the_catalogue_s() {
+        let doc = include_str!("../../../docs/MCP.md");
+        let reads = tool_defs_for(true).len();
+        for said in [
+            format!("so the {reads} tools a client may"),
+            format!("exactly the {reads} a read-only server keeps"),
+            format!("The read half — {reads} tools —"),
+        ] {
+            assert!(doc.contains(&said), "docs/MCP.md does not say {said:?}");
+        }
+    }
+
+    /// An agent learns the spec from the authoring tools' descriptions, so
+    /// they point at step tasks and the tools that describe them.
+    #[test]
+    fn the_authoring_tools_point_at_steps() {
+        for name in ["dagron_submit_run", "dagron_create_workflow"] {
+            let def = tool_defs().into_iter().find(|t| t["name"] == name).unwrap();
+            let said = def["description"].as_str().unwrap();
+            assert!(said.contains("dagron_list_steps"), "{name}: {said}");
+        }
+    }
+
+    #[tokio::test]
     async fn parameters_must_be_strings() {
         // dagron `parameters:` are string substitutions. Coercing `3` to "3"
         // would leave the agent believing it passed an integer.
@@ -2245,6 +2463,12 @@ mod tests {
     fn log_filter_query_encodes_only_what_was_passed() {
         assert_eq!(log_filter_query(&json!({ "run_id": "r1" })).unwrap(), "");
         assert_eq!(
+            log_filter_query(&json!({ "run_id": "r1", "offset": "100", "window": "5000" }))
+                .unwrap(),
+            "",
+            "the window is the task view's, not the shared filter's",
+        );
+        assert_eq!(
             log_filter_query(&json!({ "run_id": "r1", "level": "error", "context": "2" })).unwrap(),
             "?level=error&context=2",
         );
@@ -2259,6 +2483,30 @@ mod tests {
         // Wrong types fail locally with a clear message rather than as an
         // opaque HTTP 400 from dagron-api.
         assert!(log_filter_query(&json!({ "limit": 100 })).is_err());
+    }
+
+    #[test]
+    fn the_task_log_tool_joins_its_window_to_the_filter() {
+        let q = |v: Value| task_logs_query(&v).unwrap();
+        assert_eq!(q(json!({ "run_id": "r", "task_id": "t" })), "");
+        assert_eq!(
+            q(json!({ "offset": "100", "window": "5000" })),
+            "?offset=100&window=5000"
+        );
+        assert_eq!(q(json!({ "window": "10" })), "?window=10");
+        assert_eq!(
+            q(json!({ "level": "error", "offset": "100", "window": "5000" })),
+            "?level=error&offset=100&window=5000",
+            "one query: the filter's `?`, the window's `&`",
+        );
+        assert_eq!(
+            q(json!({ "regex": "a&b", "offset": "7" })),
+            "?regex=a%26b&offset=7"
+        );
+        // A blank window is not set, as a blank filter is not.
+        assert_eq!(q(json!({ "q": "x", "offset": "", "window": "" })), "?q=x");
+        // Strings, as the schema declares them: a number fails here.
+        assert!(task_logs_query(&json!({ "offset": 100 })).is_err());
     }
 
     #[test]

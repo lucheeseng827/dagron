@@ -1,0 +1,7 @@
+{
+  "stg_orders": [],
+  "stg_customers": [],
+  "stg_sessions": [],
+  "mart_revenue": ["stg_orders", "stg_customers"],
+  "mart_sessions": ["stg_sessions", "stg_orders"]
+}

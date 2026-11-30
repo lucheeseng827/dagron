@@ -30,6 +30,12 @@ mod postgres;
 #[cfg(feature = "postgres")]
 pub use postgres::*;
 
+/// What a task a cancel asked to stop says when its work succeeded by itself
+/// before the stop reached it: it ends `cancelled`, with its output kept and
+/// this after it, in its log, and as its run's output where the run has
+/// none. It is not run again.
+pub const COMPLETED_BEFORE_STOP: &str = "completed before the stop took effect";
+
 /// What a reconcile loop was told has changed since it last asked: which
 /// runs, or that it cannot say.
 ///
@@ -70,6 +76,17 @@ pub struct Pass<T> {
     pub full: bool,
 }
 
+/// What resolving the parked sub-workflow triggers of some ended runs did
+/// (`reconcile_subworkflows_of`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Settled {
+    /// The triggers resolved, each `(task_id, succeeded)`.
+    pub done: Vec<(String, bool)>,
+    /// How many `repeat:` triggers were armed for another turn: work to claim
+    /// now, though nothing was resolved.
+    pub again: usize,
+}
+
 /// A sweep's slot that an engine took for the window
 /// ([`claim_sweep_slots`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +102,48 @@ pub struct SweepSlot {
     /// Where the sweep got to, as the engine before wrote it: the reap's
     /// last run.
     pub cursor: Option<String>,
+}
+
+/// What one purge of runs removed, table by table (SCALE_ROADMAP 0.5): the
+/// runs, their tasks, the tasks' dependency edges, and the definitions no
+/// run refers to any more.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Purged {
+    pub runs: u64,
+    pub tasks: u64,
+    pub dependencies: u64,
+    pub definitions: u64,
+}
+
+impl Purged {
+    /// Each table's count, named as the table is.
+    pub fn by_table(&self) -> [(&'static str, u64); 4] {
+        [
+            ("workflow_runs", self.runs),
+            ("task_runs", self.tasks),
+            ("task_dependencies", self.dependencies),
+            ("workflow_definitions", self.definitions),
+        ]
+    }
+}
+
+impl std::ops::AddAssign for Purged {
+    fn add_assign(&mut self, other: Purged) {
+        self.runs += other.runs;
+        self.tasks += other.tasks;
+        self.dependencies += other.dependencies;
+        self.definitions += other.definitions;
+    }
+}
+
+/// Which runs a purge removes: the terminal runs finished before a cutoff
+/// (retention), or exactly these (archive-before-purge, and an archive on
+/// request). Either way only a terminal run goes, and none whose tasks still
+/// owe a remote teardown: one deleter holds both to one rule.
+#[derive(Debug, Clone, Copy)]
+pub enum Doomed<'a> {
+    FinishedBefore(&'a str),
+    Ids(&'a [String]),
 }
 
 /// `values` as the list of an SQL `IN (...)`: each quoted. For constants of
@@ -587,6 +646,43 @@ impl std::fmt::Display for DeadLetterGone {
 }
 
 impl std::error::Error for DeadLetterGone {}
+
+/// One fire of a schedule (`create_run_for_schedule`, on either backend): the
+/// slot it fires and where the schedule moves to, committed with the run.
+///
+/// The slot is the claim. The schedule moves on only if its `next_fire_at` is
+/// still `due_at`, in the transaction that writes the run, so a fire's run and
+/// the schedule's advance past it commit together or not at all. An engine
+/// stopped between the two can no longer leave the run made and the slot still
+/// due, which the next leader then fired again: one scheduled time, two runs.
+#[derive(Debug, Clone, Copy)]
+pub struct ScheduleFire<'a> {
+    /// The schedule's id; the run is stamped with it (`schedule_id`).
+    pub id: &'a str,
+    /// The `next_fire_at` this fire is for, as the sweep read it.
+    pub due_at: &'a str,
+    /// Where `next_fire_at` moves to.
+    pub next_fire_at: &'a str,
+    /// `last_fired_at` (and `updated_at`).
+    pub fired_at: &'a str,
+}
+
+/// The slot a fire came to consume had moved on: the schedule's
+/// `next_fire_at` is not the one the sweep read (another fire took it, or the
+/// schedule was edited since). Raised by the claim inside both backends' run
+/// writers, so the run's transaction aborts before anything is written, and
+/// turned into `Ok(None)` by `create_run_for_schedule`. It never leaves this
+/// module.
+#[derive(Debug)]
+struct ScheduleSlotGone;
+
+impl std::fmt::Display for ScheduleSlotGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the schedule's slot was already fired or moved")
+    }
+}
+
+impl std::error::Error for ScheduleSlotGone {}
 
 /// Which records of `log_sweeps` a claim takes (the log store's GC): a
 /// superseded writing's alone, which may hold text a seal masked and so goes

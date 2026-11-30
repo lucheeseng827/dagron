@@ -132,7 +132,7 @@ impl CdEvents {
         let budget = budget(events.len());
         let run_event = events.pop().expect("a run's end has its own event");
         let sent = async {
-            use futures_util::stream::{self, StreamExt, TryStreamExt};
+            use futures_util::stream::{self, TryStreamExt};
             stream::iter(events.iter().map(Ok::<_, String>))
                 .try_for_each_concurrent(IN_FLIGHT, |event| self.post(event))
                 .await?;
@@ -273,6 +273,9 @@ fn task_outcome(status: &TaskStatus) -> Option<&'static str> {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    /// What the receiver was sent: each request's headers and its body.
+    type Received = Vec<(Vec<(String, String)>, Value)>;
 
     const PIPELINE_RUN_SCHEMA: &str = include_str!("../tests/cdevents/pipelinerunfinished.json");
     const TASK_RUN_SCHEMA: &str = include_str!("../tests/cdevents/taskrunfinished.json");
@@ -431,7 +434,7 @@ mod tests {
 
     /// A receiver that answers every POST `202` and keeps each one's `ce-*`
     /// headers and body, in arrival order.
-    async fn receiver() -> (String, Arc<Mutex<Vec<(Vec<(String, String)>, Value)>>>) {
+    async fn receiver() -> (String, Arc<Mutex<Received>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/events", listener.local_addr().unwrap());
@@ -483,8 +486,8 @@ mod tests {
     }
 
     fn got_now(
-        got: &Arc<Mutex<Vec<(Vec<(String, String)>, Value)>>>,
-    ) -> Vec<(Vec<(String, String)>, Value)> {
+        got: &Arc<Mutex<Received>>,
+    ) -> Received {
         got.lock().unwrap().clone()
     }
 

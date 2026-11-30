@@ -177,11 +177,23 @@ The enterprise build sizes a cloud's VM pools the same way.
 | `POST /runner/v1/sessions/{id}/claim?wait=30` | Long-polls for up to its free capacity of tasks |
 | `POST /runner/v1/sessions/{id}/heartbeat` | Renews the session, and every task it holds, in one statement; says which tasks to stop, and whether to drain. `410` for a session that is gone |
 | `POST /runner/v1/tasks/{id}/logs/{seq}` | A segment of a task's log, numbered 0, 1, 2, … through the attempt; segment 0, and a seal (`reset`), replace it. One whose answer was lost is sent again with the same number and text, and written once |
-| `POST /runner/v1/tasks/{id}/result` | How a task came out, kept for an engine to apply. `409` where the fence is not the task's any more |
+| `POST /runner/v1/tasks/{id}/result` | How a task came out, kept for an engine to apply, and whether a failure may be tried again (`retryable`). `409` where the fence is not the task's any more |
 | `DELETE /runner/v1/sessions/{id}` | Drain: no more tasks; the session ends once what it runs is over |
 | `GET /runner/v1/queue?labels=` | The work there is for some labels (the autoscaler's) |
 
 Errors are RFC 9457 problem documents.
+
+A field a newer end adds is optional to an older one, and version 0 takes
+it; a change an older end cannot read is a new version. `retryable` in a
+result is such a field. A runner says `false` where its executor could not
+see a timed-out or failed task's process go (dagron-executor's
+`EndUnconfirmed`, once its five-minute hold is out), and the engine then
+does not try the task again, as it does not one of its own: a retry could
+run beside what is left of the attempt. A runner that predates the field
+says nothing, which is read as `true`. Where dagron-api or the engine
+predates it, the word is passed over (dagron-api does not keep it, or the
+engine does not read it), and such a task is retried as before: both must
+be of this release or later for it to hold.
 
 ## What protocol 0 does not carry
 

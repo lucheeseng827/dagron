@@ -1,0 +1,29 @@
+# Customers: a CRM export where the same person arrives again with their email
+# in another case or padded with spaces. One row per person, keyed on the
+# normalised email; country codes mapped to ISO (UK is GB; unknown is ZZ).
+# `dedupe` keeps the first row of each email, which here is the earliest
+# record; keeping the latest instead needs a step the language does not have.
+name: customers-dedupe
+use: [etl-library]
+
+parameters:
+  input:  /data/samples/customers_dedupe/input.csv
+  output: /data/out/customers_dedupe.csv
+
+tasks:
+  - name: clean
+    template: csv-clean
+    arguments:
+      input:  "{{ input }}"
+      output: "{{ output }}"
+      recipe: |
+        version: 1
+        steps:
+          - rename:    { "Customer ID": customer_id, "Full Name": name, "E-mail": email, Country: country }
+          - drop:      ["tmp_*"]
+          - select:    [customer_id, email, name, country, "addr_*", created_at]
+          - transform: { "*": trim, email: lower, country: upper }
+          - replace:   { column: country, values: { "": ZZ, "N/A": ZZ, UK: GB } }
+          - filter:    { customer_id: not_null, email: "*@*.*" }
+          - cast:      { customer_id: int, created_at: date }
+          - dedupe:    [email]

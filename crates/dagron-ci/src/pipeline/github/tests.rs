@@ -261,6 +261,10 @@ fn a_workflow_is_read_into_the_pipeline_an_event_runs() {
             "name": "db", "image": "postgres:16-alpine",
             "env": [{ "name": "POSTGRES_PASSWORD", "value": "pw" }],
             "ready": "pg_isready -h localhost",
+            // --health-interval 2s --health-retries 30: a check every 2 s,
+            // each given the engine's 10, until 30 have failed.
+            "ready_interval_secs": 2,
+            "ready_timeout_secs": 360,
         }])
     );
 
@@ -1406,22 +1410,141 @@ fn an_expression_is_pasted_only_where_no_outsider_chooses_its_value() {
 #[test]
 fn a_service_s_options_are_a_health_check_s_or_refused() {
     assert_eq!(
-        health_command("--health-cmd \"pg_isready -U x\" --health-interval 10s --health-timeout=5s --health-retries 5"),
-        Ok(Some("pg_isready -U x".to_string()))
+        health_check("--health-cmd \"pg_isready -U x\" --health-interval 10s --health-timeout=5s --health-retries 5 --health-start-period 1m30s"),
+        Ok(Some(Health {
+            command: "pg_isready -U x".to_string(),
+            interval: Some(10),
+            timeout: Some(5),
+            retries: Some(5),
+            start_period: Some(90),
+        }))
     );
     assert_eq!(
-        health_command("--health-cmd='redis-cli ping'"),
-        Ok(Some("redis-cli ping".to_string()))
+        health_check("--health-cmd='redis-cli ping'"),
+        Ok(Some(Health {
+            command: "redis-cli ping".to_string(),
+            ..Health::default()
+        }))
     );
-    assert_eq!(health_command("--health-interval 1s"), Ok(None));
-    assert_eq!(health_command(""), Ok(None));
+    assert_eq!(health_check("--health-interval 1s"), Ok(None));
+    assert_eq!(health_check(""), Ok(None));
     assert_eq!(
-        health_command("--privileged"),
-        Err("--privileged".to_string())
+        health_check("--privileged"),
+        Err(HealthError::Option("--privileged".to_string()))
     );
     assert_eq!(
-        health_command("--health-cmd x -v /:/host"),
-        Err("-v".to_string())
+        health_check("--health-cmd x -v /:/host"),
+        Err(HealthError::Option("-v".to_string()))
+    );
+    for bad in [
+        "--health-interval 5",
+        "--health-timeout five",
+        "--health-retries 2s",
+    ] {
+        assert!(
+            matches!(
+                health_check(&format!("--health-cmd x {bad}")),
+                Err(HealthError::Value(_))
+            ),
+            "{bad}"
+        );
+    }
+    // Longer than dagron waits on a check: refused by the option's name,
+    // not clamped. An interval of its whole wait is refused too, since the
+    // interval comes before the first check and would leave no time for
+    // one; a second less is taken, as a timeout of the whole wait is.
+    for (bad, named) in [
+        (
+            "--health-interval 11m",
+            "--health-interval \"11m\" is 660 s",
+        ),
+        (
+            "--health-interval 10m",
+            "--health-interval \"10m\" is 600 s",
+        ),
+        (
+            "--health-timeout=601s",
+            "--health-timeout \"601s\" is 601 s",
+        ),
+    ] {
+        match health_check(&format!("--health-cmd x {bad}")) {
+            Err(HealthError::Value(why)) => assert!(why.contains(named), "{why}"),
+            other => panic!("{bad}: {other:?}"),
+        }
+    }
+    let Err(HealthError::Value(why)) = health_check("--health-cmd x --health-interval 10m") else {
+        panic!("an interval of the whole wait is refused");
+    };
+    assert!(why.contains("at most 599 s"), "{why}");
+    let longest = health_check("--health-cmd x --health-interval 599s --health-timeout 10m")
+        .unwrap()
+        .unwrap();
+    assert_eq!((longest.interval, longest.timeout), (Some(599), Some(600)));
+}
+
+#[test]
+fn a_duration_is_read_as_docker_reads_one_in_whole_seconds() {
+    for (text, secs) in [
+        ("5s", Some(5)),
+        ("1m30s", Some(90)),
+        ("1.5s", Some(2)),
+        ("500ms", Some(1)),
+        ("2h", Some(7200)),
+        ("0", Some(0)),
+        ("0s", Some(0)),
+        ("5", None),
+        ("", None),
+        ("s", None),
+        ("5x", None),
+        ("-5s", None),
+    ] {
+        assert_eq!(go_duration_secs(text), secs, "{text:?}");
+    }
+}
+
+#[test]
+fn a_health_check_s_timing_is_how_long_the_engine_waits_for_it() {
+    let fields = |options: &str| -> serde_json::Map<String, Value> {
+        let health = health_check(options).unwrap().unwrap();
+        health
+            .fields()
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect()
+    };
+    // dagron-ee-build.yml's database: a check every 5 s, each given 5 s,
+    // until 20 in a row have failed.
+    assert_eq!(
+        Value::Object(fields(
+            "--health-cmd \"pg_isready -U dagron -d dagron_test\" --health-interval 5s \
+             --health-timeout 5s --health-retries 20"
+        )),
+        json!({
+            "ready": "pg_isready -U dagron -d dagron_test",
+            "ready_interval_secs": 5,
+            "ready_probe_timeout_secs": 5,
+            "ready_timeout_secs": 200,
+        })
+    );
+    // No timing: the engine's own, as before.
+    assert_eq!(
+        Value::Object(fields("--health-cmd true")),
+        json!({ "ready": "true" })
+    );
+    // Retries alone: Docker's three, each given the engine's probe time.
+    assert_eq!(
+        fields("--health-cmd true --health-retries 4")["ready_timeout_secs"],
+        4 * 11
+    );
+    // A start period is added, and the whole is held to dagron's longest.
+    assert_eq!(
+        fields("--health-cmd true --health-interval 1s --health-start-period 30s")
+            ["ready_timeout_secs"],
+        30 + 3 * 11
+    );
+    assert_eq!(
+        fields("--health-cmd true --health-interval 1m --health-retries 50")["ready_timeout_secs"],
+        600
     );
     assert_eq!(
         shell_words("a 'b c'  \"d e\" f''"),

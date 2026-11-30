@@ -293,6 +293,6 @@ mod tests {
         let mut p = BTreeMap::new();
         insert_logical_date(&mut p, "not-a-time");
         assert_eq!(p.get("scheduled_time").unwrap(), "not-a-time");
-        assert!(p.get("ds").is_none());
+        assert!(!p.contains_key("ds"));
     }
 }

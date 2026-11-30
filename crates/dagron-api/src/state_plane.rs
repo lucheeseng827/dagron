@@ -72,6 +72,10 @@ impl PlanSubmitter for ApiSubmitter {
                 // rather than becoming a 500 the caller cannot act on.
                 StatusCode::BAD_REQUEST => SubmitError::Rejected(message),
                 StatusCode::SERVICE_UNAVAILABLE => SubmitError::Unavailable(message),
+                // At a capacity limit (the in-flight caps, or the workflow's
+                // `max_active_runs`): nothing was made, and the same plan may be
+                // taken later, which a 500 would not tell its caller.
+                StatusCode::TOO_MANY_REQUESTS => SubmitError::Busy(message),
                 _ => SubmitError::Internal(message),
             })
         }

@@ -23,6 +23,17 @@ import DirectionControl from "./DirectionControl";
 import { useDagDirection, type LayoutDirection } from "./direction";
 import { isSentinel, positionedSentinels } from "./sentinels";
 import { layout, NODE_W, statusNodeHeight } from "./layout";
+import { checkStep, listSteps } from "@/lib/dagron-api";
+import {
+  CLEAN_CSV_STEP,
+  appendStep,
+  parseWith,
+  recipeText,
+  stepReference,
+  withText,
+  type StepCheck,
+  type StepInfo,
+} from "@/lib/steps";
 import {
   buildPaletteTask,
   leafNames,
@@ -30,14 +41,21 @@ import {
   SNIPPET_MIME,
   type Snippet,
 } from "@/lib/palette";
+import { describeKinds } from "@/lib/task-kinds";
 import {
   formatCommand,
   nextTaskName,
   parseCommand,
   spliceTask,
   wouldCycle,
+  ENV_FROM_READS,
+  HOOK_KINDS,
+  isCacheAge,
   TRIGGER_RULES,
+  WAIT_KINDS,
+  type EnvFrom,
   type Task,
+  type WaitKind,
   type Template,
   type WorkflowModel,
 } from "@/lib/spec-model";
@@ -85,6 +103,9 @@ export interface EditableDagProps {
   /// an open build passes nothing and the field is a plain text input, which is
   /// exactly what it was before.
   imageField?: (ctx: ImageFieldContext) => React.ReactNode;
+  /// Open the example gallery (the catalogue of whole workflows and blocks)
+  /// from the block rail, on its search text.
+  onBrowse?: (query: string) => void;
 }
 
 /// Editable DAG: drag to lay out, drag handles to connect (adds a dependency),
@@ -101,7 +122,7 @@ export default function EditableDag(props: EditableDagProps) {
   );
 }
 
-function EditableDagInner({ model, onChange, imageField }: EditableDagProps) {
+function EditableDagInner({ model, onChange, imageField, onBrowse }: EditableDagProps) {
   const [nodes, setNodes, onNodesChange] = useNodesState<Node>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
   const [selected, setSelected] = useState<string | null>(null);
@@ -337,7 +358,7 @@ function EditableDagInner({ model, onChange, imageField }: EditableDagProps) {
 
   return (
     <div style={{ display: "flex", height: "100%", width: "100%" }}>
-      <SnippetPalette draggable onInsert={insertSnippet} error={paletteError} />
+      <SnippetPalette draggable onInsert={insertSnippet} error={paletteError} onBrowse={onBrowse} />
       <div style={{ flex: 1, minWidth: 0, position: "relative" }}>
         <div
           style={{ position: "absolute", top: 10, left: 10, zIndex: 5, display: "flex", gap: 8, alignItems: "center" }}
@@ -450,7 +471,9 @@ function nodeData(t: Task, model: WorkflowModel) {
     templateRef: t.template,
     templateTasks: model.templates.find((tpl) => tpl.name === t.template)?.tasks.length,
     dockerImage: t.docker_image,
+    step: t.step,
     loop: describeLoop(readLoop(t)),
+    kinds: describeKinds(t),
   };
 }
 
@@ -554,6 +577,10 @@ function TaskPanel({
   // retries, timeout, image and trigger rule belong to the tasks it expands to,
   // so offering those fields here would write knobs the engine never reads.
   const isLeaf = task.template === undefined && !task.workflow_ref;
+  // An approval gate and a sensor are leaves that run no command: no command
+  // box, no retries or timeout, no cache, no hook.
+  const kind = task._extra?.type;
+  const isCommand = isLeaf && kind !== "approval" && kind !== "wait";
   // Empty clears the field; otherwise require an integer >= the field's minimum
   // (retry delay allows 0, counts/timeouts require 1).
   const intField = (v: string, min: number): number | undefined => {
@@ -574,7 +601,9 @@ function TaskPanel({
       <Label>Name</Label>
       <input style={inputStyle} value={task.name} onChange={(e) => patch({ name: e.target.value })} />
 
-      {task.template !== undefined ? (
+      {task.step !== undefined ? (
+        <StepFields key={`step:${task.name}`} task={task} patch={patch} />
+      ) : task.template !== undefined ? (
         <TemplateCallFields task={task} templates={templates} patch={patch} />
       ) : task.workflow_ref ? (
         <>
@@ -585,6 +614,10 @@ function TaskPanel({
             Change the reference in the YAML view.
           </p>
         </>
+      ) : kind === "approval" ? (
+        <ApprovalFields task={task} patch={patch} />
+      ) : kind === "wait" ? (
+        <SensorFields task={task} patch={patch} />
       ) : (
         <>
           <Label>Command</Label>
@@ -617,7 +650,7 @@ function TaskPanel({
         </>
       )}
 
-      {isLeaf && (
+      {isCommand && (
         // Labels are short enough to hold one line in a third of the panel —
         // "Max attempts" / "Retry delay s" / "Timeout s" each wrapped, which
         // doubled the row's height. Units and the engine's default live in the
@@ -675,6 +708,27 @@ function TaskPanel({
             {TRIGGER_RULES.filter((r) => r !== "all_success").map((r) => (
               <option key={r} value={r}>
                 {r}
+              </option>
+            ))}
+          </select>
+        </>
+      )}
+
+      {isCommand && <CacheFields key={`cache:${task.name}`} task={task} patch={patch} />}
+      {isCommand && <EnvFromFields task={task} patch={patch} />}
+      {isCommand && (
+        <>
+          <Label>Hook</Label>
+          <select
+            style={inputStyle}
+            value={task.hook ?? ""}
+            onChange={(e) => patch({ hook: e.target.value || undefined })}
+            title="A hook runs after every other task; the engine wires it, so it needs no dependencies"
+          >
+            <option value="">none (an ordinary task)</option>
+            {HOOK_KINDS.map((h) => (
+              <option key={h} value={h}>
+                {h === "on_failure" ? "on_failure: after all, when one failed" : "on_exit: after all, whatever happened"}
               </option>
             ))}
           </select>
@@ -1080,6 +1134,253 @@ function TemplateCallFields({
   );
 }
 
+/// The panel for a **step task**. For `step: csv-clean`, where the data comes
+/// from and goes, and the recipe; for a step with no form of its own (the
+/// extracts, `sql-export` and `http-extract`), its `with:` as YAML. The step
+/// supplies the command and the image, so neither is offered; what is offered
+/// is the check dagron runs on save (`POST /api/steps/check`), early, and the
+/// steps the recipe language has, drawn from its schema (`GET /api/steps`).
+/// The recipe is kept as YAML text.
+function StepFields({ task, patch }: { task: Task; patch: (p: Partial<Task>) => void }) {
+  const w = task.with ?? {};
+  const setWith = (key: string, value: unknown) => patch({ with: { ...w, [key]: value } });
+  // A location is a path or a URL, or `{ url, format, …options }`: the panel
+  // edits the url and keeps the rest as written.
+  const text = (key: string) => {
+    const v = w[key];
+    if (typeof v === "string") return v;
+    if (v && typeof v === "object" && typeof (v as Record<string, unknown>).url === "string") {
+      return (v as Record<string, unknown>).url as string;
+    }
+    return "";
+  };
+  const locValue = (key: string, url: string): unknown => {
+    const v = w[key];
+    return v && typeof v === "object" && !Array.isArray(v) ? { ...(v as Record<string, unknown>), url } : url;
+  };
+  const options = (key: string) => {
+    const v = w[key];
+    if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+    const rest = Object.entries(v as Record<string, unknown>).filter(([k]) => k !== "url");
+    return rest.length ? rest.map(([k, x]) => `${k}: ${typeof x === "string" ? x : JSON.stringify(x)}`).join(" · ") : null;
+  };
+  const recipe = recipeText(w.recipe);
+
+  const [catalog, setCatalog] = useState<StepInfo[] | "unavailable" | null>(null);
+  useEffect(() => {
+    let live = true;
+    listSteps()
+      .then((s) => live && setCatalog(s))
+      .catch(() => live && setCatalog("unavailable"));
+    return () => {
+      live = false;
+    };
+  }, []);
+  const stepName = (task.step ?? "").split("@")[0].trim();
+  const info = Array.isArray(catalog) ? catalog.find((s) => s.name === stepName) : undefined;
+  const reference = stepReference(info?.recipe_schema);
+  const isClean = stepName === CLEAN_CSV_STEP;
+  // Another step's `with:`, as text: kept as typed while it is not a mapping,
+  // so a half-written line is not lost.
+  const [withDraft, setWithDraft] = useState(() => withText(w));
+  const [withError, setWithError] = useState<string | null>(null);
+  // The `with:` this box last wrote. One that differs came from elsewhere (the
+  // panel is not remounted for it), and replaces the text, so a keystroke
+  // never writes a stale draft over it.
+  const withJson = JSON.stringify(w);
+  const written = useRef(withJson);
+  useEffect(() => {
+    if (withJson !== written.current) {
+      written.current = withJson;
+      setWithDraft(withText(JSON.parse(withJson)));
+      setWithError(null);
+    }
+  }, [withJson]);
+  const editWith = (text: string) => {
+    setWithDraft(text);
+    const parsed = parseWith(text);
+    if ("error" in parsed) {
+      setWithError(parsed.error);
+    } else {
+      setWithError(null);
+      written.current = JSON.stringify(parsed.with);
+      patch({ with: parsed.with });
+    }
+  };
+
+  // The verdict is for the `with:` it was asked about: an edit clears it.
+  const asked = JSON.stringify(w);
+  const [verdict, setVerdict] = useState<{ for: string; checking?: boolean; result?: StepCheck } | null>(null);
+  // Not shown for text that does not parse: it was for the last `with:` that
+  // did, which is not what the box shows.
+  const current = verdict?.for === asked && !(!isClean && withError) ? verdict : null;
+  const runCheck = () => {
+    setVerdict({ for: asked, checking: true });
+    checkStep(task.step ?? "", w)
+      .then((result) => setVerdict({ for: asked, result }))
+      .catch((e: Error) => setVerdict({ for: asked, result: { ok: false, error: `could not ask dagron: ${e.message}` } }));
+  };
+
+  const hint: React.CSSProperties = { color: "var(--muted)", fontSize: 11, marginTop: -6, marginBottom: 12 };
+  return (
+    <>
+      <Label>Runs step</Label>
+      <input style={{ ...inputStyle, marginBottom: 4 }} value={task.step} readOnly />
+      <p style={{ ...hint, marginTop: 0 }}>
+        {info?.description ?? "A step dagron knows."} It supplies the command and the image; dagron
+        checks <code>with:</code> when the workflow is saved.
+      </p>
+
+      {!isClean && (
+        <>
+          <Label>with:</Label>
+          <textarea
+            style={{
+              ...inputStyle,
+              fontFamily: "var(--mono, ui-monospace, monospace)",
+              fontSize: 12,
+              minHeight: 200,
+              resize: "vertical",
+              whiteSpace: "pre",
+              overflowX: "auto",
+            }}
+            wrap="off"
+            value={withDraft}
+            spellCheck={false}
+            onChange={(e) => editWith(e.target.value)}
+            aria-label="with: (YAML)"
+            placeholder={info ? info.with.map((k) => `${k}: …`).join("\n") : "key: value"}
+          />
+          <p style={{ ...hint, marginTop: -8 }}>
+            {withError ??
+              (info
+                ? `Takes ${info.with.join(", ")}. Credentials never go here: a secret, in the task's env.`
+                : "Credentials never go here: a secret, in the task's env.")}
+          </p>
+        </>
+      )}
+
+      {isClean && (
+        <>
+          <Label>Input</Label>
+          <input
+            style={inputStyle}
+            value={text("input")}
+            onChange={(e) => setWith("input", locValue("input", e.target.value))}
+            placeholder="/data/input.csv, .ndjson, .parquet, s3://bucket/day/*.csv"
+            title="A path or an object-store URL (s3://, gs://, az://); {{ name }} takes a workflow parameter"
+          />
+          {options("input") && <p style={{ ...hint, marginTop: -8 }}>{options("input")} (edit in the YAML view)</p>}
+          <Label>Output</Label>
+          <input
+            style={inputStyle}
+            value={text("output")}
+            onChange={(e) => setWith("output", locValue("output", e.target.value))}
+            placeholder="/data/out/clean.csv, .parquet, s3://bucket/key"
+            title="Written whole or not at all: a failed or stopped run leaves no output"
+          />
+          {options("output") && <p style={{ ...hint, marginTop: -8 }}>{options("output")} (edit in the YAML view)</p>}
+          <Label>Rejects (optional)</Label>
+          <input
+            style={inputStyle}
+            value={text("rejects")}
+            onChange={(e) => {
+              const next = { ...w };
+              if (e.target.value) next.rejects = locValue("rejects", e.target.value);
+              else delete next.rejects;
+              patch({ with: next });
+            }}
+            placeholder="(none) — e.g. /data/out/rejects.csv"
+            title="Every dropped row, as it was read, with the step that dropped it and why; written with the output, or not at all"
+          />
+
+          <Label>Recipe</Label>
+          <textarea
+            style={{
+              ...inputStyle,
+              fontFamily: "var(--mono, ui-monospace, monospace)",
+              fontSize: 12,
+              minHeight: 170,
+              resize: "vertical",
+              whiteSpace: "pre",
+              overflowX: "auto",
+            }}
+            // YAML's indentation is its structure: a wrapped line reads as a
+            // different recipe than the one it is.
+            wrap="off"
+            value={recipe}
+            spellCheck={false}
+            onChange={(e) => setWith("recipe", e.target.value)}
+            aria-label="Recipe (YAML)"
+          />
+        </>
+      )}
+      <div style={{ display: "flex", gap: 8, alignItems: "flex-start", marginTop: -4, marginBottom: 12 }}>
+        {/* Text that does not parse is not the `with:` a check would ask about. */}
+        <button
+          className="dy-btn"
+          onClick={runCheck}
+          disabled={current?.checking || (!isClean && withError !== null)}
+          title={!isClean && withError ? withError : undefined}
+        >
+          {current?.checking ? "Checking…" : "Check"}
+        </button>
+        <span
+          role="status"
+          style={{
+            fontSize: 12,
+            paddingTop: 6,
+            color: current?.result ? (current.result.ok ? "var(--green)" : "var(--red)") : "var(--muted)",
+            wordBreak: "break-word",
+          }}
+        >
+          {current?.result
+            ? current.result.ok
+              ? isClean
+                ? "✓ dagron takes this. Column names are checked when the step reads the file."
+                : "✓ dagron takes this."
+              : current.result.error
+            : "The check saving runs, asked now."}
+        </span>
+      </div>
+
+      {reference.length > 0 && (
+        <details style={{ marginBottom: 12 }}>
+          <summary style={{ cursor: "pointer", fontSize: 12, color: "var(--muted)" }}>
+            Add a step ({reference.length} in the recipe language)
+          </summary>
+          {reference.map((r) => (
+            <div key={r.name} style={{ marginTop: 8 }}>
+              <button
+                className="dy-btn"
+                style={{ fontSize: 12, padding: "2px 8px" }}
+                onClick={() => setWith("recipe", appendStep(recipe, r))}
+                title={`Append this ${r.name} step to the recipe, then edit it`}
+              >
+                + {r.name}
+              </button>
+              <code style={{ fontSize: 11, marginLeft: 6, wordBreak: "break-all" }}>{r.example}</code>
+              <div style={{ color: "var(--muted)", fontSize: 11, marginTop: 2 }}>{r.description}</div>
+            </div>
+          ))}
+        </details>
+      )}
+      {catalog === "unavailable" && (
+        <p style={hint}>This dagron does not list its steps (GET /api/steps): saving still checks with:.</p>
+      )}
+
+      <Label>Image</Label>
+      <input
+        style={inputStyle}
+        value={task.docker_image ?? ""}
+        onChange={(e) => patch({ docker_image: e.target.value || undefined })}
+        placeholder="(the step's image for this dagron)"
+        title="Leave empty for the step's image of this dagron's release, or the operator's (DAGRON_STEP_CSV_IMAGE, DAGRON_STEP_SQL_IMAGE, DAGRON_STEP_HTTP_IMAGE); set one to pin it"
+      />
+    </>
+  );
+}
+
 const panelStyle: React.CSSProperties = {
   width: 280,
   flexShrink: 0,
@@ -1106,6 +1407,201 @@ const fieldCol: React.CSSProperties = {
   flexDirection: "column",
 };
 const fieldInput: React.CSSProperties = { ...inputStyle, marginTop: "auto" };
+/// Set or clear one `_extra` key (the approval gate's settings ride there, as
+/// the palette's approval block writes them).
+function withExtra(task: Task, key: string, value: unknown): Partial<Task> {
+  const extra = { ...(task._extra ?? {}) };
+  if (value === undefined || value === "") delete extra[key];
+  else extra[key] = value;
+  return { _extra: extra };
+}
+
+/// An approval gate's own settings, in place of a command.
+function ApprovalFields({ task, patch }: { task: Task; patch: (p: Partial<Task>) => void }) {
+  const x = task._extra ?? {};
+  return (
+    <>
+      <Label>Message to the approver</Label>
+      <input
+        style={inputStyle}
+        value={typeof x.approval_message === "string" ? x.approval_message : ""}
+        onChange={(e) => patch(withExtra(task, "approval_message", e.target.value))}
+        placeholder="Apply the planned changes?"
+      />
+      <div style={{ display: "flex", gap: 8 }}>
+        <div style={fieldCol}>
+          <Label>Timeout</Label>
+          <input
+            style={fieldInput}
+            type="number"
+            min={1}
+            placeholder="none"
+            title="Seconds before the gate decides by itself"
+            value={typeof x.approval_timeout_secs === "number" ? x.approval_timeout_secs : ""}
+            onChange={(e) => {
+              const n = Number(e.target.value);
+              patch(withExtra(task, "approval_timeout_secs", e.target.value === "" || !Number.isInteger(n) || n < 1 ? undefined : n));
+            }}
+          />
+        </div>
+        <div style={fieldCol}>
+          <Label>On timeout</Label>
+          <select
+            style={fieldInput}
+            value={typeof x.approval_on_timeout === "string" ? x.approval_on_timeout : ""}
+            onChange={(e) => patch(withExtra(task, "approval_on_timeout", e.target.value))}
+          >
+            <option value="">(engine default)</option>
+            <option value="reject">reject</option>
+            <option value="approve">approve</option>
+          </select>
+        </div>
+      </div>
+      <p style={{ color: "var(--muted)", fontSize: 11, marginTop: 4, marginBottom: 12 }}>
+        Approvers, what they are shown and what the approval binds are set in the YAML view.
+      </p>
+    </>
+  );
+}
+
+const WAIT_LABELS: Record<WaitKind, { label: string; placeholder: string }> = {
+  for: { label: "Wait for a duration", placeholder: "30s, 5m, 2h" },
+  until: { label: "Wait until a time", placeholder: "{{ starts_at }} or 2026-12-01T09:00:00Z" },
+  url: { label: "Wait until a URL answers", placeholder: "https://example.com/ready" },
+  dataset: { label: "Wait until a dataset lands", placeholder: "s3://lake/raw/orders/{{ ds }}" },
+};
+
+/// A sensor's one condition, in place of a command.
+function SensorFields({ task, patch }: { task: Task; patch: (p: Partial<Task>) => void }) {
+  const w = task.wait ?? { for: "" };
+  const current = (WAIT_KINDS.find((k) => w[k] !== undefined) ?? "for") as WaitKind;
+  return (
+    <>
+      <Label>Waits</Label>
+      <select
+        style={inputStyle}
+        value={current}
+        onChange={(e) => patch({ wait: { [e.target.value]: "" } })}
+      >
+        {WAIT_KINDS.map((k) => (
+          <option key={k} value={k}>
+            {WAIT_LABELS[k].label}
+          </option>
+        ))}
+      </select>
+      <input
+        style={inputStyle}
+        value={w[current] ?? ""}
+        onChange={(e) => patch({ wait: { [current]: e.target.value } })}
+        placeholder={WAIT_LABELS[current].placeholder}
+      />
+    </>
+  );
+}
+
+/// `cache:` — empty key clears it.
+function CacheFields({ task, patch }: { task: Task; patch: (p: Partial<Task>) => void }) {
+  const c = task.cache;
+  return (
+    <div style={{ display: "flex", gap: 8 }}>
+      <div style={{ ...fieldCol, flex: 2 }}>
+        <Label>Cache key</Label>
+        <input
+          style={fieldInput}
+          value={c?.key ?? ""}
+          placeholder="none (always runs)"
+          title="A rerun with the same key reuses the recorded output instead of running"
+          onChange={(e) =>
+            patch({
+              cache: e.target.value
+                ? { key: e.target.value, ...(c?.max_age_secs != null ? { max_age_secs: c.max_age_secs } : {}) }
+                : undefined,
+            })
+          }
+        />
+      </div>
+      <div style={fieldCol}>
+        <Label>Max age</Label>
+        <input
+          style={fieldInput}
+          type="number"
+          min={0}
+          placeholder="∞ s"
+          disabled={!c}
+          value={c?.max_age_secs ?? ""}
+          onChange={(e) => {
+            const n = Number(e.target.value);
+            if (c) patch({ cache: { key: c.key, ...(e.target.value !== "" && isCacheAge(n) ? { max_age_secs: n } : {}) } });
+          }}
+        />
+      </div>
+    </div>
+  );
+}
+
+/// `env_from:` rows: a variable given what is read of a task this one depends on.
+function EnvFromFields({ task, patch }: { task: Task; patch: (p: Partial<Task>) => void }) {
+  const rows = task.env_from ?? [];
+  const set = (next: EnvFrom[]) => patch({ env_from: next.length ? next : undefined });
+  return (
+    <>
+      <Label>Variables from earlier tasks</Label>
+      {rows.some((r) => !task.depends_on.includes(r.task)) && (
+        <p style={{ color: "var(--amber)", fontSize: 11, margin: "0 0 4px" }}>
+          A variable reads a task this one no longer depends on: the engine refuses that. Pick a dependency, or
+          remove the row.
+        </p>
+      )}
+      {rows.map((r, i) => (
+        <div key={i} style={{ display: "flex", gap: 4, marginBottom: 4 }}>
+          <input
+            style={{ ...inputStyle, marginBottom: 0, flex: 1 }}
+            value={r.name}
+            placeholder="NAME"
+            onChange={(e) => set(rows.map((x, j) => (j === i ? { ...x, name: e.target.value } : x)))}
+          />
+          <select
+            style={{ ...inputStyle, marginBottom: 0, flex: 1 }}
+            value={r.task}
+            onChange={(e) => set(rows.map((x, j) => (j === i ? { ...x, task: e.target.value } : x)))}
+            title="A task this one depends on"
+          >
+            {!task.depends_on.includes(r.task) && <option value={r.task}>{r.task || "(pick a dependency)"}</option>}
+            {task.depends_on.map((d) => (
+              <option key={d} value={d}>
+                {d}
+              </option>
+            ))}
+          </select>
+          <select
+            style={{ ...inputStyle, marginBottom: 0, flex: 1 }}
+            value={r.read}
+            onChange={(e) => set(rows.map((x, j) => (j === i ? { ...x, read: e.target.value } : x)))}
+          >
+            {ENV_FROM_READS.map((rd) => (
+              <option key={rd} value={rd}>
+                {rd === "last_line" ? "last line" : "status"}
+              </option>
+            ))}
+          </select>
+          <button className="dy-btn" onClick={() => set(rows.filter((_, j) => j !== i))} aria-label="Remove">
+            ✕
+          </button>
+        </div>
+      ))}
+      <button
+        className="dy-btn"
+        disabled={task.depends_on.length === 0}
+        title={task.depends_on.length === 0 ? "Add a dependency first: a variable reads a task this one depends on" : undefined}
+        onClick={() => set([...rows, { name: "", task: task.depends_on[0] ?? "", read: "last_line" }])}
+        style={{ marginBottom: 12 }}
+      >
+        + Variable
+      </button>
+    </>
+  );
+}
+
 function Label({ children }: { children: React.ReactNode }) {
   return (
     <div style={{ fontSize: 11, color: "var(--muted)", textTransform: "uppercase", letterSpacing: "0.04em", marginBottom: 5 }}>

@@ -715,12 +715,12 @@ mod tests {
                          finished_at = '2020-01-01T00:00:00+00:00'")
                     .await;
                     let now = chrono::Utc::now().to_rfc3339();
-                    assert_eq!(db::gc_old_runs(&pool, &now).await.unwrap(), 1);
+                    assert_eq!(db::gc_old_runs(&pool, &now).await.unwrap().runs, 1);
                 }
                 "purge_runs_by_id" => {
                     sql("UPDATE workflow_runs SET status = 'succeeded'").await;
                     let purged = db::purge_runs_by_id(&pool, std::slice::from_ref(&run));
-                    assert_eq!(purged.await.unwrap(), 1);
+                    assert_eq!(purged.await.unwrap().runs, 1);
                 }
                 "rerun_all" => {
                     // A runtime fan-out's instances go as the run is rerun.

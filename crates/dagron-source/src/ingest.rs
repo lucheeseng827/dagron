@@ -10,15 +10,34 @@
 //! time and run creation is naturally serialized.
 //!
 //! **Backpressure / influx absorption.** Before consuming a message, the actor
-//! checks [`db::count_active_runs`] against `max_inflight_runs`. While at the
-//! cap it sleeps briefly and re-polls *without* taking a message — so under a
-//! large influx the messages pile up in the queue (SQS/Kafka/Redis), not in the
-//! scheduler, and admission proceeds only as the reconcile loop drains runs to
-//! terminal. The queue is the buffer; this counter is the valve.
+//! asks [`dagron_core::inflight::room`] what is in flight against
+//! `max_inflight_runs` and `max_inflight_tasks`. While at the run cap, or with
+//! no task room left, it sleeps briefly and re-polls *without* taking a
+//! message — so under a large influx the messages pile up in the queue
+//! (SQS/Kafka/Redis), not in the scheduler, and admission proceeds only as the
+//! reconcile loop drains runs to terminal. The queue is the buffer; this
+//! counter is the valve.
+//!
+//! The run a message holds is then counted by its own tasks, as every other
+//! door counts it. It is expanded within the whole task cap: one that passes
+//! it could never be admitted, however much finished, and is dead-lettered as
+//! such. One that fits the cap but not the room left now is nacked for later
+//! and not counted toward dead-lettering, as a capacity refusal is not; so
+//! is one whose team is at its cap (`MAX_INFLIGHT_RUNS_PER_TEAM`), which the
+//! write that would make it refuses.
+//!
+//! A source is read in order, and a message put back is the next one it
+//! gives: so a run held at its team's cap holds the source behind it, as one
+//! held for room does. Its position is committed with each run it becomes,
+//! and cannot pass a message not yet made one. Teams that are not to wait on
+//! each other here are given a shard each of a sharded stream, which takes
+//! its shards in turn, so that a shard held holds only itself; or a source
+//! each, read by an engine each.
 //!
 //! **Dead-letter routing (v4).** A submission can fail two ways: it doesn't parse
 //! into a DAG (a *validation* failure — deterministic, so redelivering the same
-//! bytes can never help), or `create_run` fails (possibly transient — a DB blip).
+//! bytes can never help; a run past the whole task cap is the same), or
+//! `create_run` fails (possibly transient — a DB blip).
 //! A parse failure is parked in the dead-letter store immediately; a `create_run`
 //! failure is nacked for redelivery and only dead-lettered once it has failed
 //! `max_validation_attempts` times (tracked per-payload in memory). Either way,
@@ -38,6 +57,8 @@ use tracing::{info, warn};
 
 use dagron_core::dag::DagGraph;
 use dagron_core::db;
+use dagron_core::expand::PastTheRoom;
+use dagron_core::inflight::{self, Caps, TeamCaps};
 use dagron_core::models::{trigger_kind, RunTrigger};
 use dagron_core::metrics::Metrics;
 use crate::source::{WorkflowMessage, WorkflowSource};
@@ -53,12 +74,18 @@ pub struct IngestArgs {
     pub source: Box<dyn WorkflowSource>,
     /// Admission cap — the actor will not create a new run while
     /// `count_active_runs() >= max_inflight_runs`. `0` (or less) disables the
-    /// cap entirely; see [`at_inflight_cap`].
+    /// cap entirely.
     pub max_inflight_runs: i64,
-    /// Second admission cap, on TASKS rather than runs. `0` (or less) disables
-    /// it. See the note on [`at_inflight_cap`] for why counting runs alone is
-    /// not enough.
+    /// Second admission cap, on TASKS rather than runs, the incoming run's
+    /// own counted with those in flight. `0` (or less) disables it. Runs
+    /// alone are the wrong unit: a run of 100,000 tasks and one of four both
+    /// count as one, so a fleet well under `MAX_INFLIGHT_RUNS` can be far
+    /// past what the scheduler and the datastore can carry.
     pub max_inflight_tasks: i64,
+    /// Each team's cap on its runs in flight (`MAX_INFLIGHT_RUNS_PER_TEAM`,
+    /// SCALE_ROADMAP 1.5): a run of a team at its cap is put back for later,
+    /// as one that does not fit the task cap yet is.
+    pub team_caps: Arc<TeamCaps>,
     /// Set true once the source is permanently exhausted (one-shot file). The
     /// reconcile loop reads this to decide when draining is complete.
     pub exhausted: Arc<AtomicBool>,
@@ -73,24 +100,12 @@ pub struct IngestArgs {
     pub max_validation_attempts: i64,
 }
 
-/// Whether an admission valve is closed: `active` against a `cap` of which
-/// **`0` (or less) means "no cap"**, the contract the chart documents and the
-/// engine's `POST /runs` gate already implements.
-///
-/// Used for BOTH dimensions, because runs alone are the wrong unit. A run
-/// containing 100,000 tasks and a run containing four both count as one, so a
-/// fleet sitting well under `MAX_INFLIGHT_RUNS` can be far past what the
-/// scheduler, the datastore, and `expand()`'s in-memory graph can carry. The
-/// task cap is the dimension that tracks the cost.
-fn at_inflight_cap(active: i64, cap: i64) -> bool {
-    cap > 0 && active >= cap
-}
-
 pub struct IngestState {
     pool: db::Pool,
     source: Box<dyn WorkflowSource>,
     max_inflight_runs: i64,
     max_inflight_tasks: i64,
+    team_caps: Arc<TeamCaps>,
     exhausted: Arc<AtomicBool>,
     metrics: Arc<Metrics>,
     source_name: String,
@@ -141,6 +156,7 @@ impl Actor for IngestActor {
             source: args.source,
             max_inflight_runs: args.max_inflight_runs,
             max_inflight_tasks: args.max_inflight_tasks,
+            team_caps: args.team_caps,
             exhausted: args.exhausted,
             metrics: args.metrics,
             source_name: args.source_name,
@@ -158,13 +174,28 @@ impl Actor for IngestActor {
         let IngestMsg::Poll = msg;
 
         // ── Admission control: hold at the in-flight cap ───────────────────────
-        // A transient DB error must not kill the actor — it is the admission
-        // valve for all ingestion. Back off and re-poll, mirroring the
-        // source.recv error path below.
-        let active = match db::count_active_runs(&state.pool).await {
-            Ok(n) => n,
+        // The check every door asks (`dagron_core::inflight`): a cap of `0` or
+        // less is off, as the chart documents, and the task cap is counted
+        // only where one is set, so the default path pays no extra round trip.
+        let caps = Caps {
+            runs: state.max_inflight_runs,
+            tasks: state.max_inflight_tasks,
+        };
+        let room = match inflight::room(&state.pool, caps).await {
+            Ok(Ok(room)) => room,
+            // At the run cap, or no task room left: the message stays in the
+            // source until there is.
+            Ok(Err(_)) => {
+                // SAFETY: ractor runs actors on tokio tasks; this sleep yields.
+                tokio::time::sleep(THROTTLE).await;
+                myself.cast(IngestMsg::Poll)?;
+                return Ok(());
+            }
+            // A transient DB error must not kill the actor — it is the
+            // admission valve for all ingestion. Back off and re-poll,
+            // mirroring the source.recv error path below.
             Err(e) => {
-                warn!(error = %e, "count_active_runs failed — retrying after backoff");
+                warn!(error = %e, "counting what is in flight failed — retrying after backoff");
                 // SAFETY: ractor runs actors on tokio tasks, so sleeping here
                 // yields cooperatively rather than blocking a thread.
                 tokio::time::sleep(ERROR_BACKOFF).await;
@@ -172,36 +203,6 @@ impl Actor for IngestActor {
                 return Ok(());
             }
         };
-        // `max_inflight_runs <= 0` disables the cap, matching the chart docs and
-        // the `POST /runs` gate in the engine's api.rs. Without this guard a
-        // configured `0` compares `active >= 0` — always true — and the actor
-        // throttles forever, admitting nothing at all.
-        if at_inflight_cap(active, state.max_inflight_runs) {
-            // SAFETY: ractor runs actors on tokio tasks; this sleep yields.
-            tokio::time::sleep(THROTTLE).await;
-            myself.cast(IngestMsg::Poll)?;
-            return Ok(());
-        }
-
-        // The same valve on the dimension that actually costs something. Only
-        // queried when a cap is configured, so the default path pays no extra
-        // round trip.
-        if state.max_inflight_tasks > 0 {
-            let active_tasks = match db::count_active_tasks(&state.pool).await {
-                Ok(n) => n,
-                Err(e) => {
-                    warn!(error = %e, "count_active_tasks failed — retrying after backoff");
-                    tokio::time::sleep(ERROR_BACKOFF).await;
-                    myself.cast(IngestMsg::Poll)?;
-                    return Ok(());
-                }
-            };
-            if at_inflight_cap(active_tasks, state.max_inflight_tasks) {
-                tokio::time::sleep(THROTTLE).await;
-                myself.cast(IngestMsg::Poll)?;
-                return Ok(());
-            }
-        }
 
         // ── Pull one submission and turn it into a run ─────────────────────────
         match state.source.recv().await {
@@ -222,7 +223,30 @@ impl Actor for IngestActor {
                 if let Some((_, at)) = &position {
                     trigger = trigger.of_event(at.clone());
                 }
-                match DagGraph::from_yaml(&message.payload) {
+                // Expanded within the whole task cap, not the room left now: a
+                // run past the whole cap could never be admitted, and is
+                // dead-lettered below rather than put back for ever.
+                let whole = usize::try_from(caps.tasks).ok().filter(|&cap| cap > 0);
+                let built = DagGraph::from_yaml_within(&message.payload, whole);
+                // One that fits the cap but not the room read before the
+                // message was is put back for later, as a capacity refusal is.
+                // The room is as old as the wait for the message: where that
+                // was long, tasks have more likely finished than started, and
+                // the next poll reads it afresh.
+                if let Some(refused) = built.as_ref().ok().and_then(|dag| room.admit(dag)) {
+                    info!(reason = %refused, "run does not fit the in-flight task cap yet — nacking for later redelivery");
+                    if let Err(e) = state.source.nack(&message.handle).await {
+                        warn!(error = %e, "nack failed — message redelivers after timeout");
+                    }
+                    tokio::time::sleep(THROTTLE).await;
+                    myself.cast(IngestMsg::Poll)?;
+                    return Ok(());
+                }
+                // Made within its team's cap on runs in flight (SCALE_ROADMAP
+                // 1.5), which the write holds it to, as the APIs' writes do.
+                // One at its cap is a capacity refusal, put back below.
+                let built = built.map(|dag| dag.within_team_caps(state.team_caps.clone()));
+                match built {
                     Ok(dag) => match create_run_at(
                         &state.pool,
                         &dag,
@@ -252,8 +276,9 @@ impl Actor for IngestActor {
                         // create_run can fail transiently (a DB blip), so retry
                         // via nack up to the threshold before giving up.
                         Err(e) => {
-                            // A capacity refusal (#21 concurrency cap, or the
-                            // constrained-host free-disk floor) is a "try later",
+                            // A capacity refusal (#21 concurrency cap, a team's
+                            // cap on runs in flight, or the constrained-host
+                            // free-disk floor) is a "try later",
                             // not a poison: requeue without counting toward the
                             // dead-letter threshold, so a valid workflow submitted
                             // while the unit is full is never dead-lettered — it
@@ -311,15 +336,20 @@ impl Actor for IngestActor {
                     },
                     // A parse failure is deterministic — redelivering the same
                     // bytes can never succeed, so dead-letter it immediately.
+                    // So is a run with more task rows than may ever be in
+                    // flight at once, until the cap is raised and it is
+                    // redriven.
                     Err(e) => {
-                        dead_letter(
-                            state,
-                            &message,
-                            &format!("invalid workflow spec: {e}"),
-                            1,
-                            &position,
-                        )
-                        .await;
+                        let why = if e.is::<PastTheRoom>() {
+                            format!(
+                                "the run expands past the {} task rows MAX_INFLIGHT_TASKS lets be \
+                                 in flight at once, so it could never be admitted",
+                                caps.tasks
+                            )
+                        } else {
+                            format!("invalid workflow spec: {e}")
+                        };
+                        dead_letter(state, &message, &why, 1, &position).await;
                     }
                 }
                 myself.cast(IngestMsg::Poll)?;
@@ -447,22 +477,6 @@ mod tests {
     use super::*;
     use crate::source::ChannelSource;
 
-    /// The admission valve's contract. A positive cap closes at or above itself;
-    /// `0` disables it, so the actor keeps admitting no matter how many runs are
-    /// active — the case that used to throttle forever because `active >= 0`
-    /// always holds.
-    #[test]
-    fn zero_cap_never_closes_the_valve() {
-        assert!(!at_inflight_cap(0, 64), "empty, well under the cap");
-        assert!(!at_inflight_cap(63, 64), "one slot left");
-        assert!(at_inflight_cap(64, 64), "at the cap");
-        assert!(at_inflight_cap(65, 64), "over the cap");
-        assert!(at_inflight_cap(1, 1), "a cap of one still caps");
-        assert!(!at_inflight_cap(0, 0), "0 disables — not 'admit nothing'");
-        assert!(!at_inflight_cap(10_000, 0), "0 disables at any depth");
-        assert!(!at_inflight_cap(10_000, -1), "a negative cap is off too");
-    }
-
     /// End-to-end ingest routing: an unparseable submission is dead-lettered (and
     /// acked off the source), while a valid one alongside it still becomes a run.
     #[tokio::test]
@@ -489,6 +503,7 @@ mod tests {
                 source: Box::new(ChannelSource::new(rx)),
                 max_inflight_runs: 64,
                 max_inflight_tasks: 0,
+                team_caps: Arc::new(TeamCaps::off()),
                 exhausted: Arc::new(AtomicBool::new(false)),
                 metrics: Arc::clone(&metrics),
                 source_name: "channel".to_string(),
@@ -526,6 +541,155 @@ mod tests {
             )
         );
 
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A source that hands out its messages in turn and keeps those it was
+    /// asked to put back, so a test can see what was nacked.
+    struct NackingSource {
+        messages: std::collections::VecDeque<String>,
+        out: Option<String>,
+        nacked: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl crate::source::WorkflowSource for NackingSource {
+        async fn recv(&mut self) -> anyhow::Result<Option<WorkflowMessage>> {
+            self.out = self.messages.pop_front();
+            Ok(self.out.clone().map(|payload| WorkflowMessage {
+                payload,
+                handle: crate::source::AckHandle::None,
+            }))
+        }
+        async fn nack(&mut self, _handle: &crate::source::AckHandle) -> anyhow::Result<()> {
+            self.nacked.lock().unwrap().extend(self.out.take());
+            Ok(())
+        }
+    }
+
+    /// A run read from the source is counted by its own tasks against the
+    /// task cap: one with more than the whole cap could never be admitted
+    /// and is dead-lettered as such; one that fits the cap but not the room
+    /// left is put back, neither a run nor a dead letter; one that fits is
+    /// made. A run cap below zero is no cap.
+    #[tokio::test]
+    async fn a_run_is_counted_by_its_own_tasks_as_it_comes_in() {
+        let path = std::env::temp_dir().join(format!("m54-room-{}.db", uuid::Uuid::new_v4()));
+        let pool = db::init_pool(path.to_str().unwrap()).await.unwrap();
+        let wide = |n: usize| {
+            let tasks: String = (0..n)
+                .map(|i| format!("  - name: t{i}\n    command: [\"true\"]\n"))
+                .collect();
+            format!("name: w{n}\ntasks:\n{tasks}")
+        };
+        // Two tasks in flight, of a cap of four.
+        let two = DagGraph::from_yaml(&wide(2)).unwrap();
+        db::create_run(&pool, &two, &wide(2)).await.unwrap();
+
+        let nacked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let source = NackingSource {
+            messages: [wide(5), wide(3), wide(1)].into(),
+            out: None,
+            nacked: Arc::clone(&nacked),
+        };
+        let metrics = Arc::new(Metrics::new());
+        let (_actor, handle) = IngestActor::spawn(
+            None,
+            IngestActor,
+            IngestArgs {
+                pool: pool.clone(),
+                source: Box::new(source),
+                max_inflight_runs: -1,
+                max_inflight_tasks: 4,
+                team_caps: Arc::new(TeamCaps::off()),
+                exhausted: Arc::new(AtomicBool::new(false)),
+                metrics: Arc::clone(&metrics),
+                source_name: "room".to_string(),
+                max_validation_attempts: 3,
+            },
+        )
+        .await
+        .unwrap();
+        handle.await.unwrap();
+
+        let dead: Vec<(String, String)> = sqlx::query_as("SELECT payload, error FROM dead_letters")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(dead.len(), 1, "{dead:?}");
+        assert_eq!(dead[0].0, wide(5), "five tasks pass a cap of four, whatever finishes");
+        assert!(
+            dead[0].1.contains("MAX_INFLIGHT_TASKS") && dead[0].1.contains("never be admitted"),
+            "{}",
+            dead[0].1
+        );
+        assert_eq!(
+            *nacked.lock().unwrap(),
+            vec![wide(3)],
+            "two in flight and three more pass four: put back for later"
+        );
+        let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM workflow_runs")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(runs, 2, "the one that fits is made beside the one in flight");
+        assert_eq!(metrics.runs_created.load(Ordering::Relaxed), 1);
+
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// SCALE_ROADMAP 1.5: a run whose team is at its cap is put back for
+    /// later, neither a run nor a dead letter, while another team's is made.
+    #[tokio::test]
+    async fn a_team_at_its_cap_is_put_back() {
+        let path = std::env::temp_dir().join(format!("m54-team-{}.db", uuid::Uuid::new_v4()));
+        let pool = db::init_pool(path.to_str().unwrap()).await.unwrap();
+        let of = |team: &str| {
+            format!("name: w\nteam: {team}\ntasks:\n  - name: a\n    command: [\"true\"]\n")
+        };
+        // One of data's runs in flight, of a cap of one.
+        db::create_run(&pool, &DagGraph::from_yaml(&of("data")).unwrap(), &of("data"))
+            .await
+            .unwrap();
+
+        let nacked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let source = NackingSource {
+            messages: [of("data"), of("ml")].into(),
+            out: None,
+            nacked: Arc::clone(&nacked),
+        };
+        let (_actor, handle) = IngestActor::spawn(
+            None,
+            IngestActor,
+            IngestArgs {
+                pool: pool.clone(),
+                source: Box::new(source),
+                max_inflight_runs: 0,
+                max_inflight_tasks: 0,
+                team_caps: Arc::new(TeamCaps::parse("data:1").unwrap()),
+                exhausted: Arc::new(AtomicBool::new(false)),
+                metrics: Arc::new(Metrics::new()),
+                source_name: "team".to_string(),
+                max_validation_attempts: 3,
+            },
+        )
+        .await
+        .unwrap();
+        handle.await.unwrap();
+
+        assert_eq!(*nacked.lock().unwrap(), vec![of("data")], "data at its cap: put back");
+        let made: Vec<String> = sqlx::query_scalar("SELECT team FROM workflow_runs ORDER BY team")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(made, ["data", "ml"], "ml's run made beside data's one in flight");
+        let dead: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dead_letters")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(dead, 0, "a team at its cap is not a poison");
         pool.close().await;
         let _ = std::fs::remove_file(&path);
     }
@@ -604,6 +768,7 @@ mod tests {
                         source: Box::new(src),
                         max_inflight_runs: 64,
                         max_inflight_tasks: 0,
+                        team_caps: Arc::new(TeamCaps::off()),
                         exhausted: Arc::new(AtomicBool::new(false)),
                         metrics: Arc::new(Metrics::new()),
                         source_name: "cursor-test".to_string(),

@@ -128,6 +128,7 @@ tasks:
 | `docker_daemon` | `true`: a Docker daemon of the job's own beside it (below) |
 | `report` | the files the job's steps write of its tests, read when the steps are over (below) |
 | `timeout_secs` | how long the job may run. Without one: `task_defaults.timeout_secs`, else an hour |
+| `stop_grace_secs` | how long its steps have to stop once asked (a cancel, a step's timeout) before they are killed: 0 to 600, 10 unless it says. The step runner's `CI_STEP_GRACE_SECS`, which an `env:` may not set. A step that writes shared state as it stops wants more: `terraform apply` finishes the resource in hand and releases the state's lock ([`examples/ci/terraform`](../examples/ci/terraform)) |
 | anything else | dagron's own task keys, as written: `when`, `with_items`, `with_output_of`, `env_from`, `resources`, `isolation`, `max_attempts`, `approvers`, `command`, … |
 
 - A job has `steps`, or dagron's own `command`, or neither (an approval, a
@@ -310,6 +311,9 @@ tasks:
   The first step starts once every service is ready. A service that is not
   ready in `ready_timeout_secs` (60 unless set), or that stops first, fails
   the job with what the service said, and no step runs.
+  `ready_interval_secs` is waited before each run of `ready`, the first
+  among them, as a health check's interval is, and
+  `ready_probe_timeout_secs` is how long one run may take (10 unless set).
 - A service's `env:` is a list of names and plain values. No secret is
   given to a service, and it is given none of the job's `CI_*` variables.
 - `services` is dagron's own key, and `dagron-ci validate` checks it as

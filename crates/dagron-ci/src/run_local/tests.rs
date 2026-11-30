@@ -611,6 +611,56 @@ fn the_engine_runs_without_its_own_settings() {
     );
 }
 
+/// A run inside a job, as dagron-ci's own tests are in a job dagron-ci runs,
+/// keeps the job's step protocol from its tasks: dagron's settings and the
+/// job's steps are not the run's.
+#[test]
+fn the_engine_keeps_dagron_s_and_the_step_protocol_s_variables_from_its_tasks() {
+    for name in [
+        "DAGRON_CONFIG",
+        "DAGRON_CI_EXEC_IMAGE",
+        "CI_STEP_PROTOCOL",
+        "CI_STEP_COUNT",
+        "CI_STEP_2_RUN",
+        "CI_STEP_1_ENV_TOKEN",
+    ] {
+        assert!(not_inherited(name), "{name}");
+    }
+    for name in [
+        "PATH",
+        "HOME",
+        "CI",
+        "CI_REPO",
+        "CI_STEPS",
+        "GITHUB_SHA",
+        "XDAGRON_X",
+    ] {
+        assert!(!not_inherited(name), "{name}");
+    }
+}
+
+/// Windows reads a variable's name whatever its case, so there a job's
+/// `ci_step_count` is its `CI_STEP_COUNT`, and is kept from the tasks too.
+/// Elsewhere it is another variable, which dagron-ci-exec never reads.
+#[test]
+fn on_windows_the_namespaces_are_matched_whatever_the_case() {
+    for name in [
+        "ci_step_count",
+        "Ci_Step_2_Run",
+        "dagron_config",
+        "Dagron_X",
+    ] {
+        assert!(not_inherited_on(name, true), "{name}");
+        assert!(!not_inherited_on(name, false), "{name}");
+    }
+    for name in ["CI_STEP_COUNT", "DAGRON_CONFIG"] {
+        assert!(not_inherited_on(name, true) && not_inherited_on(name, false));
+    }
+    for name in ["ci_steps", "ci", "path", "xdagron_x", "dagron"] {
+        assert!(!not_inherited_on(name, true), "{name}");
+    }
+}
+
 /// A job that asks for a Docker daemon, which is privileged on this
 /// machine's Docker host, has one only where the run was told it may: the
 /// run stops before it starts, and says which job asked and how.

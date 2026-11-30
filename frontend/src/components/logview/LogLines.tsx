@@ -2,6 +2,7 @@
 
 import { forwardRef, useMemo, useState } from "react";
 import { levelColor } from "@/lib/log-filter";
+import { groupMarks } from "@/lib/log-groups";
 import type { LogLevel } from "@/types/dagron";
 
 /// One rendered line. `task` is set only in the merged workflow view — in a
@@ -55,11 +56,9 @@ function hhmmss(iso: string): string {
   return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}`;
 }
 
-const GROUP = "::group::";
-const ENDGROUP = "::endgroup::";
-
 /// One line as it is drawn: a GitHub workflow's `::group::` line is the
-/// header of the lines up to its `::endgroup::`, which fold under it.
+/// header of the lines up to its `::endgroup::`, which fold under it
+/// (`groupMarks`, which the full-page job log reads them by too).
 interface Row {
   line: RenderedLine;
   /// Set on a group's header: its title and how many lines it holds.
@@ -77,30 +76,21 @@ function groupKey(line: RenderedLine): string {
 }
 
 /// The groups of `lines`, each task's its own (tasks' lines may come in
-/// turn). A group ends at its `::endgroup::`, or at its task's next
-/// `::group::`: GitHub's do not nest.
+/// turn).
 function grouped(lines: RenderedLine[]): Row[] {
-  const rows: Row[] = [];
-  const open = new Map<string, { key: string; header: Row }>();
-  for (const line of lines) {
-    const text = line.text.trimStart();
-    const task = line.task ?? "";
-    const group = open.get(task);
-    if (text.startsWith(GROUP)) {
-      const header: Row = { line, header: { title: text.slice(GROUP.length), size: 0 } };
-      rows.push(header);
-      open.set(task, { key: groupKey(line), header });
-    } else if (text.startsWith(ENDGROUP)) {
-      rows.push({ line, end: true });
-      open.delete(task);
-    } else if (group) {
-      group.header.header!.size += 1;
-      rows.push({ line, within: group.key });
-    } else {
-      rows.push({ line });
-    }
-  }
-  return rows;
+  const marks = groupMarks(
+    lines.map((l) => l.text),
+    (i) => lines[i].task ?? "",
+  );
+  return lines.map((line, i) => {
+    const m = marks[i];
+    return {
+      line,
+      header: m.header && { title: m.header.title, size: m.header.size },
+      within: m.within != null ? groupKey(lines[m.within]) : undefined,
+      end: m.end,
+    };
+  });
 }
 
 const LogLines = forwardRef<HTMLDivElement, LogLinesProps>(function LogLines(

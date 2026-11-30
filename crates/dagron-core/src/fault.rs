@@ -466,46 +466,69 @@ pub fn xid_is_fatal(xid: u32) -> bool {
 /// Extract an XID code from a driver line: `NVRM: Xid (PCI:0000:1b:00): 79, ...`
 /// or DCGM's `XID 79`. Returns the first code found.
 pub fn parse_xid(line: &str) -> Option<u32> {
-    let lower = line.to_ascii_lowercase();
-    let at = lower.find("xid")?;
-    // Walk forward to the first digit run, but stop at a newline so a stray
-    // "Xid" in one line cannot borrow a number from the next.
-    let rest = &line[at + 3..];
-    let mut digits = String::new();
-    for ch in rest.chars() {
-        if ch == '\n' {
-            break;
-        }
-        if ch.is_ascii_digit() {
-            digits.push(ch);
-        } else if !digits.is_empty() {
-            break;
-        } else if ch == ':' || ch == '(' {
-            // `Xid (PCI:0000:1b:00): 79` — the PCI BDF is hex and would be read
-            // as the code. Skip to after the closing paren when one is present.
-            if ch == '(' {
-                if let Some(close) = rest.find(')') {
-                    return parse_first_number(&rest[close + 1..]);
-                }
-            }
-        }
-    }
-    digits.parse().ok()
+    find_xid(line).map(|(code, _)| code)
 }
 
-fn parse_first_number(s: &str) -> Option<u32> {
-    let mut digits = String::new();
-    for ch in s.chars() {
-        if ch == '\n' {
-            break;
+/// The first XID in `text` and the line it is on.
+///
+/// `xid` must be a word of its own, followed by its code: `Xid 79`, `XID: 79`,
+/// `Xid (PCI:0000:1b:00): 79`, or the Kubernetes device plugin's
+/// `XidCriticalError: Xid=79 on Device=GPU-…`. Anything looser reads a build
+/// log as a driver fault: cargo's `Compiling unicode-xid v0.2.6` was XID 0,
+/// and the task's failure was filed as a device fault and retried on that
+/// budget. `xid=` is a common key in other logs, so it is read as a code only
+/// on a line that names the GPU the device plugin's way.
+fn find_xid(text: &str) -> Option<(u32, &str)> {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.';
+    let mut from = 0;
+    while let Some(i) = lower[from..].find("xid") {
+        let at = from + i;
+        from = at + 3;
+        if (at > 0 && word(bytes[at - 1])) || bytes.get(at + 3).is_some_and(|&b| word(b)) {
+            continue;
         }
-        if ch.is_ascii_digit() {
-            digits.push(ch);
-        } else if !digits.is_empty() {
-            break;
+        let start = text[..at].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let end = text[at..].find('\n').map(|i| at + i).unwrap_or(text.len());
+        let line = &lower[start..end];
+        let equals = line.contains("xidcriticalerror") || line.contains("device=gpu-");
+        if let Some(code) = xid_code(&text[at + 3..], equals) {
+            return Some((code, text[start..end].trim()));
         }
     }
-    digits.parse().ok()
+    None
+}
+
+/// The code right after `xid`: spaces, an optional `(PCI:…)` (its BDF is hex
+/// and would read as the code), an optional `:` (or `=`, where `equals`),
+/// then the digits, on the same line.
+fn xid_code(rest: &str, equals: bool) -> Option<u32> {
+    let mut s = rest.trim_start_matches([' ', '\t']);
+    if let Some(inner) = s.strip_prefix('(') {
+        let close = inner.find(')')?;
+        if inner[..close].contains('\n') {
+            return None;
+        }
+        s = inner[close + 1..].trim_start_matches([' ', '\t']);
+    }
+    let separators: &[char] = if equals { &[':', '='] } else { &[':'] };
+    if let Some(after) = s.strip_prefix(separators) {
+        s = after.trim_start_matches([' ', '\t']);
+    }
+    let len = s.bytes().take_while(u8::is_ascii_digit).count();
+    // The digits end the code: `79,` and `79.` do, `79a` and a version's
+    // `0.2` do not.
+    let tail = &s.as_bytes()[len..];
+    let more = match tail {
+        [b'.', d, ..] => d.is_ascii_digit(),
+        [c, ..] => c.is_ascii_alphanumeric(),
+        [] => false,
+    };
+    if len == 0 || more {
+        return None;
+    }
+    s[..len].parse().ok()
 }
 
 /// One signature in the text classifier: a needle, the class it implies, and
@@ -634,17 +657,17 @@ pub fn classify_text(text: &str) -> Option<Classification> {
 
     // XID first: a driver-reported code is stronger than any prose, and it
     // carries a number we can map precisely rather than a phrase we matched.
-    if lower.contains("xid") {
-        if let Some(code) = parse_xid(text) {
-            if let Some(class) = xid_class(code) {
-                let line = line_containing(text, &lower, "xid").unwrap_or(text);
-                return Some(Classification::new(class, Confidence::High, line));
-            }
-            // A code we do not have a mapping for. Say so as GpuXid with low
-            // confidence rather than inventing a disposition for it.
-            let line = line_containing(text, &lower, "xid").unwrap_or(text);
-            return Some(Classification::new(FaultClass::GpuXid, Confidence::Low, line));
+    if let Some((code, line)) = find_xid(text) {
+        if let Some(class) = xid_class(code) {
+            return Some(Classification::new(class, Confidence::High, line));
         }
+        // A code we do not have a mapping for. Say so as GpuXid with low
+        // confidence rather than inventing a disposition for it.
+        return Some(Classification::new(
+            FaultClass::GpuXid,
+            Confidence::Low,
+            line,
+        ));
     }
 
     // Table order is the priority; the first signature that appears anywhere in
@@ -662,11 +685,83 @@ pub fn classify_text(text: &str) -> Option<Classification> {
 /// signature). Byte offsets are shared because `to_ascii_lowercase` is
 /// length-preserving — a Unicode-aware lowercase would not be, which is exactly
 /// why this uses the ASCII one.
+///
+/// Two kinds of match are passed over, and the scan goes on past them:
+///
+/// - **a needle inside an identifier.** A needle that begins (or ends) with a
+///   letter or digit counts only where the byte before (after) it is not one,
+///   nor `_` or `-`. Test names, crate names, symbols and file names are
+///   written that way, and carry words that are faults in prose: cargo
+///   printed
+///   `test db::sqlite::tests::reclass_ready_tasks_moves_only_aged_or_preempted ... ok`
+///   in a failed build, which was filed `preemption` and retried as a platform
+///   fault. A needle that ends in `_` (`ibv_`) is a prefix of an identifier on
+///   purpose, and is held to the boundary before it alone.
+/// - **a needle in a test's name, where a test harness names one**
+///   ([`test_name_in`]): the name says what the test is about, never a fault
+///   of the node. Only the name is passed over: what the line says after it
+///   (`test x ... CUDA out of memory`, where a test's own output follows its
+///   name) is read as any line is.
 fn line_containing<'a>(text: &'a str, lower: &str, needle: &str) -> Option<&'a str> {
-    let at = lower.find(needle)?;
-    let start = text[..at].rfind('\n').map(|i| i + 1).unwrap_or(0);
-    let end = text[at..].find('\n').map(|i| at + i).unwrap_or(text.len());
-    Some(text[start..end].trim())
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    let (first, last) = (*needle.as_bytes().first()?, *needle.as_bytes().last()?);
+    let bytes = lower.as_bytes();
+    lower.match_indices(needle).find_map(|(at, _)| {
+        let end_of = at + needle.len();
+        if ident(first) && at > 0 && ident(bytes[at - 1]) {
+            return None;
+        }
+        if ident(last) && last != b'_' && bytes.get(end_of).is_some_and(|&b| ident(b)) {
+            return None;
+        }
+        let start = text[..at].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let end = text[at..].find('\n').map(|i| at + i).unwrap_or(text.len());
+        let raw = &text[start..end];
+        let line = raw.trim();
+        // Where the trimmed line begins in the text.
+        let from = start + (raw.len() - raw.trim_start().len());
+        let named = test_name_in(line)
+            .is_some_and(|name| at >= from + name.start && end_of <= from + name.end);
+        (!named).then_some(line)
+    })
+}
+
+/// Where in `line` (trimmed) a test harness names a test, as cargo and
+/// libtest print one; `None` for any other line:
+///
+/// - `test <name> ... <result>`, and rustdoc's
+///   `test <file> - <item> (line <n>) ... <result>`: the name, and not what
+///   follows it, which may be the test's own output;
+/// - `---- <name> stdout ----` (or `stderr`), a failure's heading;
+/// - `thread '<name>' panicked at …`: the name between the quotes;
+/// - a failures summary's entry, the name alone on its line (`a::b::c`).
+fn test_name_in(line: &str) -> Option<std::ops::Range<usize>> {
+    let one_word = |s: &str| !s.is_empty() && !s.contains(char::is_whitespace);
+    let doc_test = |s: &str| s.contains(" - ") && s.ends_with(')') && s.contains(" (line ");
+    if let Some(rest) = line.strip_prefix("test ") {
+        if let Some((name, _)) = rest.split_once(" ... ") {
+            if one_word(name) || doc_test(name) {
+                return Some(5..5 + name.len());
+            }
+        }
+    }
+    if let Some(name) = line.strip_prefix("---- ").and_then(|rest| {
+        rest.strip_suffix(" stdout ----")
+            .or_else(|| rest.strip_suffix(" stderr ----"))
+    }) {
+        if one_word(name) {
+            return Some(5..5 + name.len());
+        }
+    }
+    if let Some((name, _)) = line
+        .strip_prefix("thread '")
+        .and_then(|rest| rest.split_once("' panicked"))
+    {
+        if one_word(name) {
+            return Some(8..8 + name.len());
+        }
+    }
+    (one_word(line) && line.contains("::")).then_some(0..line.len())
 }
 
 #[cfg(test)]
@@ -726,6 +821,124 @@ mod tests {
         assert_eq!(parse_xid(line), Some(79));
         assert_eq!(parse_xid("[1234.5] XID 48 on GPU 3"), Some(48));
         assert_eq!(parse_xid("no code here"), None);
+        assert_eq!(
+            parse_xid("node-47 GPU 3: Xid 79 fell off the bus"),
+            Some(79)
+        );
+        assert_eq!(parse_xid("Xid 48: Double Bit ECC Error"), Some(48));
+        assert_eq!(parse_xid("XID: 13"), Some(13));
+    }
+
+    #[test]
+    fn the_device_plugins_xid_equals_form_is_a_driver_fault() {
+        // NVIDIA's Kubernetes device plugin, on a node's own log. The first
+        // `xid` is part of `XidCriticalError` and is passed over; `Xid=79` is
+        // the code.
+        let line = "XidCriticalError: Xid=79 on Device=GPU-5b9f3c2a, the device will go unhealthy.";
+        assert_eq!(parse_xid(line), Some(79));
+        assert_eq!(
+            classify_text(line).unwrap().class,
+            FaultClass::GpuFallenOffBus
+        );
+        assert_eq!(
+            parse_xid("XidCriticalError: Xid = 48 on Device=GPU-1"),
+            Some(48)
+        );
+        // A version after `=` is still no code.
+        assert_eq!(parse_xid("xid=0.2.6"), None);
+    }
+
+    #[test]
+    fn xid_equals_elsewhere_is_a_key_not_a_driver_fault() {
+        // `xid=` is a common key (transaction ids, request ids). Without the
+        // device plugin's naming of a GPU on the line it is no code, and the
+        // scan goes on to a real driver line after it.
+        assert_eq!(parse_xid("[xid=0] ERROR: relation does not exist"), None);
+        assert_eq!(parse_xid("commit xid=12345 applied"), None);
+        assert_eq!(parse_xid("Xid = 48"), None);
+        let log = "[xid=0] ERROR: relation does not exist\nNVRM: Xid (PCI:0000:1b:00): 79, GPU has fallen off the bus";
+        let c = classify_text(log).unwrap();
+        assert_eq!(c.class, FaultClass::GpuFallenOffBus);
+        assert!(c.evidence.starts_with("NVRM: Xid"), "{}", c.evidence);
+    }
+
+    #[test]
+    fn a_crate_named_xid_is_no_driver_fault() {
+        // Cargo prints these in most Rust builds. Read as XIDs, a failed build
+        // was filed `gpu-xid` and spent the infrastructure budget: five tries.
+        for line in [
+            "   Compiling unicode-xid v0.2.6",
+            "   Compiling xid v1.1.1",
+            "  Downloaded unicode_xid 0.2.6",
+            "    Checking proc-macro2 v1.0.95 (unicode-xid 0.2)",
+            "error: could not compile `unicode-xid` (lib)",
+            "the xid of this object is unknown",
+        ] {
+            assert_eq!(parse_xid(line), None, "{line}");
+        }
+        let log =
+            "   Compiling unicode-xid v0.2.6\nerror[E0425]: cannot find value `x` in this scope\n";
+        assert_eq!(classify_text(log), None);
+    }
+
+    #[test]
+    fn a_test_named_for_a_fault_is_no_fault() {
+        // Cargo printed the first of these in a build whose step then failed
+        // for want of a Docker daemon: filed `preemption`, a platform fault,
+        // the job was run three times.
+        for line in [
+            "test db::sqlite::tests::reclass_ready_tasks_moves_only_aged_or_preempted ... ok",
+            "test sched::tests::preempted ... ok",
+            "test sched::tests::node_failure_is_retried ... FAILED",
+            "---- sched::tests::preempted stdout ----",
+            "thread 'sched::tests::preempted' panicked at src/sched.rs:40:9:",
+            "    sched::tests::preempted",
+            "test src/lib.rs - Sched::preempted (line 12) ... FAILED",
+            "   Compiling preempted-queue v0.1.0",
+            "error: could not compile `oomkilled_watch` (lib)",
+            "src/ecc_error.rs:12:5: warning: unused variable",
+        ] {
+            assert_eq!(classify_text(line), None, "{line}");
+        }
+        let log = "\
+test db::sqlite::tests::reclass_ready_tasks_moves_only_aged_or_preempted ... ok
+docker: Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?.";
+        assert_eq!(classify_text(log), None);
+    }
+
+    #[test]
+    fn a_fault_after_a_test_named_for_one_is_still_found() {
+        let log = "\
+test sched::tests::preempted ... ok
+Error: the pod was preempted by a higher-priority pod";
+        let c = classify_text(log).unwrap();
+        assert_eq!(c.class, FaultClass::Preemption);
+        assert!(c.evidence.starts_with("Error: the pod"), "{}", c.evidence);
+        // Only the name is passed over: what follows it on the line, a
+        // test's own output with `--nocapture`, or a panic's message as Rust
+        // before 1.73 printed it, is read.
+        let c = classify_text("test train::tests::step ... CUDA out of memory").unwrap();
+        assert_eq!(c.class, FaultClass::GpuOom);
+        let c = classify_text(
+            "thread 'train::tests::preempted' panicked at 'CUDA out of memory', src/t.rs:1:1",
+        )
+        .unwrap();
+        assert_eq!(c.class, FaultClass::GpuOom);
+        // A needle that ends with `_` is the start of a name on purpose.
+        let c = classify_text("libibverbs: ibv_create_qp failed").unwrap();
+        assert_eq!(c.class, FaultClass::FabricIb);
+        // And words a fault is written in, between punctuation, still count.
+        let c = classify_text("slurmstepd: *** JOB 42 CANCELLED (PREEMPTED) ***").unwrap();
+        assert_eq!(c.class, FaultClass::Preemption);
+    }
+
+    #[test]
+    fn a_real_xid_after_a_crate_named_xid_is_still_found() {
+        // The first `xid` in the text is the crate; the driver's line is later.
+        let log = "   Compiling unicode-xid v0.2.6\nNVRM: Xid (PCI:0000:1b:00): 79, GPU has fallen off the bus";
+        let c = classify_text(log).unwrap();
+        assert_eq!(c.class, FaultClass::GpuFallenOffBus);
+        assert!(c.evidence.starts_with("NVRM: Xid"));
     }
 
     #[test]

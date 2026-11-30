@@ -54,15 +54,20 @@ export function statusNodeHeight(d: {
   templateRef?: string | null;
   workflowRef?: string | null;
   dockerImage?: string | null;
+  step?: string | null;
   loop?: unknown;
+  /// One row each: a sensor, an approval gate, a cache, a hook, env_from.
+  kinds?: unknown[];
 }): number {
   const isWorkflowRef = Boolean(d.workflowRef);
   const isTemplate = Boolean(d.templateRef);
   const midRows =
     Number(isWorkflowRef) +
     Number(isTemplate) +
-    Number(!isWorkflowRef && !isTemplate && Boolean(d.dockerImage)) +
-    Number(Boolean(d.loop));
+    // A step task shows its step on the row an image would take.
+    Number(!isWorkflowRef && !isTemplate && (Boolean(d.dockerImage) || Boolean(d.step))) +
+    Number(Boolean(d.loop)) +
+    (d.kinds?.length ?? 0);
   return NODE_H + midRows * NODE_MID_ROW;
 }
 

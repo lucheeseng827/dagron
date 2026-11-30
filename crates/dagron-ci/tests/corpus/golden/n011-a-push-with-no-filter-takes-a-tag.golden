@@ -67,8 +67,15 @@ tasks:
     done
     ci_run() {
       if [ "$1" -gt 0 ]; then
-        if command -v timeout >/dev/null 2>&1; then
-          timeout -k 10 "$1" sh -ec "$2"
+        if [ -n "${ci_timeout:-}" ]; then
+          # The job's grace to stop, as dagron-ci-exec gives it (10 s
+          # unset); 0 is none: `-k 0` would mean never kill.
+          ci_grace="${CI_STEP_GRACE_SECS:-10}"
+          if [ "$ci_grace" -eq 0 ]; then
+            "$ci_timeout" -s KILL "$1" sh -ec "$2"
+          else
+            "$ci_timeout" -k "$ci_grace" "$1" sh -ec "$2"
+          fi
           return $?
         fi
         printf '%s\n' "::dagron-ci::warning::no timeout(1) in this image; the step runs without its $1 s limit" >&2

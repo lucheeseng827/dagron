@@ -62,10 +62,10 @@
 //!   column that is zoned on one side and not on the other compares instants against
 //!   wall-clock readings, and differs unless the readings were UTC.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde_json::{Map, Value};
 
 use crate::Engine;
@@ -561,31 +561,170 @@ pub enum Which {
     Target,
 }
 
-/// The one-row query that fingerprints `side`: `row_count` and `checksum`, both as
-/// text, because a sum this wide is a type some transports cannot decode.
-pub fn checksum_sql(side: &Side, pairs: &[Pair], which: Which) -> String {
+/// The rows the checksum sums, each with its 60-bit hash as `freshet_h` and, when
+/// `shown`, its columns as text, as the store prints them.
+fn hashed(side: &Side, pairs: &[Pair], which: Which, shown: bool) -> String {
     let e = side.engine;
+    let column = |p: &Pair| match which {
+        Which::Source => p.source.clone(),
+        Which::Target => p.target.clone(),
+    };
     let cells: Vec<String> = pairs
         .iter()
         .map(|p| {
-            let col = match which {
-                Which::Source => &p.source,
-                Which::Target => &p.target,
-            };
+            let col = column(p);
             let expr = canonical(e, &format!("freshet_rows.{}", quoted(e, &col.name)), p.compare, col.family);
             cell(e, &expr)
         })
         .collect();
     let row = cells.join("\n      || ");
+    let shown: String = if shown {
+        pairs
+            .iter()
+            .map(|p| format!(",\n         CAST(freshet_rows.{q} AS {t}) AS {q}", q = quoted(e, &column(p).name), t = text_type(e)))
+            .collect()
+    } else {
+        String::new()
+    };
     let filter = side.predicate.as_ref().map(|p| format!("\n  WHERE {p}")).unwrap_or_default();
-    let t = text_type(e);
     format!(
-        "SELECT CAST(COUNT(*) AS {t}) AS row_count,\n       CAST(COALESCE(SUM(CAST(freshet_h AS {w})), 0) AS {t}) AS checksum\n\
-         FROM (\n  SELECT {h} AS freshet_h\n  FROM {rel} AS freshet_rows{filter}\n) AS freshet_parity",
-        w = wide_decimal(e),
+        "SELECT {h} AS freshet_h{shown}\n  FROM {rel} AS freshet_rows{filter}",
         h = row_hash(e, &format!("\n         {row}\n      ")),
         rel = side.relation,
     )
+}
+
+/// The one-row query that fingerprints `side`: `row_count` and `checksum`, both as
+/// text, because a sum this wide is a type some transports cannot decode.
+pub fn checksum_sql(side: &Side, pairs: &[Pair], which: Which) -> String {
+    let e = side.engine;
+    let t = text_type(e);
+    format!(
+        "SELECT CAST(COUNT(*) AS {t}) AS row_count,\n       CAST(COALESCE(SUM(CAST(freshet_h AS {w})), 0) AS {t}) AS checksum\n\
+         FROM (\n  {rows}\n) AS freshet_parity",
+        w = wide_decimal(e),
+        rows = hashed(side, pairs, which, false),
+    )
+}
+
+/// The buckets a difference is narrowed into, by the row hash's residue. Each holds
+/// about 1/4096 of the rows compared, and the list of them fits one read.
+pub const BUCKETS: u32 = 4096;
+
+/// Each bucket's `row_count` and `checksum`, one row per bucket that has rows. A
+/// bucket whose numbers differ between the sides holds a row that differs.
+pub fn buckets_sql(side: &Side, pairs: &[Pair], which: Which) -> String {
+    let e = side.engine;
+    let t = text_type(e);
+    format!(
+        "SELECT CAST(MOD(freshet_h, {BUCKETS}) AS {t}) AS bucket,\n       CAST(COUNT(*) AS {t}) AS row_count,\n       \
+         CAST(SUM(CAST(freshet_h AS {w})) AS {t}) AS checksum\n\
+         FROM (\n  {rows}\n) AS freshet_parity\nGROUP BY MOD(freshet_h, {BUCKETS})",
+        w = wide_decimal(e),
+        rows = hashed(side, pairs, which, false),
+    )
+}
+
+/// The row hashes in `buckets`, each with how many rows carry it.
+pub fn hashes_sql(side: &Side, pairs: &[Pair], which: Which, buckets: &[u32]) -> String {
+    let e = side.engine;
+    let t = text_type(e);
+    let list: Vec<String> = buckets.iter().map(u32::to_string).collect();
+    format!(
+        "SELECT CAST(freshet_h AS {t}) AS hash, CAST(COUNT(*) AS {t}) AS copies\n\
+         FROM (\n  {rows}\n) AS freshet_parity\nWHERE MOD(freshet_h, {BUCKETS}) IN ({list})\nGROUP BY freshet_h",
+        rows = hashed(side, pairs, which, false),
+        list = list.join(", "),
+    )
+}
+
+/// The rows whose hash is one of `hashes`, each column as text. A hash is the
+/// decimal [`read_hashes`] gives, digits only, so it is safe as a literal.
+pub fn rows_sql(side: &Side, pairs: &[Pair], which: Which, hashes: &[String]) -> String {
+    debug_assert!(hashes.iter().all(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_digit())));
+    format!(
+        "SELECT *\nFROM (\n  {rows}\n) AS freshet_parity\nWHERE freshet_h IN ({list})\nLIMIT {limit}",
+        rows = hashed(side, pairs, which, true),
+        list = hashes.join(", "),
+        limit = MAX_SHOWN_ROWS,
+    )
+}
+
+/// The most rows [`rows_sql`] reads: a hash a whole block of duplicates shares
+/// would otherwise bring every copy.
+pub const MAX_SHOWN_ROWS: usize = 1000;
+
+/// An integer a query returned as text (or as a number), digits only: `123.0` and
+/// `0123` are both `123`.
+fn integer(row: &Map<String, Value>, key: &str) -> Result<String> {
+    let v = row
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v)
+        .ok_or_else(|| anyhow::anyhow!("the query returned no `{key}`"))?;
+    let raw = match v {
+        Value::String(s) => s.trim().to_string(),
+        Value::Number(n) => n.to_string(),
+        other => bail!("`{key}` came back as {other}, not a number"),
+    };
+    let digits = raw.split('.').next().unwrap_or("").trim_start_matches('+');
+    let (sign, body) = digits.strip_prefix('-').map(|b| ("-", b)).unwrap_or(("", digits));
+    if body.is_empty() || !body.bytes().all(|b| b.is_ascii_digit()) || raw.split('.').nth(1).is_some_and(|f| f.bytes().any(|b| b != b'0')) {
+        bail!("`{key}` came back as '{raw}', not an integer");
+    }
+    let body = body.trim_start_matches('0');
+    Ok(if body.is_empty() { "0".into() } else { format!("{sign}{body}") })
+}
+
+/// The hash of a row [`rows_sql`] returned.
+pub fn hash_of(row: &Map<String, Value>) -> Result<String> {
+    integer(row, "freshet_h")
+}
+
+/// [`buckets_sql`]'s answer: bucket → (row count, checksum).
+pub fn read_buckets(rows: &[Map<String, Value>]) -> Result<BTreeMap<u32, (String, String)>> {
+    rows.iter()
+        .map(|row| {
+            let bucket: u32 = integer(row, "bucket")?.parse().context("a bucket out of range")?;
+            Ok((bucket, (integer(row, "row_count")?, integer(row, "checksum")?)))
+        })
+        .collect()
+}
+
+/// The buckets whose numbers are not the same on both sides, a bucket only one side
+/// has included.
+pub fn differing_buckets(source: &BTreeMap<u32, (String, String)>, target: &BTreeMap<u32, (String, String)>) -> Vec<u32> {
+    let ids: BTreeSet<u32> = source.keys().chain(target.keys()).copied().collect();
+    ids.into_iter().filter(|b| source.get(b) != target.get(b)).collect()
+}
+
+/// [`hashes_sql`]'s answer: hash → copies.
+pub fn read_hashes(rows: &[Map<String, Value>]) -> Result<BTreeMap<String, u64>> {
+    rows.iter()
+        .map(|row| Ok((integer(row, "hash")?, integer(row, "copies")?.parse().context("a count out of range")?)))
+        .collect()
+}
+
+/// Rows one side has more copies of than the other: the hash, and how many more.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Excess {
+    pub hash: String,
+    pub copies: u64,
+}
+
+/// The multiset difference of two sides' hashes: what the source has that the
+/// target does not, then the other way. A changed row is one of each, its old
+/// version on the source and its new one on the target.
+pub fn excess(source: &BTreeMap<String, u64>, target: &BTreeMap<String, u64>) -> (Vec<Excess>, Vec<Excess>) {
+    let over = |a: &BTreeMap<String, u64>, b: &BTreeMap<String, u64>| -> Vec<Excess> {
+        a.iter()
+            .filter_map(|(hash, &n)| {
+                let m = b.get(hash).copied().unwrap_or(0);
+                (n > m).then(|| Excess { hash: hash.clone(), copies: n - m })
+            })
+            .collect()
+    };
+    (over(source, target), over(target, source))
 }
 
 /// One side's answer.
@@ -602,26 +741,7 @@ impl Fingerprint {
     /// difference in data.
     pub fn from_rows(rows: &[Map<String, Value>]) -> Result<Fingerprint> {
         let [row] = rows else { bail!("the checksum query returned {} rows, not one", rows.len()) };
-        let get = |key: &str| -> Result<String> {
-            let v = row
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(key))
-                .map(|(_, v)| v)
-                .ok_or_else(|| anyhow::anyhow!("the checksum query returned no `{key}`"))?;
-            let raw = match v {
-                Value::String(s) => s.trim().to_string(),
-                Value::Number(n) => n.to_string(),
-                other => bail!("`{key}` came back as {other}, not a number"),
-            };
-            // Normalise `123.0`, `0123`: an integer, digits only.
-            let digits = raw.split('.').next().unwrap_or("").trim_start_matches('+');
-            let (sign, body) = digits.strip_prefix('-').map(|b| ("-", b)).unwrap_or(("", digits));
-            if body.is_empty() || !body.bytes().all(|b| b.is_ascii_digit()) || raw.split('.').nth(1).is_some_and(|f| f.bytes().any(|b| b != b'0')) {
-                bail!("`{key}` came back as '{raw}', not an integer");
-            }
-            let body = body.trim_start_matches('0');
-            Ok(if body.is_empty() { "0".into() } else { format!("{sign}{body}") })
-        };
+        let get = |key: &str| integer(row, key);
         Ok(Fingerprint { row_count: get("row_count")?, checksum: get("checksum")? })
     }
 }
@@ -803,5 +923,77 @@ mod tests {
         assert_eq!(fp, Fingerprint { row_count: "0".into(), checksum: "0".into() });
         assert!(Fingerprint::from_rows(&[row(&[("row_count", "1.5"), ("checksum", "1")])]).is_err());
         assert!(Fingerprint::from_rows(&[]).is_err());
+    }
+
+    fn pairs_of(names: &[&str]) -> Vec<Pair> {
+        names
+            .iter()
+            .map(|n| Pair { source: col(n, Family::Text), target: col(&n.to_uppercase(), Family::Text), compare: CompareAs::Text })
+            .collect()
+    }
+
+    /// Every narrowing query hashes rows exactly as the checksum does: the same
+    /// subquery, so a bucket's numbers add up to the checksum's.
+    #[test]
+    fn narrowing_hashes_rows_as_the_checksum_does() {
+        let pairs = pairs_of(&["note"]);
+        for engine in [Engine::Postgres, Engine::Redshift, Engine::Snowflake, Engine::BigQuery, Engine::Databricks] {
+            let side = side(engine, Some("analytics"), "events");
+            let checksum = checksum_sql(&side, &pairs, Which::Source);
+            let inner = &checksum[checksum.find("  SELECT").unwrap()..checksum.find(") AS freshet_parity").unwrap()];
+            for sql in [
+                buckets_sql(&side, &pairs, Which::Source),
+                hashes_sql(&side, &pairs, Which::Source, &[7]),
+            ] {
+                assert!(sql.contains(inner), "{engine:?}: {sql}");
+            }
+            let buckets = buckets_sql(&side, &pairs, Which::Source);
+            assert!(buckets.contains("MOD(freshet_h, 4096) AS ") && buckets.ends_with("GROUP BY MOD(freshet_h, 4096)"), "{buckets}");
+            assert!(buckets.contains(&format!("AS {}) AS checksum", text_type(engine))), "{buckets}");
+        }
+    }
+
+    #[test]
+    fn narrowing_reads_only_the_buckets_and_rows_that_differ() {
+        let pairs = pairs_of(&["note"]);
+        let pg = side(Engine::Postgres, None, "events");
+        let hashes = hashes_sql(&pg, &pairs, Which::Source, &[3, 4095]);
+        assert!(hashes.contains("WHERE MOD(freshet_h, 4096) IN (3, 4095)\nGROUP BY freshet_h"), "{hashes}");
+        let rows = rows_sql(&pg, &pairs, Which::Target, &["123".into(), "456".into()]);
+        assert!(rows.contains("CAST(freshet_rows.\"NOTE\" AS TEXT) AS \"NOTE\""), "the side's own column, as text: {rows}");
+        assert!(rows.contains("WHERE freshet_h IN (123, 456)\nLIMIT 1000"), "{rows}");
+        assert!(rows.contains("WHERE dt IN (DATE '2026-06-20')"), "inside the partition: {rows}");
+        let bq = rows_sql(&side(Engine::BigQuery, Some("proj.analytics"), "events"), &pairs, Which::Source, &["1".into()]);
+        assert!(bq.contains("CAST(freshet_rows.`note` AS STRING) AS `note`"), "{bq}");
+    }
+
+    #[test]
+    fn a_bucket_differs_when_its_numbers_do_or_one_side_lacks_it() {
+        let source = read_buckets(&[
+            row(&[("bucket", "1"), ("row_count", "2"), ("checksum", "10")]),
+            row(&[("bucket", "2"), ("row_count", "1"), ("checksum", "5")]),
+            row(&[("bucket", "3"), ("row_count", "1"), ("checksum", "7")]),
+        ])
+        .unwrap();
+        let target = read_buckets(&[
+            row(&[("BUCKET", "1"), ("ROW_COUNT", "2.0"), ("CHECKSUM", "010")]),
+            row(&[("bucket", "2"), ("row_count", "1"), ("checksum", "6")]),
+            row(&[("bucket", "9"), ("row_count", "1"), ("checksum", "9")]),
+        ])
+        .unwrap();
+        assert_eq!(differing_buckets(&source, &target), [2, 3, 9], "a spelling is not a difference; a missing bucket is");
+    }
+
+    #[test]
+    fn the_excess_is_what_one_side_has_more_copies_of() {
+        let source = read_hashes(&[row(&[("hash", "11"), ("copies", "1")]), row(&[("hash", "22"), ("copies", "1")])]).unwrap();
+        let target = read_hashes(&[row(&[("hash", "11"), ("copies", "2")]), row(&[("hash", "33"), ("copies", "1")])]).unwrap();
+        let (only_source, only_target) = excess(&source, &target);
+        assert_eq!(only_source, [Excess { hash: "22".into(), copies: 1 }]);
+        assert_eq!(
+            only_target,
+            [Excess { hash: "11".into(), copies: 1 }, Excess { hash: "33".into(), copies: 1 }],
+            "a duplicate is one more copy, and a new value a row the source lacks"
+        );
     }
 }

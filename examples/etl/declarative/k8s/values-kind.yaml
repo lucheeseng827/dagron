@@ -1,0 +1,26 @@
+# DO NOT USE as a starting point for a real install: kind and laptop only.
+# Layered on the dagron chart (terraform/charts/dagron in the source tree,
+# charts/dagron in the mirror) for kind-e2e.sh: a throwaway cluster, the chart's
+# own Postgres, and the S3 keys the s3-compatible library reads. Not a
+# production values file: the passwords here are throwaway.
+engine:
+  image: docker.io/mancube/dagron-engine:0.11.1
+  # What `value_from: { secret: S3_… }` resolves to when no dagron environment
+  # holds it: the engine's own DAGRON_SECRET_<NAME>, here from minio.yaml's
+  # Secret. On a real cluster, keep keys in a dagron environment instead, or
+  # use workload identity and no keys at all.
+  extraEnv:
+    - name: DAGRON_SECRET_S3_ACCESS_KEY_ID
+      valueFrom: { secretKeyRef: { name: etl-s3, key: access-key } }
+    - name: DAGRON_SECRET_S3_SECRET_ACCESS_KEY
+      valueFrom: { secretKeyRef: { name: etl-s3, key: secret-key } }
+postgres:
+  enabled: true
+  password: dagron-kind-pw
+  storage: 1Gi
+dagronApi:
+  enabled: true
+  image: docker.io/mancube/dagron-api:0.11.1
+  cookieSecure: false            # reached by port-forward, plain HTTP
+  jwtSecret: "kind-only-jwt-signing-key-0123456789abcdef"
+  admin: { email: admin@local, name: Administrator, password: dagron-admin }

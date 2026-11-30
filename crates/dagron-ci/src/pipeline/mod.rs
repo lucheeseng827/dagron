@@ -86,6 +86,7 @@ pub const SAFE_PARAMETERS: &[&str] = &[
 /// dagron's task keys (`dagron-core`'s `TaskSpec`, `type` for `task_type`).
 /// Kept in step with it by `tests/dagron_keys.rs`, which reads that struct.
 pub const DAGRON_TASK_KEYS: &[&str] = &[
+    "agent",
     "allow_failure",
     "artifact_api",
     "approval_message",
@@ -129,6 +130,7 @@ pub const DAGRON_TASK_KEYS: &[&str] = &[
     "runner_class",
     "service_account",
     "services",
+    "step",
     "template",
     "timeout_secs",
     "tokens",
@@ -136,6 +138,7 @@ pub const DAGRON_TASK_KEYS: &[&str] = &[
     "type",
     "wait",
     "when",
+    "with",
     "with_items",
     "with_output_of",
     "with_param",
@@ -163,6 +166,7 @@ pub const DAGRON_SPEC_KEYS: &[&str] = &[
     "tags",
     "task_defaults",
     "tasks",
+    "team",
     "templates",
     "use",
     "when_full",
@@ -170,6 +174,17 @@ pub const DAGRON_SPEC_KEYS: &[&str] = &[
 
 /// The task keys that are the pipeline's own, beside `steps`.
 const OWN_TASK_KEYS: &[&str] = &["report"];
+
+/// A job's own key that the compiler turns into a variable of the task:
+/// `stop_grace_secs`, how long the job's steps are given to stop, once asked
+/// (a cancel, a step's timeout), before they are killed. It is the step
+/// runner's `CI_STEP_GRACE_SECS`, which the executors give the task's
+/// container or process the same of, and which an `env:` may not name: a
+/// pipeline asks for it here. Ten seconds unless it does; a step that writes
+/// shared state as it stops (`terraform apply` releasing its lock) wants
+/// more. At most [`MAX_STOP_GRACE_SECS`].
+pub const STOP_GRACE_KEY: &str = "stop_grace_secs";
+pub const MAX_STOP_GRACE_SECS: u64 = 600;
 
 /// The kinds of report a task may say it writes, and how many of each.
 const REPORT_KINDS: &[&str] = &["junit", "sarif"];
@@ -213,6 +228,8 @@ pub const SERVICE_KEYS: &[&str] = &[
     "image",
     "name",
     "ready",
+    "ready_interval_secs",
+    "ready_probe_timeout_secs",
     "ready_timeout_secs",
     "resources",
 ];
@@ -985,14 +1002,24 @@ impl Check {
             }
             for key in map.keys() {
                 if key != "steps"
+                    && key != STOP_GRACE_KEY
                     && !OWN_TASK_KEYS.contains(&key.as_str())
                     && !DAGRON_TASK_KEYS.contains(&key.as_str())
                 {
                     let mut known = DAGRON_TASK_KEYS.to_vec();
                     known.push("steps");
+                    known.push(STOP_GRACE_KEY);
                     known.extend(OWN_TASK_KEYS);
                     self.problem(&format!("{path}.{key}"), unknown_key("a task", key, &known));
                 }
+            }
+            match map.get(STOP_GRACE_KEY) {
+                None => {}
+                Some(Value::Number(n)) if n.as_u64().is_some_and(|s| s <= MAX_STOP_GRACE_SECS) => {}
+                Some(_) => self.problem(
+                    &format!("{path}.{STOP_GRACE_KEY}"),
+                    format!("must be a whole number of seconds from 0 to {MAX_STOP_GRACE_SECS}"),
+                ),
             }
             let runs_nothing = ["template", "workflow"]
                 .iter()
@@ -1015,10 +1042,22 @@ impl Check {
                 _ => self.services(&format!("{path}.services"), map.get("services"), nameable),
             }
             self.docker_daemon(&path, map, runs_nothing.as_deref());
+            if let Some(kind) = &runs_nothing {
+                if map.contains_key(STOP_GRACE_KEY) {
+                    self.problem(
+                        &format!("{path}.{STOP_GRACE_KEY}"),
+                        format!("a task with {kind} runs nothing to stop"),
+                    );
+                }
+            }
             let steps = match map.get("steps") {
                 None => Vec::new(),
                 Some(_) if map.contains_key("command") => {
                     self.problem(&path, "set steps or command, not both");
+                    Vec::new()
+                }
+                Some(_) if map.contains_key("step") => {
+                    self.problem(&path, "set steps or step, not both: a dagron `step:` supplies its own command");
                     Vec::new()
                 }
                 Some(_) if runs_nothing.is_some() => {
@@ -1593,23 +1632,30 @@ impl Check {
                     true
                 }
             };
-            match map.get("ready_timeout_secs") {
-                None | Some(Value::Null) => {}
-                Some(_) if !ready => self.problem(
-                    &format!("{at}.ready_timeout_secs"),
-                    "is how long ready has to succeed, and the service has no ready",
-                ),
-                Some(secs) => {
-                    if !secs
-                        .as_u64()
-                        .is_some_and(|n| (1..=MAX_READY_TIMEOUT_SECS).contains(&n))
-                    {
-                        self.problem(
-                            &format!("{at}.ready_timeout_secs"),
-                            format!(
-                                "is a whole number of seconds from 1 to {MAX_READY_TIMEOUT_SECS}"
-                            ),
-                        );
+            for (key, what) in [
+                ("ready_timeout_secs", "is how long ready has to succeed"),
+                ("ready_interval_secs", "is how long to wait before each run of ready"),
+                ("ready_probe_timeout_secs", "is how long one run of ready may take"),
+            ] {
+                match map.get(key) {
+                    None | Some(Value::Null) => {}
+                    Some(_) if !ready => self.problem(
+                        &format!("{at}.{key}"),
+                        format!("{what}, and the service has no ready"),
+                    ),
+                    Some(secs) => {
+                        if !secs
+                            .as_u64()
+                            .is_some_and(|n| (1..=MAX_READY_TIMEOUT_SECS).contains(&n))
+                        {
+                            self.problem(
+                                &format!("{at}.{key}"),
+                                format!(
+                                    "is a whole number of seconds from 1 to \
+                                     {MAX_READY_TIMEOUT_SECS}"
+                                ),
+                            );
+                        }
                     }
                 }
             }

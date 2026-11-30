@@ -394,12 +394,17 @@ pub const TASK_ALLOWED: &[&str] = &[
     "retry_on_timeout",
     "runner_class",
     "services",
+    // A step dagron knows: its own container, of the step's image, and its
+    // configuration in that container's environment.
+    "step",
     "template",
     "timeout_secs",
     // A reservation of a token budget: it holds the task, and gives it nothing.
     "tokens",
     "trigger_rule",
     "when",
+    // The step's configuration (`step:`), handed to its own container.
+    "with",
     "with_items",
     "with_param",
     "workspace",
@@ -409,6 +414,7 @@ pub const TASK_ALLOWED: &[&str] = &[
 /// of each. `type` is refused for every kind but an ordinary task, and the
 /// approval's own keys are an approval's alone.
 pub const TASK_REFUSED: &[&str] = &[
+    "agent",
     "approval_message",
     "approval_on_timeout",
     "approval_show",
@@ -447,6 +453,11 @@ pub const TASK_WITHHELD: &[&str] = &["cache", "pool", "priority", "retry_budgets
 /// its own source, the same repository and pull request or ref, and of no
 /// other. The key is its author's to write, and a run that named another
 /// pull request's would otherwise cancel that one's.
+///
+/// `team` is the author's to write, and a confined run's is withheld
+/// ([`hold`]): it is made as [`crate::dag::DEFAULT_TEAM`]'s, and counted
+/// against that team's cap where the run is written (`create_run`), so that a run from outside cannot take a team's room by naming it, or
+/// leave every cap by naming a team none caps.
 pub const SPEC_ALLOWED: &[&str] = &[
     "budget",
     "concurrency_key",
@@ -462,6 +473,7 @@ pub const SPEC_ALLOWED: &[&str] = &[
     "tags",
     "task_defaults",
     "tasks",
+    "team",
     "templates",
     "use",
     "when_full",
@@ -484,6 +496,7 @@ pub fn task_refusal(task: &TaskSpec, class: &str) -> Option<(String, &'static st
             "approval" => "it asks a decision of this installation's people",
             "workflow" => "it starts a workflow that is registered here",
             "wait" => "the engine itself would watch for it",
+            "agent" => "it messages an agent this installation serves",
             _ => "only an ordinary task is run for it",
         };
         return Some((format!("`type: {kind}` (task '{}')", task.name), why));
@@ -521,6 +534,9 @@ pub fn task_refusal(task: &TaskSpec, class: &str) -> Option<(String, &'static st
     }
     if task.wait.is_some() {
         return Some((named("wait"), "the engine itself would watch for it"));
+    }
+    if task.agent.is_some() {
+        return Some((named("agent"), "it messages an agent this installation serves"));
     }
     if task.workflow.is_some() {
         return Some((
@@ -624,6 +640,8 @@ pub fn hold(spec: &mut DagSpec, class: &str) -> Result<(), ConfinedRefused> {
     if let Some(defaults) = spec.task_defaults.as_mut() {
         defaults.retry_budgets.clear();
     }
+    // Its team is the default one's, and so is the cap it is held to.
+    spec.team = None;
     // A cap on active runs counts by the workflow's name and its key, and
     // both are the author's to write: a run that named itself as one of the
     // installation's workflows held that workflow's slot. Such a run's cap
@@ -724,6 +742,24 @@ mod tests {
             "name: ci\n{extra}tasks:\n  - name: build\n    command: [\"true\"]\n"
         ))
         .unwrap_or_else(|e| panic!("{extra}: {e}"))
+    }
+
+    /// A confined run is made with no team, and so is the default team's,
+    /// whatever team its workflow names; a trusted run keeps its own.
+    #[test]
+    fn a_confined_run_s_team_is_withheld() {
+        let named = spec("team: data\n");
+        for class in [UNTRUSTED, AGENT] {
+            let mut held = named.clone();
+            hold(&mut held, class).unwrap();
+            assert_eq!(
+                (held.team.as_deref(), held.team()),
+                (None, crate::dag::DEFAULT_TEAM)
+            );
+        }
+        let mut trusted = named.clone();
+        hold(&mut trusted, TRUSTED).unwrap();
+        assert_eq!(trusted.team(), "data");
     }
 
     #[test]
@@ -964,6 +1000,29 @@ mod tests {
         withhold(&mut held);
         limits.spend(&mut held);
         assert_eq!(held.services.len(), 2);
+    }
+
+    /// A step task is confined as the leaf it expands into: an ordinary task,
+    /// whose image (the step's, as expansion set it) is held to the
+    /// operator's list like any other. The run is made, and each task
+    /// dispatched, from the expanded graph, so nothing is asked of `step:`
+    /// before its image and command are set.
+    #[test]
+    fn a_step_task_is_confined_as_the_leaf_it_becomes() {
+        let g = crate::dag::DagGraph::from_yaml(
+            "name: s\ntasks:\n  - name: c\n    step: csv-clean\n    \
+             with: { input: a.csv, output: b.csv, recipe: [{ dedupe: [id] }] }\n",
+        )
+        .unwrap();
+        let leaf = &g.spec.tasks[0];
+        assert!(leaf.step.is_none() && leaf.with.is_none());
+        assert_eq!(leaf.command, ["dagron-step-csv"]);
+        let image = leaf.docker_image.clone().expect("expansion names the step's image");
+        assert_eq!(refusal(&g.spec, UNTRUSTED), None, "an ordinary task");
+        let why = image_refusal(UNTRUSTED, &parse_images("docker.io/library/*").unwrap(), leaf)
+            .expect("an image the operator did not list");
+        assert!(why.contains(&image), "{why}");
+        assert_eq!(image_refusal(UNTRUSTED, std::slice::from_ref(&image), leaf), None, "listed: {image}");
     }
 
     #[test]

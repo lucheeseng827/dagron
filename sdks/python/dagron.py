@@ -42,17 +42,34 @@ from __future__ import annotations
 
 import base64
 import copy
+import functools
 import hashlib
+import http.client
 import json
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Union
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Union
 
 __all__ = [
+    "ActivationLost",
+    "Agent",
+    "AnthropicModel",
+    "BudgetExhausted",
+    "ConversationContext",
+    "OpenAIModel",
+    "Reply",
+    "ReplayMismatch",
+    "StepFailed",
+    "Worker",
+    "register_runner",
+    "run_activation",
+    "worker",
     "Dag",
     "Template",
     "Recipe",
@@ -70,7 +87,7 @@ __all__ = [
 #: Lined up with the dagron-api version this SDK covers (the convention set when
 #: the SDKs were versioned to the 0.3.0 API), not with the SDK's own history —
 #: so the number answers "which gateway does this speak to".
-__version__ = "0.9.0"
+__version__ = "0.12.0"
 
 #: Seconds of transport headroom added on top of a server-side wait budget, so
 #: the client's own socket timeout can never abort a long poll a moment before
@@ -103,6 +120,30 @@ REPEAT_KEYS = frozenset({"until", "max_iterations", "delay_secs"})
 #: trigger, a deferrable sensor). Each is refused a ``command`` / ``template`` /
 #: ``workflow_ref``, mirroring the server.
 COMMANDLESS_TASK_TYPES = frozenset({"approval", "workflow", "wait"})
+
+# When a task's image is pulled (``image_pull_policy``), as the engine reads it.
+IMAGE_PULL_POLICIES = ("if_not_present", "always", "never")
+
+# What becomes of a run that arrives at ``max_active_runs`` (``when_full``).
+WHEN_FULL = ("refuse", "queue", "supersede")
+
+# What a variable given from an earlier task reads of it (``env_from``).
+ENV_FROM_READS = ("status", "last_line")
+
+# The keys a task's ``services:`` entry takes; the server refuses any other.
+SERVICE_KEYS = frozenset(
+    {
+        "name",
+        "image",
+        "args",
+        "env",
+        "ready",
+        "ready_timeout_secs",
+        "ready_interval_secs",
+        "ready_probe_timeout_secs",
+        "resources",
+    }
+)
 
 #: Anything accepted where a DAG spec is expected: a builder, a spec mapping, or
 #: an already-serialised YAML/JSON string.
@@ -566,6 +607,34 @@ class _TaskSet:
 
     # ── authoring ─────────────────────────────────────────────────────────────
 
+    def _all_or_nothing(add):  # type: ignore[no-untyped-def]
+        """A task that is refused is not half added: its name, and any build
+        task its recipe injected, are taken back, so the corrected call can
+        use the same name.
+
+        What a call adds is noted as it starts, not copied: the length of the
+        task list and of the build map (both grow only at their ends), and
+        whether the name was free. So a call costs the same however many
+        tasks there are."""
+
+        @functools.wraps(add)
+        def wrapper(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+            name = args[0] if args else kwargs.get("name")
+            was_free = name not in self._names
+            tasks, builds = len(self._tasks), len(self._builds)
+            try:
+                return add(self, *args, **kwargs)
+            except BaseException:
+                if was_free:
+                    self._names.discard(name)
+                for tag in list(self._builds)[builds:]:
+                    self._names.discard(self._builds.pop(tag))
+                del self._tasks[tasks:]
+                raise
+
+        return wrapper
+
+    @_all_or_nothing
     def task(
         self,
         name: str,
@@ -606,10 +675,26 @@ class _TaskSet:
         produces: Optional[Sequence[str]] = None,
         gang: Optional[Union[int, Mapping[str, Any]]] = None,
         isolation: Optional[Mapping[str, Any]] = None,
+        step: Optional[str] = None,
+        with_: Optional[Mapping[str, Any]] = None,
+        with_output_of: Optional[str] = None,
+        services: Optional[Sequence[Mapping[str, Any]]] = None,
+        env_from: Optional[Sequence[Mapping[str, str]]] = None,
+        workspace: Optional[Mapping[str, Any]] = None,
+        image_pull_policy: Optional[str] = None,
+        docker_daemon: Optional[bool] = None,
+        privileged: Optional[bool] = None,
+        approval_message: Optional[str] = None,
+        approval_show: Optional[Sequence[str]] = None,
+        approvers: Optional[Sequence[str]] = None,
+        not_triggerer: Optional[bool] = None,
+        environment: Optional[str] = None,
     ) -> str:
         """Add a task; returns its name (pass it to a later task's ``depends_on``).
 
-        A task is exactly one **kind**: a *leaf* (runs ``command``), a *call*
+        A task is exactly one **kind**: a *leaf* (runs ``command``), a *step*
+        (``step`` names a step dagron knows, such as ``csv-clean``, which
+        supplies the command and image, configured by ``with_``), a *call*
         (``template`` inlines a sub-DAG declared on this spec), a *chain*
         (``workflow_ref`` inlines another saved workflow), or one of the
         command-less kinds selected by ``task_type`` — ``approval`` (a human
@@ -639,6 +724,33 @@ class _TaskSet:
         ``cache``/``repeat``/``produces``/``isolation``
             result memoization, the loop operator, the datasets it updates, and
             the trust envelope it runs under.
+        ``step``/``with_``
+            a step task: ``step="csv-clean"`` (or ``"csv-clean@1"``, pinning
+            what ``with_`` means) and its configuration, emitted as ``with:``.
+            The server checks ``with_`` by the step's own rules when the
+            workflow is saved; :meth:`Client.check_step` asks it beforehand.
+        ``with_output_of``
+            fan-out counted at run time: one instance per line the named
+            earlier task printed, which the task must also depend on.
+        ``services``
+            containers beside the task while it runs (a database for its
+            tests), each ``{"name", "image", "env", "ready", …}``. A service's
+            ``env`` takes the same forms as the task's, secrets included.
+        ``env_from``
+            variables given from earlier tasks of the run, each
+            ``{"name", "task", "read"}`` with ``read`` ``"status"`` or
+            ``"last_line"``; the task must depend on ``task``.
+        ``workspace``/``image_pull_policy``/``docker_daemon``/``privileged``
+            its workspace (size, checkout, caches), when its image is pulled
+            (``if_not_present``/``always``/``never``), a Docker daemon beside it,
+            and a privileged container where the operator allows one.
+        ``approval_message``/``approval_show``/``approvers``/``not_triggerer``
+            for an approval gate: what is asked, the artifacts to read first
+            (``<task>/<name>``), who may decide (identities or ``group:<name>``),
+            and whether the run's triggerer is barred from deciding.
+        ``environment``
+            the environment this task's secrets are read from, in place of the
+            workflow's.
         """
         if not name:
             raise ValueError("task requires a name")
@@ -758,9 +870,53 @@ class _TaskSet:
             t["gang"] = {"size": int(gang)} if isinstance(gang, int) else dict(gang)
         if isolation is not None:
             t["isolation"] = dict(isolation)
+        if step is not None:
+            if not str(step).strip():
+                raise ValueError("step must name a step (e.g. 'csv-clean')")
+            t["step"] = step
+        if with_ is not None:
+            t["with"] = copy.deepcopy(dict(with_))
+        if with_output_of is not None:
+            t["with_output_of"] = with_output_of
+        if services is not None:
+            t["services"] = [_normalize_service(s) for s in services]
+        if env_from is not None:
+            t["env_from"] = [_normalize_env_from(e) for e in env_from]
+        if workspace is not None:
+            t["workspace"] = copy.deepcopy(dict(workspace))
+        if image_pull_policy is not None:
+            if image_pull_policy not in IMAGE_PULL_POLICIES:
+                raise ValueError(
+                    f"image_pull_policy must be one of {', '.join(IMAGE_PULL_POLICIES)}"
+                )
+            t["image_pull_policy"] = image_pull_policy
+        if docker_daemon:
+            t["docker_daemon"] = True
+        if privileged:
+            t["privileged"] = True
+        if approval_message is not None:
+            t["approval_message"] = approval_message
+        # The type first: an empty string is a mistake, not an empty list.
+        if approval_show is not None:
+            if isinstance(approval_show, (str, bytes)):
+                raise TypeError("approval_show must be a sequence of '<task>/<name>' keys")
+            if approval_show:
+                t["approval_show"] = list(approval_show)
+        if approvers is not None:
+            if isinstance(approvers, (str, bytes)):
+                raise TypeError("approvers must be a sequence of identities or 'group:<name>'")
+            if approvers:
+                t["approvers"] = list(approvers)
+        if not_triggerer:
+            t["not_triggerer"] = True
+        if environment:
+            t["environment"] = environment
 
         self._tasks.append(t)
         return name
+
+    # Not a method: used once, above, as `task`'s decorator.
+    del _all_or_nothing
 
     def approval(
         self,
@@ -785,6 +941,23 @@ class _TaskSet:
             approval_on_timeout=on_timeout,
             **kwargs,
         )
+
+    def step(
+        self,
+        name: str,
+        step: str,
+        with_: Optional[Mapping[str, Any]] = None,
+        **kwargs: Any,
+    ) -> str:
+        """Add a step task: ``step`` (``"csv-clean"``, ``"sql-export"``,
+        ``"http-extract"``, ``"file-fetch"``, ``"connector"``; ``@<n>`` pins a
+        version of its ``with:``) configured by ``with_``.
+
+        The step supplies the task's command and image; ``image=`` overrides
+        the image. :meth:`Client.list_steps` says which steps a server knows
+        and what each takes.
+        """
+        return self.task(name, step=step, with_=with_, **kwargs)
 
     def sensor(
         self,
@@ -868,22 +1041,59 @@ class _TaskSet:
                         f"'{{{{ tasks.{referenced}.output }}}}' but does not depend on "
                         f"'{referenced}' — add it to depends_on"
                     )
-            kinds = [bool(t.get("command")), "template" in t, "workflow_ref" in t]
+            if "with" in t and "step" not in t:
+                raise ValueError(
+                    f"task '{name}' sets `with:` but no `step:` — `with:` configures the "
+                    "step a task names"
+                )
+            kinds = [
+                bool(t.get("command")),
+                "template" in t,
+                "workflow_ref" in t,
+                "step" in t,
+            ]
             if t.get("type") in COMMANDLESS_TASK_TYPES:
                 if any(kinds):
                     raise ValueError(
                         f"task '{name}' is a command-less kind (approval / workflow / wait) "
-                        "and cannot set `command`, `template` or `workflow_ref`"
+                        "and cannot set `command`, `step`, `template` or `workflow_ref`"
                     )
             elif kinds.count(True) == 0:
                 raise ValueError(
-                    f"task '{name}' needs a `command` (leaf), a `template` (sub-DAG call) "
-                    "or a `workflow_ref` (chain)"
+                    f"task '{name}' needs a `command` (leaf), a `step` (a step dagron "
+                    "knows), a `template` (sub-DAG call) or a `workflow_ref` (chain)"
                 )
             elif kinds.count(True) > 1:
                 raise ValueError(
-                    f"task '{name}' sets more than one of `command` / `template` / "
+                    f"task '{name}' sets more than one of `command` / `step` / `template` / "
                     "`workflow_ref` — use exactly one"
+                )
+            for given in t.get("env_from", []):
+                if given["task"] not in t.get("depends_on", []):
+                    raise ValueError(
+                        f"task '{name}' env_from reads '{given['task']}' but does not depend "
+                        f"on it — add it to depends_on"
+                    )
+            counted_by = t.get("with_output_of")
+            if counted_by is not None:
+                if counted_by not in t.get("depends_on", []):
+                    raise ValueError(
+                        f"task '{name}' with_output_of '{counted_by}' but does not depend on "
+                        "it — add it to depends_on"
+                    )
+                if "with_items" in t or "with_param" in t:
+                    raise ValueError(
+                        f"task '{name}' sets more than one of `with_items` / `with_param` / "
+                        "`with_output_of` — use exactly one"
+                    )
+            approval_only = [
+                k
+                for k in ("approval_message", "approval_show", "approvers", "not_triggerer")
+                if k in t
+            ]
+            if approval_only and t.get("type") != "approval":
+                raise ValueError(
+                    f"task '{name}' sets `{approval_only[0]}` but is not `type: approval`"
                 )
             if t.get("type") == "workflow":
                 if not str(t.get("workflow", "")).strip():
@@ -1097,6 +1307,8 @@ class Dag(_TaskSet):
         notify: Optional[Mapping[str, Any]] = None,
         on_datasets: Optional[Sequence[str]] = None,
         datasets_mode: Optional[str] = None,
+        concurrency_key: Optional[str] = None,
+        when_full: Optional[str] = None,
     ) -> None:
         """Create an empty DAG named ``name`` (raises if the name is empty).
 
@@ -1138,6 +1350,11 @@ class Dag(_TaskSet):
         ``on_datasets``/``datasets_mode``
             data-aware scheduling: trigger this workflow when those datasets
             update (``datasets_mode`` picks ``all`` or ``any``).
+        ``concurrency_key``/``when_full``
+            scope ``max_active_runs`` to runs sharing this value
+            (``"{{ stack }}"``: one run per stack), and what becomes of a run
+            that arrives at the cap: ``"refuse"`` (the server's default),
+            ``"queue"`` or ``"supersede"``. Both require ``max_active_runs``.
         """
         super().__init__(
             name,
@@ -1161,6 +1378,10 @@ class Dag(_TaskSet):
         self.notify = dict(notify) if notify else None
         self.on_datasets: List[str] = list(on_datasets) if on_datasets else []
         self.datasets_mode = datasets_mode
+        self.concurrency_key = concurrency_key
+        if when_full is not None and when_full not in WHEN_FULL:
+            raise ValueError(f"when_full must be one of {', '.join(WHEN_FULL)}")
+        self.when_full = when_full
         self._templates: List[Template] = []
 
     def template(self, name: str, *, parameters: Optional[Mapping[str, str]] = None) -> Template:
@@ -1199,6 +1420,11 @@ class Dag(_TaskSet):
                 f"invalid run_timeout_secs={self.run_timeout_secs} in DAG '{self.name}'; "
                 "expected >= 1 (or omit)"
             )
+        if (self.concurrency_key or self.when_full) and self.max_active_runs is None:
+            raise ValueError(
+                f"DAG '{self.name}' sets concurrency_key or when_full without "
+                "max_active_runs — both scope the cap it sets"
+            )
         template_names = [t.name for t in self._templates]
         self._validate(template_names)
         for tpl in self._templates:
@@ -1223,6 +1449,10 @@ class Dag(_TaskSet):
             spec["run_timeout_secs"] = self.run_timeout_secs
         if self.max_active_runs is not None:
             spec["max_active_runs"] = self.max_active_runs
+        if self.concurrency_key:
+            spec["concurrency_key"] = self.concurrency_key
+        if self.when_full:
+            spec["when_full"] = self.when_full
         if self.result_from:
             spec["result_from"] = self.result_from
         if self.budget:
@@ -1280,6 +1510,9 @@ class DagronError(Exception):
             parsed = json.loads(text)
             if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):
                 message = parsed["error"]
+            # An RFC 9457 problem document, as the runner protocol answers.
+            elif isinstance(parsed, dict) and isinstance(parsed.get("detail"), str):
+                message = parsed["detail"]
         except (ValueError, TypeError):
             pass
         message = (message or "").strip() or f"HTTP {status}"
@@ -1563,6 +1796,69 @@ class Client:
             params["status"] = ",".join(statuses)
         return self._request("GET", f"/api/runs/{_seg(run_id)}/logs", params=params)
 
+    def get_task_attempts(self, run_id: str, task_id: str, **log_filter: Any) -> Dict[str, Any]:
+        """A task's earlier attempts (its retries and loop iterations), each with
+        its output, scoped to its run. ``log_filter`` takes the log filter
+        grammar. An empty ``attempts`` list is an answer: ``evicted`` says
+        whether there were more than retention kept.
+        """
+        return self._request(
+            "GET",
+            f"/api/runs/{_seg(run_id)}/tasks/{_seg(task_id)}/attempts",
+            params=log_filter_params(**log_filter),
+        )
+
+    def get_task_output(
+        self,
+        run_id: str,
+        task_id: str,
+        *,
+        offset: Optional[int] = None,
+        window: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """One window of a task's whole output: its stdout as it ended, the value
+        ``when:`` and ``{{ tasks.x.output }}`` read. :meth:`get_run` carries only
+        its end, less its trailing whitespace (``output_truncated`` says when it
+        was cut).
+
+        ``window`` characters (1 to 4 Mi; 4 Mi when absent) from ``offset``.
+        Returns ``{"task_id", "name", "status", "output", "offset",
+        "next_offset", "size", "eof"}``: go on from ``next_offset``; ``size`` is
+        the whole length and ``eof`` is true on the last window of a finished
+        task. Not the task's log (:meth:`get_task_logs`, stdout and stderr
+        together). :meth:`read_task_output` reads all of it.
+        """
+        params: Dict[str, Any] = {}
+        if offset is not None:
+            params["offset"] = offset
+        if window is not None:
+            params["window"] = window
+        return self._request(
+            "GET", f"/api/runs/{_seg(run_id)}/tasks/{_seg(task_id)}/output", params=params
+        )
+
+    def read_task_output(
+        self, run_id: str, task_id: str, *, window: Optional[int] = None
+    ) -> str:
+        """A task's whole output as one string, read a window at a time with
+        :meth:`get_task_output`. ``""`` for a task with no output. For a task
+        still running, what it has written so far: its windows are read one
+        after another, not as one snapshot, so the output can change between
+        them.
+        """
+        parts: List[str] = []
+        offset = 0
+        while True:
+            page = self.get_task_output(run_id, task_id, offset=offset, window=window)
+            parts.append(page.get("output") or "")
+            nxt = page.get("next_offset", offset)
+            # A response without `size` is read on by `eof` and `next_offset`
+            # alone, never taken as an empty output's end.
+            size = page.get("size")
+            if page.get("eof") or nxt <= offset or (size is not None and nxt >= size):
+                return "".join(parts)
+            offset = nxt
+
     def cancel_run(self, run_id: str) -> int:
         """Cancel a run; returns the number of tasks it called off.
 
@@ -1639,9 +1935,77 @@ class Client:
         """
         yield from self._stream("/api/events/stream", timeout=timeout)
 
-    def _stream(self, path: str, *, timeout: Optional[float] = None) -> Iterator[Dict[str, Any]]:
+    def follow_run_logs(
+        self,
+        run_id: str,
+        *,
+        tasks: Optional[Sequence[str]] = None,
+        statuses: Optional[Sequence[str]] = None,
+        start: Optional[str] = None,
+        timeout: Optional[float] = None,
+        **log_filter: Any,
+    ) -> Iterator[Dict[str, Any]]:
+        """Follow a run's task logs live, as Server-Sent Events.
+
+        Each item is ``{"event", "data"}``: ``start`` before a task's text (and
+        again when another attempt begins or its log is rewritten), ``log``
+        with ``{task_id, task, attempt, cursor, text}`` (or ``lines`` under a
+        filter), and ``end`` when a task's log is over. ``tasks`` (ids or
+        names) and ``statuses`` choose the tasks; ``start`` is ``"start"``
+        (each from its first byte) or ``"end"`` (only what comes next), the
+        default being the end of each, where a failure's answer is.
+        ``log_filter`` takes the log filter grammar (:func:`log_filter`).
+        """
+        params = log_filter_params(**log_filter)
+        if tasks:
+            params["task"] = ",".join(tasks)
+        if statuses:
+            params["status"] = ",".join(statuses)
+        if start is not None:
+            params["from"] = start
+        yield from self._stream(
+            f"/api/runs/{_seg(run_id)}/logs/stream", params=params, timeout=timeout
+        )
+
+    def follow_task_logs(
+        self,
+        run_id: str,
+        task_id: str,
+        *,
+        cursor: Optional[str] = None,
+        start: Optional[str] = None,
+        timeout: Optional[float] = None,
+        **log_filter: Any,
+    ) -> Iterator[Dict[str, Any]]:
+        """Follow one task's log live, as :meth:`follow_run_logs` does a run's.
+
+        Every ``log`` event carries a ``cursor``; pass the last one seen as
+        ``cursor`` to go on from there after a dropped connection, with no
+        line lost or sent twice.
+        """
+        params = log_filter_params(**log_filter)
+        if cursor is not None:
+            params["cursor"] = cursor
+        if start is not None:
+            params["from"] = start
+        yield from self._stream(
+            f"/api/runs/{_seg(run_id)}/tasks/{_seg(task_id)}/logs/stream",
+            params=params,
+            timeout=timeout,
+        )
+
+    def _stream(
+        self,
+        path: str,
+        *,
+        params: Optional[Mapping[str, Any]] = None,
+        timeout: Optional[float] = None,
+    ) -> Iterator[Dict[str, Any]]:
         """Open one SSE connection and yield its parsed events until it closes."""
         url = self.base_url + path
+        query = {k: v for k, v in (params or {}).items() if v is not None}
+        if query:
+            url += "?" + urllib.parse.urlencode(query)
         headers = {"accept": "text/event-stream"}
         if self.token:
             headers["authorization"] = f"Bearer {self.token}"
@@ -2013,6 +2377,129 @@ class Client:
         """Stop pacing a running backfill job. Returns the updated job."""
         return self._request("POST", f"/api/backfills/{_seg(backfill_id)}/cancel")
 
+    # ── conversations ─────────────────────────────────────────────────────────
+
+    def create_conversation(
+        self,
+        agent: str,
+        *,
+        key: Optional[str] = None,
+        state: Optional[Mapping[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Make a conversation for ``agent`` (``[a-z0-9_-]``, at most 58).
+
+        With a ``key`` the agent already has, the conversation made under it is
+        returned unchanged instead. A worker serving ``agent`` (:func:`worker`)
+        takes it once an event is sent to it.
+        """
+        return self._request(
+            "POST", "/api/conversations", body=_put_if_set({"agent": agent}, key=key, state=state)
+        )
+
+    def get_conversation(self, conversation_id: str) -> Dict[str, Any]:
+        """Fetch a conversation: its state document and how far through its inbox it is."""
+        return self._request("GET", f"/api/conversations/{_seg(conversation_id)}")
+
+    def send_event(
+        self,
+        conversation_id: str,
+        payload: Any,
+        *,
+        kind: str = "message",
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Append an event to a conversation's inbox: ``{seq, duplicate}``.
+
+        A ``message`` is a turn of the agent's handler; any other ``kind`` is a
+        signal a handler waits for (``ctx.wait_for_event(kind)``). Under an
+        ``idempotency_key`` it is appended once: a repeat returns the first
+        event's ``seq`` with ``duplicate: true``.
+        """
+        body = _put_if_set({"payload": payload, "kind": kind}, idempotency_key=idempotency_key)
+        return self._request("POST", f"/api/conversations/{_seg(conversation_id)}/events", body=body)
+
+    def conversation_events(
+        self, conversation_id: str, *, after: int = 0, limit: Optional[int] = None
+    ) -> List[Dict[str, Any]]:
+        """A conversation's inbox after ``after``, oldest first (``limit`` 1 to 1000)."""
+        return self._request(
+            "GET",
+            f"/api/conversations/{_seg(conversation_id)}/events",
+            params={"after": after, "limit": limit},
+        )
+
+    def conversation_journal(
+        self, conversation_id: str, *, after: int = 0, limit: Optional[int] = None
+    ) -> List[Dict[str, Any]]:
+        """A conversation's step journal after ``after``, in order: what its handler ran."""
+        return self._request(
+            "GET",
+            f"/api/conversations/{_seg(conversation_id)}/journal",
+            params={"after": after, "limit": limit},
+        )
+
+    def close_conversation(self, conversation_id: str) -> Dict[str, Any]:
+        """Close a conversation: it takes no more events and is not taken again."""
+        return self._request("POST", f"/api/conversations/{_seg(conversation_id)}/close")
+
+    # ── agents ────────────────────────────────────────────────────────────────
+
+    def register_agent(
+        self,
+        name: str,
+        *,
+        description: str = "",
+        isolation: Optional[Mapping[str, Any]] = None,
+        budget_tokens: Optional[int] = None,
+        max_open_conversations: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Register ``name`` (an admin's call), or change what is registered:
+        the agent, with its ``version``. Registering an agent is what lets its
+        conversations start runs (``ctx.workflow``, ``ctx.task``).
+
+        ``isolation`` is the floor every task of those runs is raised to
+        (spelled as a task's ``isolation:``). ``budget_tokens`` and
+        ``max_open_conversations`` are an enterprise build's, refused by an
+        open one."""
+        body: Dict[str, Any] = {"description": description}
+        if isolation is not None:
+            body["isolation"] = dict(isolation)
+        if budget_tokens is not None:
+            body["budget"] = {"tokens": budget_tokens}
+        if max_open_conversations is not None:
+            body["max_open_conversations"] = max_open_conversations
+        return self._request("PUT", f"/api/agents/{_seg(name)}", body=body)
+
+    def get_agent(self, name: str) -> Dict[str, Any]:
+        """A registered agent."""
+        return self._request("GET", f"/api/agents/{_seg(name)}")
+
+    def list_agents(self) -> List[Dict[str, Any]]:
+        """The registered agents, by name."""
+        return self._request("GET", "/api/agents")
+
+    def unregister_agent(self, name: str) -> Dict[str, Any]:
+        """Unregister an agent (an admin's call): its conversations start no
+        more runs, and are otherwise left as they are."""
+        return self._request("DELETE", f"/api/agents/{_seg(name)}")
+
+    # ── attestations ──────────────────────────────────────────────────────────
+
+    def run_attestations(self, run_id: str) -> Dict[str, Any]:
+        """A run's attestations: the signed records of what it executed, one
+        per end, where the engine is given a signing key. Each carries the
+        exact ``bytes`` signed and its ``signature``; where dagron-api trusts
+        keys (``DAGRON_ATTEST_PUBKEYS``), ``verified`` and ``linked`` say
+        whether it checks out and still links to the record before it."""
+        return self._request("GET", f"/api/runs/{_seg(run_id)}/attestation")
+
+    def attestation_chain(self, key_id: str, *, after: int = 0, limit: Optional[int] = None) -> Dict[str, Any]:
+        """A page of a signing key's chain after ``after``, in order (an
+        admin's call): what ``dagron attest verify`` checks whole."""
+        return self._request(
+            "GET", "/api/attestations", params={"key_id": key_id, "after": after, "limit": limit}
+        )
+
     # ── dead letters ──────────────────────────────────────────────────────────
 
     def list_dead_letters(self, *, limit: int = 100) -> List[Dict[str, Any]]:
@@ -2319,11 +2806,44 @@ class Client:
             "GET", self._artifact_path(run_id, task, name), parse_json=False, raw_response=True
         )
 
+    def list_run_artifacts(
+        self, run_id: str, *, after: Optional[str] = None, limit: Optional[int] = None
+    ) -> Dict[str, Any]:
+        """A run's complete artifacts, by task and name, a page at a time.
+
+        Returns ``{"artifacts": [...], "next"}``; pass ``next`` back as
+        ``after`` for the page after, until it is absent.
+        """
+        return self._request(
+            "GET",
+            f"/api/runs/{_seg(run_id)}/artifacts",
+            params={"after": after, "limit": limit},
+        )
+
     def artifact_exists(self, run_id: str, task: str, name: str) -> bool:
         """Whether an artifact exists, without transferring it."""
         return bool(
             self._request("GET", self._artifact_path(run_id, task, name) + "/exists")["exists"]
         )
+
+    # ── steps ─────────────────────────────────────────────────────────────────
+
+    def list_steps(self) -> List[Dict[str, Any]]:
+        """The steps this server knows (``step: csv-clean`` and the rest), each
+        ``{"name", "versions", "with", "description", "recipe_schema"}``:
+        what :meth:`Dag.step` may name and the keys its ``with_`` takes.
+        """
+        return self._request("GET", "/api/steps")
+
+    def check_step(self, step: str, with_: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+        """Check a step's ``with:`` by the step's own rules, as saving the
+        workflow would, without saving anything. Returns ``{"ok": True}`` or
+        ``{"ok": False, "error": <what saving would say>}``.
+        """
+        body: Dict[str, Any] = {"step": step}
+        if with_ is not None:
+            body["with"] = dict(with_)
+        return self._request("POST", "/api/steps/check", body=body)
 
     def sync_artifacts(self) -> Dict[str, Any]:
         """Drain the tiered artifact store to its remote tier now (admin only).
@@ -2405,6 +2925,11 @@ class Client:
             raise DagronError(
                 0, f"request to {url} timed out after {budget}s"
             ) from None
+        except (http.client.HTTPException, OSError) as e:
+            # The connection dropped mid-answer (the server restarted under a
+            # long poll: RemoteDisconnected, a reset): a transport failure like
+            # any other, not an exception of http.client's to crash a worker.
+            raise DagronError(0, f"request to {url} failed: {type(e).__name__}: {e}") from None
 
         if raw_response:
             return raw
@@ -2414,6 +2939,999 @@ class Client:
             return None
         return json.loads(raw)
 
+
+
+# ── Agents: a conversation's handler, and the worker that runs it ─────────────
+#
+# A conversation (see ``Client.create_conversation``) is an inbox and a step
+# journal on dagron-api. A worker takes it as a runner takes a task: by the
+# runner protocol (``/runner/v1``), with a credential an admin let serve the
+# agent (the runner label ``agent-<name>``). It runs the agent's handler once per
+# ``message`` event, in order, and records each ``ctx.step`` the handler makes
+# under a key. A handler that is run again (its worker died; it slept; it
+# waited) is handed the recorded results instead of running those steps again.
+# There is no rule of determinism beyond that: the same calls, in the same
+# order, by name.
+
+# `\Z`, not `$`: `$` also matches before a final newline, which a server
+# refuses far from the call that made it.
+_AGENT_NAME = re.compile(r"^[a-z0-9_-]{1,58}\Z")
+_STEP_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,64}\Z")
+#: How long a handler whose replay no longer matches its journal is left
+#: before it is tried again (a fixed release, most likely).
+REPLAY_MISMATCH_RETRY_SECS = 60
+#: How long a run a handler asked for waits to be asked for again, where the
+#: installation would not start it yet (it is at its cap: 429).
+RUN_CAP_RETRY_SECS = 5
+#: The inbox event a run a handler started puts in its conversation as it
+#: ends.
+RUN_ENDED = "run.ended"
+#: The journal kinds of the calls that take an event from the inbox: what a
+#: replay must not take again, nor run as a turn.
+_TAKES_EVENTS = ("wait", "workflow", "task")
+#: The most of an answer a waiting task keeps as its output, in bytes.
+ANSWER_MAX_BYTES = 64 * 1024
+
+
+def _answer_of(result: Any) -> Any:
+    """A turn's return value as its answer: JSON as it is, anything else as
+    its text; cut to what a task's output holds."""
+    try:
+        text = result if isinstance(result, str) else json.dumps(result)
+    except (TypeError, ValueError):
+        result = text = str(result)
+    raw = text.encode("utf-8")
+    if len(raw) <= ANSWER_MAX_BYTES:
+        return result
+    return raw[:ANSWER_MAX_BYTES].decode("utf-8", errors="ignore")
+
+
+class StepFailed(Exception):
+    """A step whose function raised, after its retries: recorded as failed, and
+    raised again, without running it, every time the handler is replayed."""
+
+    def __init__(self, step_key: str, error: str) -> None:
+        self.step_key = step_key
+        self.error = error
+        super().__init__(f"step {step_key} failed: {error}")
+
+
+class BudgetExhausted(StepFailed):
+    """A step's ``tokens=`` refused by its conversation's budget: nothing was
+    done. Recorded, and raised again on every replay. ``refused`` holds
+    ``{budget, spent, reserved, asked, reason}``; ``reason`` (the message) is
+    written for the model to read, so a handler can hand it on rather than
+    stop."""
+
+    def __init__(self, step_key: str, refused: Mapping[str, Any]) -> None:
+        self.refused = dict(refused)
+        super().__init__(step_key, str(refused.get("reason") or "token budget exhausted"))
+
+
+class ReplayMismatch(BaseException):
+    """On a replay, the handler asked for a step other than the one recorded at
+    that place: its calls were reordered or renamed. The conversation is left
+    for a fixed handler, not answered wrongly.
+
+    A ``BaseException``, so that a handler's own ``except Exception`` around a
+    step cannot swallow it and go on down the wrong path."""
+
+
+class ActivationLost(BaseException):
+    """The conversation is not this worker's any more: another took it over
+    after this one's lease lapsed. Stop; nothing more it says is kept.
+
+    A ``BaseException``, so that a handler's own ``except Exception`` cannot
+    swallow it."""
+
+
+class _Suspend(BaseException):
+    """The handler sleeps or waits: end the activation and be woken."""
+
+    def __init__(self, wake_at: Optional[str]) -> None:
+        super().__init__(wake_at)
+        self.wake_at = wake_at
+
+
+class _Unavailable(BaseException):
+    """dagron-api could not be reached, after retries: give the conversation
+    back as it was, rather than end a turn on it."""
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _at(text: str) -> datetime:
+    """A time this module wrote (``datetime.isoformat``), read back."""
+    return datetime.fromisoformat(text)
+
+
+class ConversationContext:
+    """What a handler is given for one turn: the conversation, the event it
+    runs for, its state document, and the journaled calls.
+
+    ``state`` is a dict the handler may change; it is saved when the turn (or
+    the activation) ends. ``idempotency_key`` is set while a step's function
+    runs: ``{conversation_id}/{step_key}``, the same on every attempt, for a
+    call that reaches outside to be deduplicated on (a step killed after its
+    effect and before its record runs again).
+    """
+
+    def __init__(
+        self,
+        *,
+        conversation: Mapping[str, Any],
+        event: Mapping[str, Any],
+        state: Dict[str, Any],
+        journal: Dict[str, Dict[str, Any]],
+        events: Sequence[Mapping[str, Any]],
+        consumed: Set[int],
+        record: Callable[[Dict[str, Any]], Dict[str, Any]],
+        now: Callable[[], datetime] = _now,
+        start_run: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+        reserve: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+        settle: Optional[Callable[[Dict[str, Any]], Any]] = None,
+        llm: Any = None,
+    ) -> None:
+        self.conversation_id: str = conversation["id"]
+        self._llm = llm
+        self.agent: str = conversation["agent"]
+        self.event = event
+        self.turn: int = event["seq"]
+        self.state = state
+        self.idempotency_key: Optional[str] = None
+        self._journal = journal
+        self._events = events
+        self._consumed = consumed
+        self._record_step = record
+        self._start_run = start_run
+        self._reserve = reserve
+        self._settle = settle
+        self._spent: Optional[int] = None
+        self._now = now
+        self._ordinal = 0
+
+    # The key of the next call, checked against what was recorded at its place.
+    def _key(self, name: str) -> str:
+        if not _STEP_NAME.match(name):
+            raise ValueError(f"a step's name is 1 to 64 of A-Z a-z 0-9 _ . -: got {name!r}")
+        prefix = f"{self.turn}.{self._ordinal}:"
+        self._ordinal += 1
+        key = prefix + name
+        for recorded in self._journal:
+            if recorded.startswith(prefix) and recorded != key:
+                raise ReplayMismatch(
+                    f"turn {self.turn}'s call {prefix[:-1]} was recorded as {recorded!r} and is now "
+                    f"{key!r}: the handler's calls were reordered or renamed"
+                )
+        return key
+
+    def _record(self, key: str, kind: str, status: str, *, output: Any = None, error: Optional[str] = None) -> Dict[str, Any]:
+        step: Dict[str, Any] = {"step_key": key, "turn": self.turn, "kind": kind, "status": status}
+        if output is not None:
+            step["output"] = output
+        if error is not None:
+            step["error"] = error
+        answer = self._record_step(step)
+        if answer.get("recorded") == "existing" and answer.get("entry"):
+            entry = answer["entry"]
+        else:
+            entry = dict(step, seq=answer.get("seq"))
+        self._journal[key] = entry
+        return entry
+
+    @staticmethod
+    def _outcome(key: str, entry: Mapping[str, Any]) -> Any:
+        if entry.get("status") == "failed":
+            raise StepFailed(key, entry.get("error") or "")
+        return entry.get("output")
+
+    def step(
+        self,
+        name: str,
+        fn: Callable[..., Any],
+        *args: Any,
+        retries: int = 0,
+        tokens: Optional[int] = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Run ``fn(*args, **kwargs)`` once, ever, for this place in this turn.
+
+        Its return value (JSON) is recorded and returned; on a replay the
+        recorded value is returned and ``fn`` is not called. ``fn`` is tried
+        ``retries + 1`` times; if it still raises, the step is recorded as
+        failed and :class:`StepFailed` is raised, then and on every replay.
+
+        With ``tokens``, the step asks that many of its conversation's token
+        budget first (an enterprise build's meter; an open build has none and
+        the step goes on). Refused, ``fn`` is not called, and
+        :class:`BudgetExhausted` is raised, then and on every replay, its
+        message the reason for the model to read. Otherwise what the step
+        spent is given back to the budget as it ends: what ``fn`` said with
+        :meth:`report_tokens`, or all it asked.
+        """
+        key = self._key(name)
+        done = self._journal.get(key)
+        if done and done.get("status") in ("succeeded", "failed"):
+            if done.get("kind") != "metered":
+                return self._outcome(key, done)
+            out = done.get("output") or {}
+            if out.get("refused"):
+                raise BudgetExhausted(key, out["refused"])
+            # Given back again, in case the first time was lost with the worker:
+            # a reservation is given back once, whoever asks.
+            self._give_back(key, out.get("tokens"))
+            if done["status"] == "failed":
+                raise StepFailed(key, done.get("error") or "")
+            return out.get("value")
+        if tokens is not None:
+            if not isinstance(tokens, int) or tokens < 0:
+                raise ValueError("a step's tokens is a count of tokens, 0 or more")
+            answer = self._reserve({"step_key": key, "tokens": tokens}) if self._reserve else {}
+            refused = answer.get("refused")
+            if refused:
+                self._record(key, "metered", "failed", output={"refused": refused}, error=refused.get("reason"))
+                raise BudgetExhausted(key, refused)
+        self.idempotency_key = f"{self.conversation_id}/{key}"
+        self._spent = None
+        try:
+            for attempt in range(retries + 1):
+                try:
+                    out = fn(*args, **kwargs)
+                except Exception as e:  # noqa: BLE001 — a step's failure is recorded, whatever it is
+                    if attempt < retries:
+                        continue
+                    error = f"{type(e).__name__}: {e}"
+                    if tokens is None:
+                        return self._outcome(key, self._record(key, "step", "failed", error=error))
+                    spent = tokens if self._spent is None else self._spent
+                    self._record(key, "metered", "failed", output={"tokens": spent}, error=error)
+                    self._give_back(key, spent)
+                    raise StepFailed(key, error)
+                json.dumps(out)  # a step's result is JSON, or it cannot be replayed
+                if tokens is None:
+                    return self._outcome(key, self._record(key, "step", "succeeded", output=out))
+                spent = tokens if self._spent is None else self._spent
+                self._record(key, "metered", "succeeded", output={"value": out, "tokens": spent})
+                self._give_back(key, spent)
+                return out
+        finally:
+            self.idempotency_key = None
+            self._spent = None
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    def llm(
+        self,
+        messages: Sequence[Any],
+        *,
+        system: Any = None,
+        tools: Optional[Sequence[Any]] = None,
+        model: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        provider: Any = None,
+        step: str = "llm",
+        **params: Any,
+    ) -> Reply:
+        """Call a model, durably: once for this place in this turn, its
+        :class:`Reply` recorded and replayed, never bought twice.
+
+        ``messages``, ``system`` and ``tools`` are in the provider's own shape.
+        ``provider`` is an :class:`AnthropicModel` or :class:`OpenAIModel` (the
+        agent's ``llm=`` where none is named), ``model`` overrides its model.
+        The call asks the conversation's token budget for ``max_tokens`` and
+        its input first; refused, it is not made, and the reply's ``refused``
+        and ``text`` say why, for the loop to hand the model. What the
+        provider's ``usage`` says was spent is what is given back.
+        """
+        llm = provider or self._llm
+        if llm is None:
+            raise RuntimeError("ctx.llm needs a model: Agent(name, llm=dagron.AnthropicModel()), or provider=")
+        use_model = model or getattr(llm, "model", None)
+        if not use_model:
+            raise ValueError("ctx.llm needs a model name: its provider names none, and model= is not given")
+        cap = int(max_tokens or getattr(llm, "max_tokens", 16000))
+
+        def call() -> Dict[str, Any]:
+            reply = llm.call(messages, model=use_model, max_tokens=cap, system=system, tools=tools, params=params)
+            self.report_tokens(int(reply["usage"]["total_tokens"]))
+            return dict(reply)
+
+        try:
+            return Reply(self.step(step, call, tokens=cap + _estimate_tokens(messages, system, tools)))
+        except BudgetExhausted as e:
+            return Reply(
+                text=str(e), tool_calls=[], stop_reason="budget_exhausted",
+                usage={"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+                message=None, model=use_model, provider=getattr(llm, "name", None), refused=e.refused,
+            )
+
+    def report_tokens(self, spent: int) -> None:
+        """Say, from inside a ``tokens=`` step's function, what it spent (a
+        model's ``usage``): what is given back to the budget, instead of all
+        it asked."""
+        if self.idempotency_key is None:
+            raise RuntimeError("report_tokens is for inside a step's function")
+        self._spent = max(0, int(spent))
+
+    def _give_back(self, key: str, spent: Optional[int]) -> None:
+        if self._settle is not None and spent is not None:
+            self._settle({"step_key": key, "spent": spent})
+
+    def sleep(self, seconds: float) -> None:
+        """Sleep, durably: the activation ends, and the conversation is taken
+        again once ``seconds`` (fixed at the first call, not each replay)
+        have passed."""
+        key = self._key("sleep")
+        entry = self._journal.get(key)
+        if entry and entry.get("status") == "succeeded":
+            return
+        if entry:
+            until = entry["output"]["until"]
+        else:
+            until = (self._now() + timedelta(seconds=seconds)).isoformat()
+            self._record(key, "sleep", "started", output={"until": until})
+        if self._now() >= _at(until):
+            self._record(key, "sleep", "succeeded", output={"until": until})
+            return
+        raise _Suspend(until)
+
+    def wait_for_event(self, kind: str = "message", timeout: Optional[float] = None) -> Any:
+        """Wait for the next event of ``kind`` after this turn's, and return its
+        payload; ``None`` if ``timeout`` seconds pass first.
+
+        Until one comes, the activation ends and the conversation waits for a
+        new event (or the timeout). The event taken is recorded, so a replay
+        takes the same one; a ``message`` taken this way is not a turn of its
+        own.
+        """
+        key = self._key("wait")
+        entry = self._journal.get(key)
+        if entry and entry.get("status") in ("succeeded", "failed"):
+            out = entry.get("output")
+            return None if out is None else out.get("payload")
+        if entry:
+            deadline = (entry.get("output") or {}).get("deadline")
+        else:
+            deadline = None if timeout is None else (self._now() + timedelta(seconds=timeout)).isoformat()
+            self._record(key, "wait", "started", output={"kind": kind, "deadline": deadline})
+        for ev in self._events:
+            # A message a task waits on is answered by its own turn: never
+            # taken by a wait.
+            if ev.get("reply_to"):
+                continue
+            if ev["seq"] > self.turn and ev["kind"] == kind and ev["seq"] not in self._consumed:
+                self._consumed.add(ev["seq"])
+                self._record(key, "wait", "succeeded", output={"seq": ev["seq"], "kind": kind, "payload": ev["payload"]})
+                return ev["payload"]
+        if deadline is not None and self._now() >= _at(deadline):
+            self._record(key, "wait", "succeeded")
+            return None
+        raise _Suspend(deadline)
+
+    def workflow(
+        self,
+        name: str,
+        parameters: Optional[Mapping[str, Any]] = None,
+        *,
+        step: str = "workflow",
+        timeout: Optional[float] = None,
+    ) -> Any:
+        """Run the stored workflow ``name`` with ``parameters``, durably, and
+        return its output.
+
+        The run is started once for this place in this turn (its key is its
+        idempotency key), as ``agent:<name>``; the activation ends while it
+        runs and costs nothing, and the conversation is taken again when it
+        ends. A run that does not succeed (or does not end within
+        ``timeout`` seconds) raises :class:`StepFailed`, then and on every
+        replay. The agent must be registered (:meth:`Client.register_agent`).
+        """
+        if not isinstance(name, str) or not name:
+            raise ValueError("a workflow's name is a non-empty string")
+        params = {str(k): v if isinstance(v, str) else json.dumps(v) for k, v in (parameters or {}).items()}
+        return self._run(step, "workflow", name, {"workflow": name, "parameters": params}, timeout)
+
+    def task(
+        self,
+        image: str,
+        command: Sequence[str],
+        *,
+        step: str = "task",
+        env: Optional[Mapping[str, str]] = None,
+        timeout_secs: Optional[int] = None,
+        isolation: Optional[Mapping[str, Any]] = None,
+        timeout: Optional[float] = None,
+    ) -> Any:
+        """Run ``command`` in a container of ``image`` on the engine's
+        executors, durably, and return its output: the escape hatch for a
+        step too heavy, or too untrusted, to run in the worker.
+
+        It is the agent's own spec, so its run is confined: the operator's
+        floor for such runs (``DAGRON_UNTRUSTED_ISOLATION_FLOOR``) and limits
+        hold it, and an engine with no such floor runs none. ``isolation``
+        asks for more (e.g. ``{"runtime_class": "gvisor"}``), never less.
+        Otherwise as :meth:`workflow`.
+        """
+        if not isinstance(image, str) or not image:
+            raise ValueError("a task's image is a non-empty string")
+        if isinstance(command, str) or not command:
+            raise ValueError("a task's command is a list of arguments, e.g. ['sh', '-c', '...']")
+        task: Dict[str, Any] = {"name": "task", "docker_image": image, "command": [str(a) for a in command]}
+        if env:
+            task["env"] = [{"name": str(k), "value": str(v)} for k, v in env.items()]
+        if timeout_secs is not None:
+            task["timeout_secs"] = int(timeout_secs)
+        if isolation:
+            task["isolation"] = dict(isolation)
+        spec = {"name": f"{self.agent}-task", "tasks": [task]}
+        # JSON is YAML: the engine's parser reads it as written.
+        yaml = json.dumps(spec, sort_keys=True)
+        return self._run(step, "task", image, {"yaml": yaml}, timeout)
+
+    def _run(self, name: str, kind: str, label: str, request: Dict[str, Any], timeout: Optional[float]) -> Any:
+        key = self._key(name)
+        entry = self._journal.get(key)
+        if entry and entry.get("status") in ("succeeded", "failed"):
+            out = self._outcome(key, entry)
+            return out.get("output") if isinstance(out, dict) else out
+        if entry:
+            started = entry.get("output") or {}
+            if started.get("label") != label:
+                raise ReplayMismatch(
+                    f"turn {self.turn}'s call {key!r} started a run of {started.get('label')!r}, "
+                    f"and now asks for {label!r}: the handler's calls changed"
+                )
+            run_id, deadline = started["run_id"], started.get("deadline")
+        else:
+            if self._start_run is None:
+                raise RuntimeError("this context cannot start runs: it was given no transport for them")
+            try:
+                answer = self._start_run(dict(request, step_key=key))
+            except DagronError as e:
+                if e.status == 429:
+                    # The installation is at its cap: asked again, not refused.
+                    raise _Suspend((self._now() + timedelta(seconds=RUN_CAP_RETRY_SECS)).isoformat()) from None
+                return self._outcome(key, self._record(key, kind, "failed", error=f"run refused ({e.status}): {e}"))
+            run_id = answer["run_id"]
+            deadline = None if timeout is None else (self._now() + timedelta(seconds=timeout)).isoformat()
+            self._record(key, kind, "started", output={"run_id": run_id, "label": label, "deadline": deadline})
+        for ev in self._events:
+            payload = ev.get("payload") or {}
+            if ev["kind"] == RUN_ENDED and ev["seq"] not in self._consumed and payload.get("run_id") == run_id:
+                self._consumed.add(ev["seq"])
+                out = {"seq": ev["seq"], "run_id": run_id, "status": payload.get("status"), "output": payload.get("output")}
+                if payload.get("status") == "succeeded":
+                    return self._record(key, kind, "succeeded", output=out)["output"]["output"]
+                error = f"run {run_id} {payload.get('status')}: {payload.get('output') or ''}".rstrip(": ")
+                return self._outcome(key, self._record(key, kind, "failed", output=out, error=error))
+        if deadline is not None and self._now() >= _at(deadline):
+            error = f"run {run_id} did not end within {timeout}s" if timeout else f"run {run_id} did not end in time"
+            return self._outcome(key, self._record(key, kind, "failed", output={"run_id": run_id, "label": label}, error=error))
+        raise _Suspend(deadline)
+
+
+def run_activation(
+    activation: Mapping[str, Any],
+    handler: Callable[[ConversationContext, Any], Any],
+    *,
+    record: Callable[[Dict[str, Any]], Dict[str, Any]],
+    complete: Callable[[Dict[str, Any]], Any],
+    now: Callable[[], datetime] = _now,
+    start_run: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+    reserve: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+    settle: Optional[Callable[[Dict[str, Any]], Any]] = None,
+    llm: Any = None,
+) -> str:
+    """Run one claimed conversation's unfinished turns, and end the activation.
+
+    ``record`` writes a step under the claim's fence and returns the answer
+    (``{recorded, seq, entry?}``); ``complete`` ends the activation with
+    ``{read_through, seen_through, wake_at, state}``. Either raises
+    :class:`ActivationLost` once the claim is not this worker's. Returns
+    ``completed``, ``parked`` (asleep, waiting, or left for a fixed handler) or
+    ``lost``. The worker's transport is the runner protocol; a test's can be
+    anything.
+    """
+    conversation = activation["conversation"]
+    events = sorted(activation.get("events") or [], key=lambda e: e["seq"])
+    journal: Dict[str, Dict[str, Any]] = {e["step_key"]: e for e in activation.get("journal") or []}
+    # The events a wait, or a run's end, took already: not turns of their own,
+    # and not to be taken again.
+    consumed: Set[int] = {
+        e["output"]["seq"]
+        for e in journal.values()
+        if e.get("kind") in _TAKES_EVENTS
+        and e.get("status") in ("succeeded", "failed")
+        and isinstance(e.get("output"), dict)
+        and isinstance(e["output"].get("seq"), int)
+    }
+    state = copy.deepcopy(conversation.get("state") or {})
+    read_through = conversation["read_seq"]
+    seen_through = max([conversation["seen_seq"]] + [e["seq"] for e in events])
+
+    # The answers of the turns finished here whose message a task waits on.
+    answers: List[Dict[str, Any]] = []
+
+    def end(wake_at: Optional[str]) -> None:
+        completion = {"read_through": read_through, "seen_through": seen_through, "wake_at": wake_at, "state": state}
+        if answers:
+            completion["answers"] = answers
+        complete(completion)
+
+    try:
+        for ev in events:
+            if ev["kind"] == "message" and ev["seq"] not in consumed:
+                ctx = ConversationContext(
+                    conversation=conversation, event=ev, state=state, journal=journal,
+                    events=events, consumed=consumed, record=record, now=now, start_run=start_run,
+                    reserve=reserve, settle=settle, llm=llm,
+                )
+                try:
+                    result = handler(ctx, ev["payload"])
+                    if ev.get("reply_to"):
+                        answers.append({"seq": ev["seq"], "output": _answer_of(result)})
+                except _Suspend as s:
+                    end(s.wake_at)
+                    return "parked"
+                except ReplayMismatch:
+                    # Not this message's answer: leave it for a fixed handler.
+                    end((now() + timedelta(seconds=REPLAY_MISMATCH_RETRY_SECS)).isoformat())
+                    raise
+                except Exception as e:  # noqa: BLE001 — a handler's error ends its turn
+                    # Recorded where the handler stopped, and the turn ended,
+                    # so that a bug does not take the conversation round forever.
+                    error = f"{type(e).__name__}: {e}"
+                    ctx._record(ctx._key("handler-error"), "error", "failed", error=error)
+                    if ev.get("reply_to"):
+                        answers.append({"seq": ev["seq"], "output": None, "error": _answer_of(error)})
+            # A message handled, or a signal (taken by a wait, or none waited).
+            read_through = ev["seq"]
+        end(None)
+        return "completed"
+    except ActivationLost:
+        return "lost"
+
+
+# ── Model calls: ``ctx.llm`` ─────────────────────────────────────────────────
+#
+# A model call is a journaled step: made once for its place in a turn, its
+# reply recorded and replayed, never bought twice. It asks the conversation's
+# token budget first (an enterprise build's meter; an open build has none),
+# and gives back what the provider's ``usage`` says it spent. The key is the
+# worker's, in its own environment: it never reaches dagron.
+#
+# A provider wraps its maker's official client, imported when it is first
+# used, so this module stays standard-library-only and a worker installs the
+# client it uses (``pip install anthropic`` or ``openai``).
+
+
+class Reply(dict):
+    """A model call's reply, the same for every provider:
+
+    - ``text``: its text, joined;
+    - ``tool_calls``: ``[{id, name, input}]``, the tools it asked for;
+    - ``stop_reason``: the provider's, as it said it (``end_turn``,
+      ``tool_use``, ``stop``, ``refusal``…), or ``budget_exhausted``;
+    - ``usage``: ``{input_tokens, output_tokens, total_tokens}``;
+    - ``message``: the assistant turn in the provider's own shape, whole (its
+      thinking and tool calls kept): append it to the history you send next;
+    - ``model``, ``provider``;
+    - ``refused``: where the conversation's budget had no room, its refusal
+      (``{budget, spent, reserved, asked, reason}``), and ``text`` its reason,
+      for the loop to hand the model; ``None`` otherwise.
+
+    Items are attributes as well: ``reply.text``.
+    """
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return self[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+
+def _plain(value: Any) -> Any:
+    """A client's response object as plain JSON data."""
+    if isinstance(value, (dict, list, str, int, float, bool)) or value is None:
+        return value
+    for method in ("to_dict", "model_dump"):
+        fn = getattr(value, method, None)
+        if callable(fn):
+            return fn()
+    return json.loads(json.dumps(value, default=lambda o: getattr(o, "__dict__", str(o))))
+
+
+class AnthropicModel:
+    """Claude, through Anthropic's own ``anthropic`` client.
+
+    ``model`` defaults to ``claude-opus-5-5``. ``client`` is any object with
+    the client's ``beta.messages.create``: the official one by default (the
+    key from ``ANTHROPIC_API_KEY`` or a profile, as the client resolves it).
+    Server-side refusal fallbacks are on by default (``fallbacks="default"``):
+    a request Claude declines on its safety classifiers is run again on a
+    fallback model inside the same call. Pass ``fallbacks=None`` to turn them
+    off. ``params`` are sent with every call (``output_config``…).
+    """
+
+    name = "anthropic"
+
+    def __init__(
+        self,
+        model: str = "claude-opus-5-5",
+        *,
+        client: Any = None,
+        max_tokens: int = 16000,
+        fallbacks: Optional[str] = "default",
+        **params: Any,
+    ) -> None:
+        self.model = model
+        self.max_tokens = max_tokens
+        self.fallbacks = fallbacks
+        self.params = params
+        self._client = client
+
+    def client(self) -> Any:
+        if self._client is None:
+            try:
+                import anthropic  # type: ignore[import-not-found]
+            except ImportError:
+                raise RuntimeError("AnthropicModel needs Anthropic's client: pip install anthropic") from None
+            self._client = anthropic.Anthropic()
+        return self._client
+
+    def call(self, messages: Sequence[Any], *, model: str, max_tokens: int, system: Any, tools: Any, params: Mapping[str, Any]) -> Reply:
+        body: Dict[str, Any] = dict(self.params, **params)
+        body.update(model=model, max_tokens=max_tokens, messages=list(messages))
+        if system is not None:
+            body["system"] = system
+        if tools:
+            body["tools"] = list(tools)
+        if self.fallbacks is not None:
+            body["fallbacks"] = self.fallbacks
+            body["betas"] = list(body.get("betas") or []) + ["server-side-fallback-2026-07-01"]
+        raw = _plain(self.client().beta.messages.create(**body))
+        content = raw.get("content") or []
+        usage = raw.get("usage") or {}
+        spent_in = sum(int(usage.get(k) or 0) for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+        spent_out = int(usage.get("output_tokens") or 0)
+        return Reply(
+            text="".join(b.get("text") or "" for b in content if b.get("type") == "text"),
+            tool_calls=[{"id": b.get("id"), "name": b.get("name"), "input": b.get("input")} for b in content if b.get("type") == "tool_use"],
+            stop_reason=raw.get("stop_reason"),
+            usage={"input_tokens": spent_in, "output_tokens": spent_out, "total_tokens": spent_in + spent_out},
+            message={"role": "assistant", "content": content},
+            model=raw.get("model") or model,
+            provider=self.name,
+            refused=None,
+        )
+
+
+class OpenAIModel:
+    """OpenAI's Chat Completions, through OpenAI's own ``openai`` client, and
+    any server that speaks it (vLLM, Ollama, an air-gapped gateway) by
+    ``base_url``. ``model`` has no default: the server decides what it serves.
+    ``client`` is any object with ``chat.completions.create``.
+    """
+
+    name = "openai"
+
+    def __init__(
+        self,
+        model: Optional[str] = None,
+        *,
+        client: Any = None,
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        max_tokens: int = 16000,
+        **params: Any,
+    ) -> None:
+        self.model = model
+        self.max_tokens = max_tokens
+        self.base_url = base_url
+        self.api_key = api_key
+        self.params = params
+        self._client = client
+
+    def client(self) -> Any:
+        if self._client is None:
+            try:
+                import openai  # type: ignore[import-not-found]
+            except ImportError:
+                raise RuntimeError("OpenAIModel needs OpenAI's client: pip install openai") from None
+            kwargs: Dict[str, Any] = {}
+            if self.base_url:
+                kwargs["base_url"] = self.base_url
+            if self.api_key:
+                kwargs["api_key"] = self.api_key
+            self._client = openai.OpenAI(**kwargs)
+        return self._client
+
+    def call(self, messages: Sequence[Any], *, model: str, max_tokens: int, system: Any, tools: Any, params: Mapping[str, Any]) -> Reply:
+        sent = list(messages)
+        if system is not None:
+            sent = [{"role": "system", "content": system}] + sent
+        body: Dict[str, Any] = dict(self.params, **params)
+        # OpenAI's own endpoint takes the newer name; a server that speaks the
+        # protocol, by base URL, the one every such server reads.
+        body["max_tokens" if self.base_url else "max_completion_tokens"] = max_tokens
+        body.update(model=model, messages=sent)
+        if tools:
+            body["tools"] = list(tools)
+        raw = _plain(self.client().chat.completions.create(**body))
+        choice = (raw.get("choices") or [{}])[0]
+        message = choice.get("message") or {}
+        calls = []
+        for c in message.get("tool_calls") or []:
+            fn = c.get("function") or {}
+            try:
+                args = json.loads(fn.get("arguments") or "{}")
+            except ValueError:
+                args = {"_unparsed": fn.get("arguments")}
+            calls.append({"id": c.get("id"), "name": fn.get("name"), "input": args})
+        usage = raw.get("usage") or {}
+        spent_in, spent_out = int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0)
+        return Reply(
+            text=message.get("content") or "",
+            tool_calls=calls,
+            stop_reason=choice.get("finish_reason"),
+            usage={"input_tokens": spent_in, "output_tokens": spent_out, "total_tokens": spent_in + spent_out},
+            message={k: v for k, v in message.items() if v is not None},
+            model=raw.get("model") or model,
+            provider=self.name,
+            refused=None,
+        )
+
+
+def _estimate_tokens(*parts: Any) -> int:
+    """A generous count of a request's input tokens, for its reservation: a
+    token is at least three characters of its JSON in every tokenizer in use."""
+    return len(json.dumps(parts, default=str)) // 3 + 1
+
+
+class Agent:
+    """An agent's handler: ``agent = Agent("triage")``, then
+    ``@agent.handler`` on ``def on_message(ctx, message): ...``."""
+
+    def __init__(
+        self,
+        name: str,
+        on_message: Optional[Callable[[ConversationContext, Any], Any]] = None,
+        *,
+        llm: Any = None,
+    ) -> None:
+        if not _AGENT_NAME.match(name):
+            raise ValueError(f"an agent's name is 1 to 58 of a-z 0-9 _ -: got {name!r}")
+        self.name = name
+        self.on_message = on_message
+        #: The model ``ctx.llm`` calls when it names none
+        #: (:class:`AnthropicModel`, :class:`OpenAIModel`).
+        self.llm = llm
+
+    def handler(self, fn: Callable[[ConversationContext, Any], Any]) -> Callable[[ConversationContext, Any], Any]:
+        """Decorator: ``fn`` is the agent's handler."""
+        self.on_message = fn
+        return fn
+
+
+def register_runner(
+    base_url: str, join_token: str, *, name: Optional[str] = None, capacity: int = 1, timeout: float = 30
+) -> str:
+    """Enrol with a join token an admin minted, and return the runner
+    credential (``dgr_…``), shown this once: keep it, as
+    ``DAGRON_RUNNER_TOKEN``. The join token's labels must include
+    ``agent-<name>`` for each agent the worker serves."""
+    client = Client(base_url, timeout=timeout)
+    body = {
+        "join_token": join_token,
+        "name": name,
+        "labels": [],
+        "capacity": capacity,
+        "version": __version__,
+    }
+    registered = client._request("POST", "/runner/v1/register", body=body, auth=False)
+    return registered["token"]
+
+
+class Worker:
+    """Serves agents' conversations: opens a runner session for them, claims
+    their conversations with work, and runs each one's handler.
+
+    ``credential`` is the runner's (``DAGRON_RUNNER_TOKEN``), and its runner
+    must hold the label ``agent-<name>`` for each agent. One conversation is
+    run at a time. :meth:`stop` ends :meth:`run` after the activation in hand.
+    """
+
+    def __init__(
+        self,
+        agents: Sequence[Agent],
+        *,
+        base_url: Optional[str] = None,
+        credential: Optional[str] = None,
+        claim_wait: int = 30,
+        timeout: float = 30,
+    ) -> None:
+        base_url = base_url or os.environ.get("DAGRON_API_URL")
+        credential = credential or os.environ.get("DAGRON_RUNNER_TOKEN")
+        if not base_url or not credential:
+            raise ValueError("a worker needs base_url and credential (DAGRON_API_URL, DAGRON_RUNNER_TOKEN)")
+        if not agents:
+            raise ValueError("a worker serves at least one agent")
+        for agent in agents:
+            if agent.on_message is None:
+                raise ValueError(f"agent {agent.name!r} has no handler")
+        self.client = Client(base_url, token=credential, timeout=timeout)
+        self.agents: Dict[str, Agent] = {a.name: a for a in agents}
+        self.claim_wait = claim_wait
+        self.session_id: Optional[str] = None
+        self._heartbeat_secs = 30.0
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._held: Dict[str, int] = {}
+        self._lost: Set[str] = set()
+
+    def stop(self) -> None:
+        """End :meth:`run` once the activation in hand is over."""
+        self._stop.set()
+
+    def _open(self) -> None:
+        names = sorted(self.agents)
+        session = self.client._request(
+            "POST",
+            "/runner/v1/sessions",
+            body={
+                # Only the agents' grants: a session of this worker takes no task.
+                "labels": [f"agent-{n}" for n in names],
+                "capacity": 1,
+                "version": __version__,
+                "protocols": [0],
+                "secrets": "server",
+                "agents": names,
+            },
+        )
+        if sorted(session.get("agents") or []) != names:
+            raise DagronError(0, f"this dagron-api does not give conversations to runners (asked {names}, given {session.get('agents')})")
+        self.session_id = session["session_id"]
+        self._heartbeat_secs = float(session.get("heartbeat_secs") or 30)
+
+    def _heartbeats(self, until: threading.Event) -> None:
+        while not until.wait(self._heartbeat_secs):
+            with self._lock:
+                held = [{"conversation_id": c, "fence": f} for c, f in self._held.items()]
+            try:
+                ack = self.client._request(
+                    "POST",
+                    f"/runner/v1/sessions/{_seg(self.session_id or '')}/heartbeat",
+                    body={"running": [], "activations": held},
+                )
+            except DagronError:
+                continue  # the next one, or the claim, finds out
+            self._note_lost({h["conversation_id"]: h["fence"] for h in held}, ack.get("lost_activations") or [])
+
+    def _note_lost(self, sent: Mapping[str, int], lost: Sequence[str]) -> None:
+        """Mark lost what a heartbeat said is, under the fence it named, and
+        only while that claim is still the one held: a late answer about a
+        claim that ended must not mark a new claim of the same conversation."""
+        with self._lock:
+            for cid in lost:
+                if cid in sent and self._held.get(cid) == sent[cid]:
+                    self._lost.add(cid)
+
+    def _call(self, path: str, body: Dict[str, Any], conversation_id: str) -> Dict[str, Any]:
+        with self._lock:
+            if conversation_id in self._lost:
+                raise ActivationLost(conversation_id)
+        for attempt in range(4):
+            try:
+                return self.client._request("POST", path, body=body) or {}
+            except DagronError as e:
+                if e.status == 409:
+                    raise ActivationLost(conversation_id) from None
+                if e.status != 0 and e.status < 500:
+                    raise
+                if attempt == 3:
+                    raise _Unavailable(str(e)) from None
+                time.sleep(0.5 * 2**attempt)
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    def _release(self, activation: Mapping[str, Any]) -> None:
+        """Give a conversation back as it was, best effort: if this fails too,
+        its lease lapses and it is taken over."""
+        conversation = activation["conversation"]
+        try:
+            self.client._request(
+                "POST",
+                f"/runner/v1/conversations/{_seg(conversation['id'])}/release",
+                body={"fence": conversation["version"]},
+            )
+        except DagronError:
+            pass
+
+    def handle(self, activation: Mapping[str, Any]) -> str:
+        """Run one claimed conversation (what :meth:`run` does with each)."""
+        conversation = activation["conversation"]
+        cid, fence = conversation["id"], conversation["version"]
+        agent = self.agents[conversation["agent"]]
+        base = f"/runner/v1/conversations/{_seg(cid)}"
+        with self._lock:
+            self._held[cid] = fence
+        try:
+            return run_activation(
+                activation,
+                agent.on_message,  # type: ignore[arg-type]
+                record=lambda step: self._call(f"{base}/journal", {"fence": fence, "step": step}, cid),
+                complete=lambda c: self._call(f"{base}/complete", {"fence": fence, "completion": c}, cid),
+                start_run=lambda r: self._call(f"{base}/runs", dict(r, fence=fence), cid),
+                reserve=lambda r: self._call(f"{base}/tokens/reserve", dict(r, fence=fence), cid),
+                settle=lambda r: self._call(f"{base}/tokens/settle", dict(r, fence=fence), cid),
+                llm=agent.llm,
+            )
+        except _Unavailable:
+            self._release(activation)
+            return "released"
+        finally:
+            with self._lock:
+                self._held.pop(cid, None)
+                self._lost.discard(cid)
+
+    def run(self, *, max_activations: Optional[int] = None) -> int:
+        """Serve until :meth:`stop` (or ``max_activations`` handled); returns
+        how many activations were handled."""
+        handled = 0
+        refused = 0  # in a row: what slows the claim down
+        self._open()
+        beating = threading.Event()
+        threading.Thread(target=self._heartbeats, args=(beating,), daemon=True).start()
+        try:
+            while not self._stop.is_set():
+                try:
+                    claimed = self.client._request(
+                        "POST",
+                        f"/runner/v1/sessions/{_seg(self.session_id or '')}/claim",
+                        params={"wait": self.claim_wait},
+                        timeout=self.claim_wait + 15,
+                    )
+                except DagronError as e:
+                    if e.status == 410:
+                        self._open()  # the session lapsed: a new one
+                        continue
+                    if e.status == 0 or e.status >= 500:
+                        self._stop.wait(1.0)
+                        continue
+                    raise
+                if claimed.get("drain"):
+                    break
+                for activation in claimed.get("activations") or []:
+                    try:
+                        self.handle(activation)
+                        refused = 0
+                    except ReplayMismatch as e:
+                        print(f"dagron worker: {e}", flush=True)
+                    except DagronError as e:
+                        # One conversation's answer refused (its state over
+                        # its cap, say): this worker goes on serving the rest.
+                        # Given back as it was, and the claim slowed while it
+                        # keeps happening, so that it is not taken round hot.
+                        print(f"dagron worker: conversation {activation['conversation']['id']}: {e}", flush=True)
+                        self._release(activation)
+                        refused += 1
+                        self._stop.wait(min(30.0, 0.5 * 2 ** min(refused, 6)))
+                    handled += 1
+                    if max_activations is not None and handled >= max_activations:
+                        return handled
+            return handled
+        finally:
+            beating.set()
+            try:
+                self.client._request("DELETE", f"/runner/v1/sessions/{_seg(self.session_id or '')}")
+            except DagronError:
+                pass
+
+
+def worker(*agents: Agent, **kwargs: Any) -> Worker:
+    """``dagron.worker(agent).run()``: a :class:`Worker` for ``agents``, from
+    ``DAGRON_API_URL`` and ``DAGRON_RUNNER_TOKEN`` unless given."""
+    return Worker(agents, **kwargs)
 
 # ── helpers ───────────────────────────────────────────────────────────────────
 
@@ -2454,9 +3972,14 @@ def _normalize_env(
                 ref = {"secret": ref}
             if not isinstance(ref, Mapping) or "secret" not in ref:
                 raise TypeError("env value_from must be {'secret': NAME} (or the name itself)")
+            secret_ref: Dict[str, Any] = {"secret": str(ref["secret"])}
+            if ref.get("optional"):
+                # Empty where the run's environment holds none of the name,
+                # rather than a failed task.
+                secret_ref["optional"] = True
             entry: Dict[str, Any] = {
                 "name": str(item["name"]),
-                "value_from": {"secret": str(ref["secret"])},
+                "value_from": secret_ref,
             }
             if "value" in item:
                 entry["value"] = str(item["value"])
@@ -2466,6 +3989,40 @@ def _normalize_env(
             raise TypeError("env list items must set 'value' or 'value_from'")
         out.append({"name": str(item["name"]), "value": str(item["value"])})
     return out
+
+
+def _normalize_service(service: Mapping[str, Any]) -> Dict[str, Any]:
+    """One ``services:`` entry, as the server takes it: a name and an image at
+    least, no key it does not know, and its ``env`` in the task's shape (a
+    secret's ``value_from`` included)."""
+    if not isinstance(service, Mapping):
+        raise TypeError("each service must be a mapping with at least 'name' and 'image'")
+    unknown = set(service) - SERVICE_KEYS
+    if unknown:
+        raise TypeError(
+            f"unknown service key(s): {', '.join(sorted(unknown))}; "
+            f"expected any of {', '.join(sorted(SERVICE_KEYS))}"
+        )
+    if not service.get("name") or not service.get("image"):
+        raise ValueError("a service needs a 'name' and an 'image'")
+    out = copy.deepcopy(dict(service))
+    if "env" in out:
+        out["env"] = _normalize_env(out["env"])
+    if "args" in out:
+        if isinstance(out["args"], (str, bytes)):
+            raise TypeError("a service's args must be a sequence of strings")
+        out["args"] = [str(a) for a in out["args"]]
+    return out
+
+
+def _normalize_env_from(given: Mapping[str, str]) -> Dict[str, str]:
+    """One ``env_from`` entry: ``{"name", "task", "read"}``, ``read`` being
+    ``"status"`` or ``"last_line"``."""
+    if not isinstance(given, Mapping) or set(given) != {"name", "task", "read"}:
+        raise TypeError("each env_from entry must be {'name': ..., 'task': ..., 'read': ...}")
+    if given["read"] not in ENV_FROM_READS:
+        raise ValueError(f"env_from read must be one of {', '.join(ENV_FROM_READS)}")
+    return {"name": str(given["name"]), "task": str(given["task"]), "read": given["read"]}
 
 
 def _normalize_wait(wait: Mapping[str, Any]) -> Dict[str, Any]:

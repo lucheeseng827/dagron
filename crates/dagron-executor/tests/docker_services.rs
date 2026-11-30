@@ -252,6 +252,154 @@ async fn a_task_with_no_network_reaches_its_services_and_has_no_other() {
     assert!(containers_of(&id, false).is_empty());
 }
 
+/// What a service runs that says it is ready at once and is not: as
+/// `postgres`' entrypoint does, it is up for its own setting up (here
+/// `/tmp/up`, there its socket) for `$PAUSE` seconds without the port the
+/// task will use, goes down for a second, and then is up for good.
+const SETS_ITSELF_UP: &str = r#"cat > /tmp/answer.sh <<'EOF'
+#!/bin/sh
+while read -r line; do [ "${#line}" -le 1 ] && break; done
+printf 'HTTP/1.0 200 OK\r\n\r\nhello from %s\n' "$NAME"
+EOF
+chmod +x /tmp/answer.sh
+touch /tmp/up
+sleep "$PAUSE"
+rm /tmp/up
+sleep 1
+touch /tmp/up
+exec nc -lk -p "$PORT" -e /tmp/answer.sh
+"#;
+
+/// A service timed as a health check is first asked once its interval has
+/// passed, as Docker first asks a container's health check, and GitHub's
+/// runner waits for that: a service that would have said it was ready at
+/// once, while it was setting itself up, is up for good by then, and the
+/// task's first request is answered. Asked at once, the same service lets
+/// the task start in the window, and the request is refused.
+#[tokio::test]
+async fn a_service_timed_as_a_health_check_is_first_asked_after_its_interval() {
+    let _one = LOCK.lock().await;
+    if daemon().await.is_none() {
+        return;
+    }
+    let exec = DockerExecutor::connect(BASE).await.unwrap();
+    let service = |interval: Option<u64>| {
+        let mut spec = serde_json::json!({
+            "name": "db",
+            "image": BASE,
+            "args": ["sh", "-c", SETS_ITSELF_UP],
+            "env": [
+                { "name": "NAME", "value": "db" },
+                { "name": "PORT", "value": "9000" },
+                { "name": "PAUSE", "value": "4" },
+            ],
+            "ready": "test -f /tmp/up",
+            "ready_probe_timeout_secs": 5,
+            "ready_timeout_secs": 60,
+        });
+        if let Some(secs) = interval {
+            spec["ready_interval_secs"] = serde_json::json!(secs);
+        }
+        one(spec)
+    };
+
+    let id = format!("t-{}", uuid::Uuid::new_v4().simple());
+    let mut ctx = task("wget -qO- -T 2 http://db:9000/", &id, 1);
+    ctx.services = vec![service(Some(6))];
+    let started = Instant::now();
+    let out = exec.execute(&ctx).await.unwrap();
+    assert!(out.success, "the first request is answered: {}", out.output);
+    assert_eq!(out.output.trim(), "hello from db");
+    assert!(
+        started.elapsed() >= Duration::from_secs(6),
+        "its interval was waited before it was asked: {:?}",
+        started.elapsed()
+    );
+    assert!(containers_of(&id, false).is_empty(), "nothing is left");
+
+    let id = format!("t-{}", uuid::Uuid::new_v4().simple());
+    let mut ctx = task("wget -qO- -T 2 http://db:9000/", &id, 1);
+    ctx.services = vec![service(None)];
+    let out = exec.execute(&ctx).await.unwrap();
+    assert!(
+        !out.success,
+        "asked at once, it said it was ready while it set itself up: {}",
+        out.output
+    );
+    assert!(containers_of(&id, false).is_empty(), "nothing is left");
+}
+
+/// A service timed as a health check that never passes fails the attempt
+/// once its time is up, saying how many times it was asked; each run of its
+/// check is held to the time it has.
+#[tokio::test]
+async fn a_service_whose_health_check_never_passes_fails_the_attempt() {
+    let _one = LOCK.lock().await;
+    if daemon().await.is_none() {
+        return;
+    }
+    let exec = DockerExecutor::connect(BASE).await.unwrap();
+    let id = format!("t-{}", uuid::Uuid::new_v4().simple());
+    let mut ctx = task("echo the task ran", &id, 1);
+    ctx.services = vec![one(serde_json::json!({
+        "name": "db",
+        "image": BASE,
+        "args": ["sh", "-c", "sleep 300"],
+        "ready": "sleep 30",
+        "ready_interval_secs": 1,
+        "ready_probe_timeout_secs": 1,
+        "ready_timeout_secs": 5,
+    }))];
+    let started = Instant::now();
+    let err = exec
+        .execute(&ctx)
+        .await
+        .expect_err("never healthy")
+        .to_string();
+    assert!(
+        err.contains("the service 'db' was not ready within 5 s")
+            && err.contains("runs of its `ready`")
+            && err.contains("its `ready` did not end within 1 s"),
+        "{err}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(60),
+        "each run was held to its own second: {:?}",
+        started.elapsed()
+    );
+    assert!(containers_of(&id, false).is_empty(), "nothing is left");
+
+    // An interval longer than the time the service has is not waited out:
+    // the attempt fails at once, saying so, and the task never starts.
+    let id = format!("t-{}", uuid::Uuid::new_v4().simple());
+    let mut ctx = task("echo the task ran", &id, 1);
+    ctx.services = vec![one(serde_json::json!({
+        "name": "db",
+        "image": BASE,
+        "args": ["sh", "-c", "sleep 300"],
+        "ready": "true",
+        "ready_interval_secs": 120,
+        "ready_timeout_secs": 3,
+    }))];
+    let started = Instant::now();
+    let err = exec
+        .execute(&ctx)
+        .await
+        .expect_err("its interval outlasts its time")
+        .to_string();
+    assert!(
+        err.contains("the service 'db' was not ready within 3 s (0 runs of its `ready`)")
+            && err.contains("its interval, 120 s, is longer than the time it has"),
+        "{err}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(60),
+        "the interval was not waited out: {:?}",
+        started.elapsed()
+    );
+    assert!(containers_of(&id, false).is_empty(), "nothing is left");
+}
+
 /// A service that is not ready within the time it has fails the attempt,
 /// with what its `ready` last said and the last the service wrote. One that
 /// stops before it is ready fails it with what it exited with. Either way
@@ -420,6 +568,70 @@ async fn a_lost_claim_removes_the_task_s_services_with_it() {
         "and that what it made was seen gone: {err}"
     );
     assert!(containers_of(&id, false).is_empty(), "nothing is left");
+}
+
+/// A stop is acknowledged only once the daemon has said the work is gone: a
+/// task that ignores SIGTERM is given its grace and killed, its service,
+/// which ignores it too, is killed, and each of the attempt's containers is
+/// gone (the daemon has none of that name) by the moment the execution
+/// returns, which is what the worker's word, and so `cancelled`, waits on.
+#[tokio::test]
+async fn a_stop_returns_only_once_the_daemon_says_the_task_and_its_services_are_gone() {
+    let _one = LOCK.lock().await;
+    let Some(docker) = daemon().await else {
+        return;
+    };
+    let id = format!("t-{}", uuid::Uuid::new_v4().simple());
+    let exec = DockerExecutor::connect(BASE).await.unwrap();
+    let mut ctx = task("trap '' TERM; while :; do sleep 1; done", &id, 1);
+    ctx.env.push(dagron_core::dag::EnvVar {
+        name: dagron_executor::executor::ENV_STEP_GRACE.into(),
+        value: "2".into(),
+        value_from: None,
+    });
+    ctx.services = vec![one(serde_json::json!({
+        "name": "deaf",
+        "image": BASE,
+        "args": ["sh", "-c", "trap '' TERM; touch /tmp/up; while :; do sleep 1; done"],
+        "ready": "test -f /tmp/up",
+    }))];
+    let stop = ctx.stop.clone();
+    let running = tokio::spawn(async move { exec.execute(&ctx).await });
+    for _ in 0..600 {
+        if task_is_running(&id) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(task_is_running(&id), "the task's container never ran");
+    let made = containers_of(&id, false);
+    assert_eq!(made.len(), 2, "it and its service: {made:?}");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let asked = Instant::now();
+    stop.request();
+    let err = tokio::time::timeout(Duration::from_secs(90), running)
+        .await
+        .expect("a stopped execution ends")
+        .unwrap()
+        .expect_err("a stopped task has no result of its own");
+    let took = asked.elapsed();
+    assert!(
+        err.is::<dagron_executor::executor::ClaimLost>()
+            && !err.is::<dagron_executor::executor::TeardownUnseen>(),
+        "seen gone: {err:#}"
+    );
+    assert!(took >= Duration::from_secs(2), "the task was given its grace: {took:?}");
+    for name in &made {
+        let seen = docker.inspect_container(name, None).await;
+        assert!(
+            matches!(
+                seen,
+                Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. })
+            ),
+            "{name} is gone by the time the stop returned: {:?}",
+            seen.map(|c| c.state)
+        );
+    }
 }
 
 /// An attempt whose worker died leaves its task's container and its

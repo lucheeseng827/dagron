@@ -670,8 +670,77 @@ struct Service {
     name: String,
     image: Template,
     env: Vec<(String, Template)>,
-    /// From `options: --health-cmd "…"`.
-    ready: Option<String>,
+    /// From `options: --health-cmd "…"`, and how it is timed.
+    ready: Option<Health>,
+}
+
+/// A service's health check, from its `options:` as `docker create` takes
+/// them: the command, and the timing written beside it (each `None` where
+/// it is not written).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Health {
+    command: String,
+    /// `--health-interval`, in seconds, rounded up: between checks, and
+    /// before the first.
+    interval: Option<u64>,
+    /// `--health-timeout`, in seconds, rounded up: how long one check may
+    /// take.
+    timeout: Option<u64>,
+    /// `--health-retries`: how many checks in a row may fail before the
+    /// service is unhealthy.
+    retries: Option<u64>,
+    /// `--health-start-period`, in seconds, rounded up: when failed checks
+    /// do not count yet.
+    start_period: Option<u64>,
+}
+
+/// What dagron's engine gives one run of a service's `ready` when the
+/// service names no time for it (its executors' `READY_PROBE_SECS`).
+const ENGINE_PROBE_SECS: u64 = 10;
+
+/// How many checks in a row Docker lets fail when `--health-retries` is not
+/// written.
+const DOCKER_HEALTH_RETRIES: u64 = 3;
+
+impl Health {
+    /// The service's `ready` and its timing, as dagron's service takes them:
+    /// `ready_interval_secs` and `ready_probe_timeout_secs` as written, and
+    /// `ready_timeout_secs` from all four, as long as Docker would go on
+    /// checking before it said the service was unhealthy: the start period,
+    /// then a check after each interval until `retries` have failed in a
+    /// row, each given its timeout. At most dagron's longest. Where no
+    /// timing is written, none is said, and the engine's own is used.
+    fn fields(&self) -> Vec<(&'static str, Value)> {
+        let mut fields = vec![("ready", json!(self.command))];
+        if let Some(secs) = self.interval {
+            fields.push(("ready_interval_secs", json!(secs)));
+        }
+        if let Some(secs) = self.timeout {
+            fields.push(("ready_probe_timeout_secs", json!(secs)));
+        }
+        let timed = self.interval.is_some()
+            || self.timeout.is_some()
+            || self.retries.is_some()
+            || self.start_period.is_some();
+        if timed {
+            let interval = self.interval.unwrap_or(1);
+            let probe = self.timeout.unwrap_or(ENGINE_PROBE_SECS);
+            // Docker reads 0 retries as its default, as it does no retries.
+            let retries = self
+                .retries
+                .filter(|&n| n > 0)
+                .unwrap_or(DOCKER_HEALTH_RETRIES);
+            let total = self
+                .start_period
+                .unwrap_or(0)
+                .saturating_add(retries.saturating_mul(interval.saturating_add(probe)));
+            fields.push((
+                "ready_timeout_secs",
+                json!(total.clamp(1, super::MAX_READY_TIMEOUT_SECS)),
+            ));
+        }
+        fields
+    }
 }
 
 // A matrix, its axes and each row's keys in the order they are written:
@@ -1830,16 +1899,17 @@ fn services(check: &mut Check, path: &str, value: Option<&Value>) -> Vec<Service
             continue;
         };
         // `options:` are `docker create`'s. The health check is the one a
-        // service is waited for by; the rest of them time it, which the
-        // engine does its own way. Any other option is refused.
+        // service is waited for by, as GitHub's runner waits for it, and the
+        // rest of them time it. Any other option is refused.
         let mut ready = None;
         if let Some(options) = service.get("options") {
-            match options.as_str().map(health_command) {
-                Some(Ok(command)) => ready = command,
-                Some(Err(option)) => check.not_taken(
+            match options.as_str().map(health_check) {
+                Some(Ok(health)) => ready = health,
+                Some(Err(HealthError::Option(option))) => check.not_taken(
                     &format!("{at}.options"),
                     &format!("the container option `{option}`"),
                 ),
+                Some(Err(HealthError::Value(why))) => check.problem(&format!("{at}.options"), why),
                 None => check.problem(&format!("{at}.options"), "is one line of options"),
             }
         }
@@ -1853,13 +1923,117 @@ fn services(check: &mut Check, path: &str, value: Option<&Value>) -> Vec<Service
     out
 }
 
-/// The `--health-cmd` of a service's `options:`, where they are only a
-/// health check's (`--health-interval` and its like are passed over: how
-/// often a service is asked is the engine's own). `Err` names the first
-/// option that is something else.
-fn health_command(options: &str) -> Result<Option<String>, String> {
-    let words = shell_words(options);
+/// Why a service's `options:` are not taken.
+#[derive(Debug, PartialEq, Eq)]
+enum HealthError {
+    /// An option that is not a health check's, by its name.
+    Option(String),
+    /// A health check's option whose value is not one.
+    Value(String),
+}
+
+/// The health check of a service's `options:`, where they are only a
+/// health check's: its `--health-cmd`, with the `--health-interval`,
+/// `--health-timeout`, `--health-retries` and `--health-start-period`
+/// written beside it. `None` where no command is written: the timing of no
+/// check times nothing.
+fn health_check(options: &str) -> Result<Option<Health>, HealthError> {
+    let mut health = Health::default();
     let mut command = None;
+    for (name, value) in health_options(options).map_err(HealthError::Option)? {
+        let secs = || {
+            go_duration_secs(&value).ok_or_else(|| {
+                HealthError::Value(format!(
+                    "{name} {value:?} is not a duration, as Docker writes one (5s, 1m30s, 500ms)"
+                ))
+            })
+        };
+        // An interval or a timeout becomes a service's own setting, which
+        // dagron holds to its longest: one past it is refused here, by the
+        // option's name, and not clamped.
+        let longest = super::MAX_READY_TIMEOUT_SECS;
+        let within = |secs: u64| {
+            if secs > longest {
+                return Err(HealthError::Value(format!(
+                    "{name} {value:?} is {secs} s, and dagron waits on a health check at most \
+                     {longest} s"
+                )));
+            }
+            Ok(secs.max(1))
+        };
+        // And an interval is waited before the first check: one of dagron's
+        // longest wait, or more, leaves no time for a check to run, and a
+        // healthy service would fail. The start period does not delay the
+        // first check, so it takes none of that time.
+        let interval = |secs: u64| {
+            if secs >= longest {
+                return Err(HealthError::Value(format!(
+                    "{name} {value:?} is {secs} s, and dagron waits on a health check at most \
+                     {longest} s, with the interval before its first run: at most {} s",
+                    longest - 1
+                )));
+            }
+            Ok(secs.max(1))
+        };
+        match name.as_str() {
+            "--health-cmd" if !value.trim().is_empty() => command = Some(value),
+            "--health-cmd" => {}
+            "--health-interval" => health.interval = Some(interval(secs()?)?),
+            "--health-timeout" => health.timeout = Some(within(secs()?)?),
+            "--health-start-period" => health.start_period = Some(secs()?),
+            "--health-retries" => {
+                health.retries = Some(value.trim().parse().map_err(|_| {
+                    HealthError::Value(format!(
+                        "--health-retries {value:?} is not a whole number of checks"
+                    ))
+                })?)
+            }
+            _ => {}
+        }
+    }
+    Ok(command.map(|command| Health { command, ..health }))
+}
+
+/// A Go duration, as Docker's `--health-*` options take one (`5s`, `1m30s`,
+/// `1.5s`, `500ms`), in whole seconds, rounded up. `None` for anything else;
+/// a bare `0` is no time.
+fn go_duration_secs(text: &str) -> Option<u64> {
+    let text = text.trim();
+    if text == "0" {
+        return Some(0);
+    }
+    let mut rest = text;
+    let mut nanos: f64 = 0.0;
+    while !rest.is_empty() {
+        let number = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .filter(|&n| n > 0)?;
+        let value: f64 = rest[..number].parse().ok()?;
+        rest = &rest[number..];
+        let unit = rest
+            .find(|c: char| c.is_ascii_digit() || c == '.')
+            .unwrap_or(rest.len());
+        let scale = match &rest[..unit] {
+            "ns" => 1.0,
+            "us" | "µs" => 1e3,
+            "ms" => 1e6,
+            "s" => 1e9,
+            "m" => 60e9,
+            "h" => 3600e9,
+            _ => return None,
+        };
+        nanos += value * scale;
+        rest = &rest[unit..];
+    }
+    (!text.is_empty() && nanos.is_finite()).then(|| (nanos / 1e9).ceil() as u64)
+}
+
+/// Each option of a service's `options:` and its value, in the order
+/// written, where every one is a health check's. `Err` names the first that
+/// is something else.
+fn health_options(options: &str) -> Result<Vec<(String, String)>, String> {
+    let words = shell_words(options);
+    let mut out = Vec::new();
     let mut i = 0;
     while i < words.len() {
         let word = &words[i];
@@ -1884,12 +2058,10 @@ fn health_command(options: &str) -> Result<Option<String>, String> {
                 words.get(i).cloned().unwrap_or_default()
             }
         };
-        if name == "--health-cmd" && !value.trim().is_empty() {
-            command = Some(value);
-        }
+        out.push((name.to_string(), value));
         i += 1;
     }
-    Ok(command)
+    Ok(out)
 }
 
 /// A line split as a shell splits words: on spaces, with single and double
@@ -3183,8 +3355,10 @@ impl Workflow {
                             .collect(),
                     );
                 }
-                if let Some(ready) = &service.ready {
-                    entry.insert("ready".into(), json!(ready));
+                if let Some(health) = &service.ready {
+                    for (key, value) in health.fields() {
+                        entry.insert(key.into(), value);
+                    }
                 }
                 services.push(Value::Object(entry));
             }

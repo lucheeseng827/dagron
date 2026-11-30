@@ -279,6 +279,13 @@ pub fn signature_b64(signature: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(signature)
 }
 
+/// [`signature_b64`] read back: the raw signature, for [`verify`].
+pub fn signature_from_b64(signature: &str) -> Result<Vec<u8>> {
+    base64::engine::general_purpose::STANDARD
+        .decode(signature.trim())
+        .context("an attestation signature is standard base64")
+}
+
 /// Append `field` to `buf` as an 8-byte little-endian length followed by its
 /// bytes.
 ///
@@ -367,6 +374,75 @@ pub fn verify(bytes: &[u8], signature: &[u8], keys: &[VerifyingKey]) -> Result<V
         digest: sha256_hex(bytes),
         bytes: bytes.to_vec(),
     })
+}
+
+/// The key an engine signs attestations with: a 32-byte ed25519 seed, hex or
+/// standard base64, or `@path` to a file holding one (kept out of the
+/// process environment and shell history). Unset, nothing is attested.
+pub const SIGNING_KEY_ENV: &str = "DAGRON_ATTEST_SIGNING_KEY";
+
+/// A signing key from its seed as [`SIGNING_KEY_ENV`] spells it.
+pub fn signing_key_from(raw: &str) -> Result<SigningKey> {
+    let raw = raw.trim();
+    let seed = match raw.strip_prefix('@') {
+        Some(path) => std::fs::read_to_string(path.trim())
+            .with_context(|| format!("reading the attestation seed file {path}"))?
+            .trim()
+            .to_string(),
+        None => raw.to_string(),
+    };
+    let bytes = crate::bundle::decode_key_material(&seed)
+        .with_context(|| format!("{SIGNING_KEY_ENV} is not a 32-byte ed25519 seed, hex or base64, or @path to one"))?;
+    Ok(SigningKey::from_bytes(&bytes))
+}
+
+/// The signing key [`SIGNING_KEY_ENV`] names, or `None` where it is unset or
+/// empty. One that cannot be read is an error: attestation asked for and not
+/// done is what an operator must hear of as the process starts.
+pub fn signing_key_from_env() -> Result<Option<SigningKey>> {
+    match std::env::var(SIGNING_KEY_ENV) {
+        Ok(raw) if !raw.trim().is_empty() => signing_key_from(&raw).map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// A key's short identity, an attestation's `key_id`: the first 16 hex
+/// characters of the SHA-256 of its 32 public bytes. What a chain is keyed by,
+/// and what an operator rotating keys names.
+pub fn key_id(key: &VerifyingKey) -> String {
+    sha256_hex(key.as_bytes())[..16].to_string()
+}
+
+/// Verify a record kept in `kept_as`'s chain: as [`verify`] does, but against
+/// the one trusted key whose [`key_id`] is `kept_as`, and only where the record
+/// says it is that key's. Any trusted key verifying it is not enough: a chain
+/// is one key's, and a record another trusted key signed (a retired one still
+/// trusted through a rotation, say) is not a record of this chain however its
+/// body is spelled.
+pub fn verify_as(
+    bytes: &[u8],
+    signature: &[u8],
+    keys: &[VerifyingKey],
+    kept_as: &str,
+) -> Result<VerifiedAttestation> {
+    let Some(key) = keys.iter().find(|k| key_id(k) == kept_as) else {
+        bail!("no trusted key has key_id {kept_as}");
+    };
+    let verified = verify(bytes, signature, std::slice::from_ref(key))?;
+    if verified.attestation.key_id.as_deref() != Some(kept_as) {
+        bail!(
+            "the record is signed as key {}, and kept as key {kept_as}",
+            verified.attestation.key_id.as_deref().unwrap_or("(none)")
+        );
+    }
+    Ok(verified)
+}
+
+/// A task's `isolation_digest`: the SHA-256 of the envelope it ran under, in
+/// its canonical spelling (`IsolationSpec::canonical` in dagron-core), as the
+/// `attest_run` example takes it.
+pub fn isolation_digest(canonical: &str) -> String {
+    sha256_hex(canonical.as_bytes())
 }
 
 /// The trusted keys from [`PUBKEYS_ENV`]. Unset or empty is an error: a missing
@@ -586,6 +662,30 @@ pub fn replay_diff(a: &Attestation, b: &Attestation) -> Vec<Divergence> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The engine's key: hex, base64 or a file, one key whichever; and its
+    /// short identity is its public key's.
+    #[test]
+    fn a_signing_key_is_read_from_its_seed_however_it_is_spelled() {
+        let seed = [7u8; 32];
+        let hex_seed = hex::encode(seed);
+        let b64_seed = base64::engine::general_purpose::STANDARD.encode(seed);
+        let path = std::env::temp_dir().join(format!("attest_seed_{}", std::process::id()));
+        std::fs::write(&path, format!("{hex_seed}\n")).unwrap();
+        let a = signing_key_from(&hex_seed).unwrap();
+        let b = signing_key_from(&b64_seed).unwrap();
+        let c = signing_key_from(&format!("@{}", path.display())).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(a.to_bytes(), b.to_bytes());
+        assert_eq!(a.to_bytes(), c.to_bytes());
+        assert!(signing_key_from("not a key").is_err());
+        assert!(signing_key_from("@/nonexistent/seed").is_err());
+        let id = key_id(&a.verifying_key());
+        assert_eq!(id.len(), 16);
+        assert_eq!(id, sha256_hex(a.verifying_key().as_bytes())[..16]);
+        assert_ne!(id, key_id(&SigningKey::from_bytes(&[8u8; 32]).verifying_key()));
+        assert_eq!(isolation_digest("runtime_class=gvisor"), sha256_hex(b"runtime_class=gvisor"));
+    }
 
     /// A fully-populated succeeded task — the baseline every drift test
     /// mutates exactly one field of.
@@ -890,6 +990,40 @@ mod tests {
             command_digest(&["a\0b".into()]),
             command_digest(&["a".into(), "b".into()]),
         );
+    }
+
+    /// A record kept in a key's chain verifies only as that key's: another
+    /// trusted key's signature over a body that names the chain's key is
+    /// refused, and so is a record that names another key than its chain's.
+    #[test]
+    fn a_record_verifies_only_as_the_key_whose_chain_keeps_it() {
+        let (one, two) = (SigningKey::from_bytes(&[1u8; 32]), SigningKey::from_bytes(&[2u8; 32]));
+        let keys = vec![one.verifying_key(), two.verifying_key()];
+        let (id_one, id_two) = (key_id(&one.verifying_key()), key_id(&two.verifying_key()));
+        let record = |as_id: &str| {
+            Attestation::new("run", "wf", "spec", "succeeded", "t0", "t1", "0.0.0", "local", vec![]).with_key_id(as_id)
+        };
+
+        let (bytes, signature) = record(&id_two).sign(&two).unwrap();
+        assert!(verify_as(&bytes, &signature, &keys, &id_two).is_ok(), "its own key's");
+
+        // Signed by a trusted key, spelled as another's, kept in the other's chain.
+        let (bytes, signature) = record(&id_two).sign(&one).unwrap();
+        assert!(verify(&bytes, &signature, &keys).is_ok(), "any trusted key verifies it");
+        let why = verify_as(&bytes, &signature, &keys, &id_two).unwrap_err().to_string();
+        assert!(why.contains("does not verify"), "{why}");
+
+        // Signed by its own key, kept in another's chain.
+        let (bytes, signature) = record(&id_one).sign(&one).unwrap();
+        let why = verify_as(&bytes, &signature, &keys, &id_two).unwrap_err().to_string();
+        assert!(why.contains("does not verify"), "{why}");
+        let why = verify_as(&bytes, &signature, &keys[..1], &id_two).unwrap_err().to_string();
+        assert!(why.contains("no trusted key has key_id"), "{why}");
+
+        // Kept in its signer's chain, but naming another key.
+        let (bytes, signature) = record(&id_two).sign(&one).unwrap();
+        let why = verify_as(&bytes, &signature, &keys, &id_one).unwrap_err().to_string();
+        assert!(why.contains("signed as key"), "{why}");
     }
 
     #[test]

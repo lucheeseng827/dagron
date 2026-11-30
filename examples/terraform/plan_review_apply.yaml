@@ -10,12 +10,17 @@
 # diagnostics can land a line or two away from the stdout they belong to; merging them
 # in the shell keeps the order terraform wrote. (Engines before the `task_runs.log`
 # column dropped a successful task's stderr entirely, which this also covers.) The log
-# view shows 2000 lines by default (raise `max`, up to 50000, or use `tail`);
-# `plan/plan.txt` is the full plan regardless.
+# view shows 2000 lines by default (raise `max`, up to 50000, or use `tail`).
+#
+# No values in the log or the artifacts: the plan's text goes to /dev/null, the
+# saved plan stays beside the stack with only its digest an artifact, and apply's
+# `Outputs:` are cut. examples/terraform/README.md says why, and what is left.
 #
 # What the approval gate adds here:
 #   approval_show     the plan text is offered to the approver as a link on the
-#                     Approvals page, so they read the change before deciding.
+#                     Approvals page, so they read the change before deciding, and
+#                     `tfgraph.json` (from `dagron-step-tf graph`) is drawn there as
+#                     the graph of what the plan creates, changes and destroys.
 #   approval_message  says what is about to happen and to which environment.
 #   decided_by /      who approved and why is recorded on the gate and shows in
 #   decision_comment  the run detail (`timeout` if nobody answered).
@@ -84,11 +89,11 @@ tasks:
     command: ["sh", "-c", "exec 2>&1; checkov -d '{{ tf_dir }}' --quiet --compact"]
     timeout_secs: 600
 
-  # The whole terraform plan is this task's log (stdout and stderr merged in order
-  # by `exec 2>&1`). It also writes the plan where the approver can read it: `plan/plan.txt`
-  # under the run's artifact dir is the artifact key `plan/plan.txt`. Whether there
-  # is anything to apply goes in a marker file, read by `plan_result`, so this
-  # task's output stays the plan rather than a single word.
+  # The plan's text holds every value in the clear, so it is not this task's log:
+  # the log gets terraform's diagnostics and the counts. What the approver reads is
+  # `plan/tfgraph.json` (the artifact key `plan/tfgraph.json`), each resource's
+  # change masked. Whether there is anything to apply goes in a marker file, read
+  # by `plan_result`.
   - name: plan
     depends_on: [fmt, validate, lint, compliance]
     command:
@@ -98,15 +103,34 @@ tasks:
         exec 2>&1
         set -e
         A="${DAGRON_ARTIFACTS:-/tmp/dagron-${DAGRON_RUN_ID:-demo}}/plan"; mkdir -p "$A"
+        # The saved plan holds every value in the clear, so it stays beside the stack
+        # (mode 700, pruned after a day), never under $A, where anyone signed in can
+        # read it. Only its digest is an artifact, and the review pins that.
+        D="$(cd '{{ tf_dir }}' && pwd -P)/.terraform/dagron-plans"; P="$D/${DAGRON_RUN_ID:-demo}/plan"
+        mkdir -p "$P"; chmod 700 "$D"
+        find "$D" -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf {} +
         rm -f "$A/changed"
         terraform -chdir='{{ tf_dir }}' workspace select -or-create '{{ environment }}'
         set +e
-        terraform -chdir='{{ tf_dir }}' plan -input=false -no-color -detailed-exitcode -var environment='{{ environment }}' -out="$A/tfplan"
+        # Its text is every value in the clear too: not into the log.
+        terraform -chdir='{{ tf_dir }}' plan -input=false -no-color -detailed-exitcode -var environment='{{ environment }}' -out="$P/tfplan" > /dev/null
         rc=$?
         set -e
         case "$rc" in
-          0) ;;
-          2) terraform -chdir='{{ tf_dir }}' show -no-color "$A/tfplan" > "$A/plan.txt"; touch "$A/changed" ;;
+          0) rm -rf "$P"; rmdir "${P%/*}" 2>/dev/null || true; echo "no changes" ;;
+          2)
+            # The graph the Approvals page draws, each resource's change in it.
+            # The plan's JSON holds sensitive values in clear, so it is piped,
+            # never written under $A; the graph masks what the plan marks
+            # sensitive and what is named like a secret. Captured first: in
+            # `show | step`, a failed `show` would not stop the step.
+            plan_json=$(terraform -chdir='{{ tf_dir }}' show -json "$P/tfplan")
+            # The configuration's graph (addresses only, no values) lets the plan graph
+            # see through `locals`; if it cannot be made, the step reads the plan alone.
+            terraform -chdir='{{ tf_dir }}' graph > "$P/graph.dot" 2>/dev/null || : > "$P/graph.dot"
+            printf '%s' "$plan_json" | dagron-step-tf graph --dot "$P/graph.dot" > "$A/tfgraph.json"
+            sha256sum "$P/tfplan" > "$A/tfplan.sha256"
+            touch "$A/changed" ;;
           *) exit "$rc" ;;
         esac
     timeout_secs: 1800
@@ -127,8 +151,8 @@ tasks:
     depends_on: [plan_result]
     when: "{{ tasks.plan_result.output }} == changes"
     approval_message: "Review the Terraform plan below, then apply it to {{ environment }}."
-    approval_show: ["plan/plan.txt"]
-    binds: ["plan/tfplan", "plan/plan.txt"]   # what apply will run, and what the approver read
+    approval_show: ["plan/tfgraph.json"]   # drawn on the page, each resource's change on a click
+    binds: ["plan/tfplan.sha256", "plan/tfgraph.json"]   # the plan apply will run, by its digest, and what the approver read
     # approvers: ["group:release"]
     # not_triggerer: true
     approval_timeout_secs: 14400
@@ -143,8 +167,18 @@ tasks:
         exec 2>&1
         set -e
         R="${DAGRON_ARTIFACTS:-/tmp/dagron-${DAGRON_RUN_ID:-demo}}"
-        # Refuse anything but the plan the approver's digests covered.
+        # Refuse anything but the plan the approver's digests covered: they pin
+        # the plan's digest, and the plan is checked against it.
         (cd "$R" && sha256sum -c review/approved.sha256)
+        P="$(cd '{{ tf_dir }}' && pwd -P)/.terraform/dagron-plans/${DAGRON_RUN_ID:-demo}/plan"
+        sha256sum -c "$R/plan/tfplan.sha256"
         terraform -chdir='{{ tf_dir }}' workspace select '{{ environment }}'
-        terraform -chdir='{{ tf_dir }}' apply -input=false -no-color "$R/plan/tfplan"
+        # `Outputs:` prints what a plan may not mark sensitive: cut from the log as
+        # it streams (awk, flushed per line), the apply's own status kept.
+        set +e
+        { terraform -chdir='{{ tf_dir }}' apply -input=false -no-color "$P/tfplan"; echo $? > "$P/rc"; } | awk '/^Outputs:/ { cut = 1 } !cut { print; fflush() }'
+        set -e
+        rc=$(cat "$P/rc")
+        rm -rf "$P"; rmdir "${P%/*}" 2>/dev/null || true
+        exit "$rc"
     timeout_secs: 3600

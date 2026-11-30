@@ -389,7 +389,7 @@ mod tests {
                 && said.failed[0].1.chars().count() <= MESSAGE_MAX
         );
         let chunk = format!("::dagron-ci::summary::{}", Value::String("é".repeat(3000)));
-        let said = read(std::iter::repeat(chunk.as_str()).take(20));
+        let said = read(std::iter::repeat_n(chunk.as_str(), 20));
         assert!(said.summary.len() <= SUMMARY_MAX && said.summary.len() > SUMMARY_MAX - 8);
         // Markdown a test's name might hold does not leave its code span.
         let sly = r#"::dagron-ci::failed::{"name":"a`b","message":"x`y\n# heading"}"#;

@@ -244,7 +244,7 @@ impl PoolPolicy {
             resolve(argv0).unwrap_or_else(|| PathBuf::from(argv0))
         };
         let canonical = std::fs::canonicalize(&candidate).unwrap_or(candidate);
-        if allow.iter().any(|a| *a == canonical) {
+        if allow.contains(&canonical) {
             return Ok(canonical.to_string_lossy().into_owned());
         }
         bail!(

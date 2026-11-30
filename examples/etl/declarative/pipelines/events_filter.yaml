@@ -1,0 +1,30 @@
+# Events: a day's purchases, refunds and signups out of a raw event log that
+# also carries page views, clicks, test accounts, debug columns and the
+# duplicates a retrying collector sends. `ds` picks the day: a scheduled run
+# passes its own date, and the default makes a manual run work.
+# A purchase whose amount arrived as "-" or "N/A" is kept with an empty amount:
+# requiring an amount for purchases but not for signups is a conditional rule,
+# which the recipe language does not have yet.
+name: events-filter
+use: [etl-library]
+
+parameters:
+  ds:     "2026-11-01"
+  input:  /data/samples/events_filter/input.csv
+  output: /data/out/events_filter.csv
+
+tasks:
+  - name: clean
+    template: csv-clean
+    arguments:
+      input:  "{{ input }}"
+      output: "{{ output }}"
+      recipe: |
+        version: 1
+        steps:
+          - drop:      ["debug_*"]
+          - transform: { "*": trim, event: lower, currency: upper }
+          - filter:    { ts_day: "== {{ ds }}", event: { in: [purchase, refund, signup] }, user_email: "!= *@test.*" }
+          - replace:   { column: amount, values: { "-": null, "N/A": null } }
+          - cast:      { event_id: int, amount: decimal(2) }
+          - dedupe:    [event_id]

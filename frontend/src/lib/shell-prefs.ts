@@ -14,6 +14,7 @@ const SIDE_KEY = "dagron.sidebarRail";
 const DOCK_KEY = "dagron.agentDock";
 const BLOCKS_KEY = "dagron.blocksRail";
 const SIZE_KEY = "dagron.pageSize";
+const TIMES_KEY = "dagron.absoluteTimes";
 const CHANGE_EVT = "dagron:shell-prefs";
 
 /// The last value written, per key, when the store refused it (private mode,
@@ -133,3 +134,14 @@ export function useBlocksRail(): [boolean, (v: boolean) => void] {
   );
   return [rail, (v: boolean) => write(BLOCKS_KEY, v)];
 }
+
+/// Run lists show when a run started as local wall-clock time ("30 Oct
+/// 23:19:54") rather than "2h ago". Default off: relative reads faster for
+/// what just happened, and the other form is in the cell's tooltip either way.
+export function useAbsoluteTimes(): [boolean, (v: boolean) => void] {
+  const absolute = useSyncExternalStore(subscribe, readAbsoluteTimes, () => false);
+  return [absolute, writeAbsoluteTimes];
+}
+
+export const readAbsoluteTimes = (): boolean => read(TIMES_KEY, false);
+export const writeAbsoluteTimes = (v: boolean): void => write(TIMES_KEY, v);

@@ -15,6 +15,7 @@ use crate::auth::AuthUser;
 use crate::state::AppState;
 
 /// What the open build says instead of managing a fleet.
+#[cfg(any(test, not(feature = "enterprise")))]
 pub(crate) const OSS_SIGNPOST: &str = "fleet management (unit registry, enrolment, cohorts, staged \
      rollout, fan-out) is not in this build — \
      https://github.com/lucheeseng827/dagron#what-this-build-does-not-do. This build manages one unit: run \

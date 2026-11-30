@@ -105,6 +105,8 @@
 //!         ],
 //!         ..Default::default()
 //!     },
+//!     // Where the plan came from (`dagron-state envelope --commit …`); none here.
+//!     provenance: None,
 //! };
 //!
 //! let spec = compile(&envelope).unwrap();
@@ -122,6 +124,8 @@ pub mod moves;
 #[cfg(feature = "http")]
 pub mod router;
 pub mod spec;
+pub mod target;
+pub mod verdict;
 pub mod wire;
 
 #[cfg(feature = "http")]

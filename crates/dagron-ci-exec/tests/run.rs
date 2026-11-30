@@ -514,6 +514,54 @@ fn it_speaks_its_own_protocol_and_no_other() {
     assert!(String::from_utf8_lossy(&version.stdout).contains("(step protocols 1, 2, 3, 4 and 5)"));
 }
 
+/// `--with connector` installs the connector adapter beside the binary too,
+/// or fails where the image holds none.
+#[test]
+fn install_with_connector_copies_the_adapter_beside_it_or_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    // An image of the binary alone (the build's own directory may hold an
+    // adapter beside it): it has none to install.
+    let image = dir.path().join("image");
+    std::fs::create_dir_all(&image).unwrap();
+    std::fs::copy(BIN, image.join("dagron-ci-exec")).unwrap();
+    let run = |args: &[&str], into: &std::path::Path| {
+        let mut install = Command::new(image.join("dagron-ci-exec"));
+        install.args(["install"]).arg(into).args(args);
+        // The binary was just copied: exec(2) can find it "busy" while a fork
+        // made by another test in this process holds the copy's write end.
+        let mut out = install.output();
+        for _ in 0..100 {
+            match out {
+                Err(ref e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(Duration::from_millis(20));
+                    out = install.output();
+                }
+                _ => break,
+            }
+        }
+        out.unwrap()
+    };
+    let out = run(&["--with", "connector"], &bin);
+    assert_eq!(out.status.code(), Some(125));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("this image holds no dagron-step-connector"));
+
+    // With one beside the binary.
+    std::fs::write(image.join("dagron-step-connector"), "#!/bin/sh\necho adapter\n").unwrap();
+    let out = run(&["--with", "connector"], &bin);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let adapter = bin.join("dagron-step-connector");
+    assert_eq!(std::fs::read_to_string(&adapter).unwrap(), "#!/bin/sh\necho adapter\n");
+    assert_eq!(std::fs::metadata(&adapter).unwrap().permissions().mode() & 0o777, 0o755);
+    assert!(bin.join("dagron-ci-exec").is_file() && !bin.join(".dagron-step-connector.partial").exists());
+    // Not asked for, not installed.
+    let plain = dir.path().join("plain");
+    let out = run(&[], &plain);
+    assert!(out.status.success() && !plain.join("dagron-step-connector").exists());
+}
+
 /// `--with node` installs the Node.js beside the binary too, links as
 /// links, or fails where there is none; and nothing else is taken.
 #[test]
@@ -541,7 +589,7 @@ fn install_with_node_copies_the_node_beside_it_or_fails() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(125));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("install takes --with node"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("install takes --with node and --with connector"));
 
     // An image with one: the binary, and a node directory beside it.
     let image = dir.path().join("image");

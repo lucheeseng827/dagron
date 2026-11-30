@@ -57,15 +57,19 @@ along that path.
 | [`mancube/dagron-step-mcp`](https://hub.docker.com/r/mancube/dagron-step-mcp) | [`dagron-step-mcp.md`](./dagron-step-mcp.md) | MCP-tool *step* (drive an agent's tools from a DAG) — a task binary, usually `COPY --from`'d into your task's image |
 | [`mancube/dagron-step-spark`](https://hub.docker.com/r/mancube/dagron-step-spark) | [`dagron-step-spark.md`](./dagron-step-spark.md) | Spark *step* (submit a job, hand back its id, park on it) — a task binary |
 | [`mancube/dagron-step-sql`](https://hub.docker.com/r/mancube/dagron-step-sql) | [`dagron-step-sql.md`](./dagron-step-sql.md) | SQL *step* (one statement against an analytical store, bounded result) — a task binary |
+| [`mancube/dagron-step-tf`](https://hub.docker.com/r/mancube/dagron-step-tf) | [`dagron-step-tf.md`](./dagron-step-tf.md) | Terraform/OpenTofu *step* (a saved plan's `show -json` in, the graph the Approvals page draws out) — a task binary; from 0.12.0 |
+| [`mancube/dagron-step-csv`](https://hub.docker.com/r/mancube/dagron-step-csv) | [`dagron-step-csv.md`](./dagron-step-csv.md) | clean *step* (a declarative recipe over CSV, JSON lines or Parquet, landed as any of them) — a task image; from 0.12.0 |
+| [`mancube/dagron-step-http`](https://hub.docker.com/r/mancube/dagron-step-http) | [`dagron-step-http.md`](./dagron-step-http.md) | HTTP extract *step* (page through a JSON API from a YAML spec, land its records as JSON lines) — a task image; from 0.12.0 |
+| [`mancube/dagron-step-fetch`](https://hub.docker.com/r/mancube/dagron-step-fetch) | [`dagron-step-fetch.md`](./dagron-step-fetch.md) | file-fetch *step* (a partner's file drop over SFTP, FTPS or HTTPS, landed byte for byte) — a task image; from 0.12.0 |
 | [`mancube/dagron-ci`](https://hub.docker.com/r/mancube/dagron-ci) | [`dagron-ci.md`](./dagron-ci.md) | the CI service (a forge's events in, runs in dagron-api, commit statuses back); from 0.11.0 |
 | [`mancube/dagron-ci-exec`](https://hub.docker.com/r/mancube/dagron-ci-exec) | [`dagron-ci-exec.md`](./dagron-ci-exec.md) | a CI job's step runner, put into each job by an init container (`DAGRON_CI_EXEC_IMAGE`); from 0.11.0 |
 | [`mancube/dagron-runner`](https://hub.docker.com/r/mancube/dagron-runner) | [`dagron-runner.md`](./dagron-runner.md) | the remote runner: runs a class of tasks away from the engine, dialling dagron-api; from 0.11.0 |
 | [`mancube/dagron-engine-localdev`](https://hub.docker.com/r/mancube/dagron-engine-localdev) | [`dagron-engine-localdev.md`](./dagron-engine-localdev.md) | the engine on debian-slim — has a shell, so `EXECUTOR=local` tasks resolve |
 | `oci://registry-1.docker.io/mancube/dagron` | [`dagron-chart.md`](./dagron-chart.md) | Helm chart (the full stack) |
 
-All eleven current images and the chart are published **`linux/amd64` + `linux/arm64`** at
-the release version, the floating minor and `latest` — `0.11.2`, `0.11` and
-`latest` as of 0.11.2. (`dagron-frontend` stopped at 0.8.1.)
+All fifteen current images and the chart are published **`linux/amd64` + `linux/arm64`** at
+the release version, the floating minor and `latest` — `0.12.0`, `0.12` and
+`latest` as of 0.12.0. (`dagron-frontend` stopped at 0.8.1.)
 
 A new repository is created by its first push, and Docker Hub makes it
 **private** by default. That is why the three step images, first pushed with

@@ -264,8 +264,7 @@ async fn a_task_s_image_is_fetched_as_its_policy_says() {
     let err = exec
         .execute(&from_image(PULLED, Some(ImagePullPolicy::Never)))
         .await
-        .err()
-        .expect("there is nothing to run it from")
+        .expect_err("there is nothing to run it from")
         .to_string();
     assert!(
         err.contains(&format!("does not hold the task's image {PULLED}"))
@@ -307,8 +306,7 @@ async fn a_task_s_image_is_fetched_as_its_policy_says() {
     let err = exec
         .execute(&from_image(NON_ROOT, Some(ImagePullPolicy::Always)))
         .await
-        .err()
-        .expect("always means pulled")
+        .expect_err("always means pulled")
         .to_string();
     assert!(
         err.contains(&format!("the task's image {NON_ROOT}"))
@@ -334,8 +332,7 @@ async fn a_pull_that_fails_fails_the_attempt_in_the_daemon_s_words_and_makes_not
     let err = exec
         .execute(&ctx)
         .await
-        .err()
-        .expect("no image, no task")
+        .expect_err("no image, no task")
         .to_string();
     assert!(
         err.contains(&format!("the task's image {NOWHERE}")) && err.contains("could not be pulled"),
@@ -2598,5 +2595,43 @@ async fn a_stop_asks_again_for_what_the_daemon_is_still_removing() {
     assert_eq!(volumes(&docker).await, before, "nor its workspace");
 
     proxy.clear();
+    torn_down(&through(&proxy, false).await, &docker, &task, &before).await;
+}
+
+/// The stop waits on a removal under way as the daemon tells of it (its
+/// `removed` wait), and not for good: a wait the daemon never answers (no
+/// removal was under way to end it) is given up after a moment, and the
+/// container is asked for again, well within the stop's bound.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stop_asks_again_where_the_daemon_never_answers_its_wait_for_a_removal() {
+    let _one = LOCK.lock().await;
+    let Some(docker) = daemon().await else { return };
+    let before = volumes(&docker).await;
+    let proxy = DockerProxy::start();
+    let task = format!("t-{}", uuid::Uuid::new_v4().simple());
+    let exec = through(&proxy, false).await;
+    proxy.refuse("DELETE", "-checkout", Some(1), 409);
+    proxy.hold("POST", "-checkout/wait", None);
+
+    let script = "trap 'exit 0' TERM; while :; do sleep 1; done";
+    let (err, took) = lose_the_claim(exec, workspace_task(script, &task), &task).await;
+    assert!(
+        err.is::<dagron_executor::executor::ClaimLost>()
+            && !err.is::<dagron_executor::executor::TeardownUnseen>(),
+        "{err:#}"
+    );
+    let seen = proxy.seen();
+    assert!(!asked(&seen, "POST", "-checkout/wait").is_empty(), "it waited: {seen:?}");
+    assert!(
+        asked(&seen, "DELETE", "-checkout").len() >= 2,
+        "and asked again: {seen:?}"
+    );
+    assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+    assert_eq!(containers_of(&task), "", "nothing of the task is left");
+    assert_eq!(volumes(&docker).await, before, "nor its workspace");
+
+    proxy.clear();
+    proxy.release();
     torn_down(&through(&proxy, false).await, &docker, &task, &before).await;
 }

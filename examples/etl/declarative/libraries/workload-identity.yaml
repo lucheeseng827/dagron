@@ -1,0 +1,51 @@
+# etl-library for a cluster whose tasks reach their bucket with the pod's own
+# identity: IRSA on EKS, Workload Identity on GKE and AKS. Save it under its name
+# in place of ../etl-library.yaml; the pipelines do not change, only their
+# `input` and `output` parameters (s3://, gs://, az://).
+#
+#   ./etl.sh load LIBRARY=libraries/workload-identity.yaml   (or: make etl-load LIBRARY=…)
+#
+# No keys anywhere: the task runs as `service_account`, a Kubernetes service
+# account the platform team makes once and binds to a cloud role that can read
+# the raw bucket and write the clean one (../k8s/serviceaccount.yaml). The step
+# reads the pod's identity as the cloud's own SDKs do.
+#
+# Sized from the evaluation: the step peaked at 46 MB on 1M rows and 169 MB on
+# 5M (its memory follows the distinct dedupe keys, not the file), so the request
+# is small and the limit leaves room for a large key set.
+#
+# csv-stats.json (the step-by-step counts) goes to the run's artifacts once the
+# engine has DAGRON_ARTIFACT_API_URL and dagron-api an artifact store (see
+# ../README.md, "On a cluster"); then set `artifact_api: true` below. With it on
+# and either missing, the engine refuses the task, so it starts off.
+name: etl-library
+tags: [library]
+
+templates:
+  - name: csv-clean
+    parameters:
+      input: ""
+      output: ""
+      recipe: ""
+      # where the dropped rows go, with the step and the reason; "" for none
+      rejects: ""
+      image: mancube/dagron-step-csv:0.12
+      service_account: dagron-etl
+    tasks:
+      - name: step
+        docker_image: "{{ image }}"
+        image_pull_policy: if_not_present
+        command: ["dagron-step-csv"]
+        timeout_secs: 3600
+        service_account: "{{ service_account }}"
+        resources:
+          requests: { cpu: 250m, memory: 128Mi }
+          limits:   { memory: 512Mi }
+        artifact_api: false
+        env:
+          - { name: CSV_INPUT,  value: "{{ input }}" }
+          - { name: CSV_OUTPUT, value: "{{ output }}" }
+          - { name: CSV_RECIPE, value: "{{ recipe }}" }
+          - { name: CSV_REJECTS, value: "{{ rejects }}" }
+
+tasks: []

@@ -190,7 +190,7 @@ pub(crate) async fn settle(
             )
             .await?
             {
-                crate::task_finished(metrics, seams, false).await;
+                crate::task_finished(metrics, seams, &result.task_id, false).await;
                 metrics.inc_quota_wait_expired();
                 Ok(Settled::Expired)
             } else {
@@ -318,8 +318,8 @@ mod tests {
 
         #[async_trait::async_trait]
         impl crate::hooks::Meter for CountingMeter {
-            async fn on_task_completed(&self, success: bool) {
-                if success {
+            async fn on_task_completed(&self, end: &crate::hooks::TaskEnd) {
+                if end.success {
                     self.ok.fetch_add(1, Ordering::Relaxed);
                 } else {
                     self.bad.fetch_add(1, Ordering::Relaxed);
@@ -395,6 +395,7 @@ mod tests {
                 retry_delay_secs: 5,
                 retry_max_delay_secs: None,
                 retry_on_timeout: true,
+                retryable: true,
                 fence: task.version + 1,
                 finished: std::time::Instant::now(),
                 spec: None,

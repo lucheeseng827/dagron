@@ -147,6 +147,34 @@ jobs:
             context: "."
             file: "./crates/dagron-step-sql/Dockerfile"
             build_args: ""
+          # The Terraform/OpenTofu plan step: a saved plan's `show -json` in,
+          # the graph the Approvals page draws out. Copied into the image that
+          # already has terraform or tofu; it carries neither.
+          - name: dagron-step-tf
+            context: "."
+            file: "./crates/dagron-step-tf/Dockerfile"
+            build_args: ""
+          # The declarative CSV step: one image every cleaning pipeline names,
+          # configured by the YAML recipe in its workflow (CSV_RECIPE), so a
+          # pipeline ships a recipe, not an image of its own.
+          - name: dagron-step-csv
+            context: "."
+            file: "./crates/dagron-step-csv/Dockerfile"
+            build_args: ""
+          # The declarative HTTP extract: one image every API extract names,
+          # configured by the YAML spec in its workflow (HTTP_EXTRACT); it lands
+          # records as JSON lines for the CSV step to clean.
+          - name: dagron-step-http
+            context: "."
+            file: "./crates/dagron-step-http/Dockerfile"
+            build_args: ""
+          # The file-drop extract: one image every SFTP, FTPS or HTTPS file
+          # drop names (`step: file-fetch`); it lands the files as they were
+          # sent, for the CSV step to clean. Debian slim, for OpenSSH's sftp.
+          - name: dagron-step-fetch
+            context: "."
+            file: "./crates/dagron-step-fetch/Dockerfile"
+            build_args: ""
           # The step runner of a dagron-ci task, on scratch: the image an
           # engine names in DAGRON_CI_EXEC_IMAGE, whose init container installs
           # the static binary into every task with a workspace.
@@ -265,7 +293,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [dagron-engine, dagron-engine-localdev, dagron-api, dagron-mcp, dagron-gitops, dagron-step-mcp, dagron-step-spark, dagron-step-sql, dagron-ci-exec, dagron-ci, dagron-runner]
+        image: [dagron-engine, dagron-engine-localdev, dagron-api, dagron-mcp, dagron-gitops, dagron-step-mcp, dagron-step-spark, dagron-step-sql, dagron-step-tf, dagron-step-csv, dagron-step-http, dagron-step-fetch, dagron-ci-exec, dagron-ci, dagron-runner]
     steps:
       - name: Collect this image's per-arch digests
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1

@@ -47,4 +47,11 @@ FROM gcr.io/distroless/cc-debian12:nonroot
 COPY --from=builder /app/crates/dagron-step-mcp/target/release/dagron-step-mcp \
      /usr/local/bin/dagron-step-mcp
 USER 65532:65532
-ENTRYPOINT ["/usr/local/bin/dagron-step-mcp"]
+# No ENTRYPOINT: a task's `command` is the whole argv. dagron's Docker
+# executor keeps an image's entrypoint and appends the command to it, while
+# Kubernetes and the local executor run the command as it is; with an
+# entrypoint here the documented `command: ["dagron-step-mcp", ...]` would reach the
+# binary with its own name as its first argument, on Docker alone. The binary
+# is the default command instead, so a bare `docker run` still runs it.
+# crates/dagron-executor/tests/step_images.rs holds every step image to this.
+CMD ["/usr/local/bin/dagron-step-mcp"]

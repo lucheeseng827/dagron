@@ -1,0 +1,29 @@
+# orders-clean as a step task, with no library: `step: csv-clean` supplies the
+# command and the image, and the recipe is YAML structure in `with:`, not a
+# string. dagron checks it on save, sync and run (see etl-library.yaml here).
+# Needs a dagron that knows `step:`.
+#
+#     dagron-step-csv test step-task/orders_clean.yaml   # samples/orders_clean
+name: orders-clean-step
+
+parameters:
+  input:  /data/samples/orders_clean/input.csv
+  output: /data/out/orders_clean_step.csv
+
+tasks:
+  - name: clean
+    step: csv-clean
+    with:
+      input:  "{{ input }}"
+      output: "{{ output }}"
+      recipe:
+        version: 1
+        steps:
+          - rename:    { Email: email }
+          - select:    [id, email, full_name, amount, country, signup_date, status]
+          - transform: { "*": trim, email: lower, country: upper }
+          - replace:   { column: amount, find: ",", with: "" }
+          - filter:    { id: not_null, email: "*@*.*" }
+          - cast:      { id: int, amount: decimal(2), signup_date: date }
+          - filter:    { amount: ">= 0", status: "!= deleted" }
+          - dedupe:    [id]

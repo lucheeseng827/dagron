@@ -1,0 +1,108 @@
+# from_airbyte_stripe: an Airbyte connection (`airbyte/source-stripe` → S3, JSON lines),
+# moved to dagron. The same connector image Airbyte runs, run by dagron as a
+# task, its streams landed in the lake and cleaned into Parquet. No Airbyte
+# server, no destination connector.
+#
+# The connection it replaces (Airbyte OSS or Cloud):
+#
+#   Source       source-stripe: account_id acct_1Nxyz…, secret key sk_live_…,
+#                replication start date 2024-01-01
+#   Streams      charges, customers, invoices (full refresh | overwrite)
+#   Destination  S3: bucket acme-lake, path raw/stripe/, JSON lines
+#   Schedule     cron 0 0 2 * * ? (UTC)
+#
+# How each part maps (docs/CONNECTORS.md has the whole table):
+#
+#   source image + version     → docker_image (pin the version the connection ran)
+#   source config              → with.config, as the connector's spec names it
+#   a secret field (sk_live_…) → { from_env: VAR }, VAR given from a dagron secret
+#   selected streams           → with.streams
+#   destination bucket/path    → with.output, a prefix; each stream lands as
+#                                <stream>.ndjson under it
+#   normalization / dbt        → a csv-clean task per stream (recipe below)
+#   schedule                   → a dagron schedule on the saved workflow
+#                                (./etl.sh save migrate/from_airbyte_stripe.yaml, then
+#                                ./etl.sh schedule from-airbyte-stripe "0 0 2 * * *",
+#                                seconds first); each run passes its UTC date as ds
+#
+# Incremental syncs: dagron keeps no connector state yet, so each run reads
+# from `since` (a full snapshot, landed under its own ds= prefix). Keep `since`
+# as far back as the history you need; moving it forward is how a run reads
+# less. See "What to revisit" in docs/CONNECTORS.md.
+#
+# Needs: the Docker or Kubernetes executor with DAGRON_CI_EXEC_IMAGE set, and
+# the dagron secrets STRIPE_SECRET_KEY, LAKE_ACCESS_KEY_ID and
+# LAKE_SECRET_ACCESS_KEY. airbyte/source-stripe is licensed ELv2.
+name: from-airbyte-stripe
+tags: [etl, extract, migrate]
+parameters:
+  ds: "2026-11-20"
+  since: "2024-01-01"
+  lake: s3://acme-lake
+param_schema:
+  ds:    { required: true, pattern: '\d{4}-\d{2}-\d{2}', description: "the day this run lands, YYYY-MM-DD" }
+  since: { required: true, pattern: '\d{4}-\d{2}-\d{2}', description: "where the source is read from, YYYY-MM-DD" }
+  lake:  { required: true, enum: ["s3://acme-lake"], description: "the lake (pinned: a run cannot send the data elsewhere)" }
+task_defaults:
+  timeout_secs: 3600
+  max_attempts: 3
+  retry_delay_secs: 300
+  env:
+    - { name: AWS_REGION,            value: us-east-1 }
+    - { name: AWS_ACCESS_KEY_ID,     value_from: { secret: LAKE_ACCESS_KEY_ID } }
+    - { name: AWS_SECRET_ACCESS_KEY, value_from: { secret: LAKE_SECRET_ACCESS_KEY } }
+
+tasks:
+  - name: extract
+    step: connector
+    docker_image: airbyte/source-stripe:7.1.0
+    env:
+      - { name: STRIPE_SECRET_KEY, value_from: { secret: STRIPE_SECRET_KEY } }
+    with:
+      config:
+        account_id: acct_1Nxyz0000000000
+        client_secret: { from_env: STRIPE_SECRET_KEY }
+        start_date: "{{ since }}T00:00:00Z"
+      streams: [charges, customers, invoices]
+      output: "{{ lake }}/raw/stripe/ds={{ ds }}/"
+
+  # Airbyte's normalization or a dbt model, as a recipe: the columns kept,
+  # typed, and one row per charge.
+  - name: clean_charges
+    depends_on: [extract]
+    step: csv-clean
+    with:
+      input:
+        url: "{{ lake }}/raw/stripe/ds={{ ds }}/charges.ndjson"
+        # A record's keys vary (a field the API leaves out when it is empty), so
+        # the columns are named and any other key is ignored. A nested object
+        # is read flattened: billing_details.email.
+        columns: [id, customer, amount, amount_refunded, currency, status, paid, refunded, created, billing_details.email]
+        unknown: ignore
+      output: "{{ lake }}/clean/stripe/charges/ds={{ ds }}/charges.parquet"
+      rejects: "{{ lake }}/rejects/stripe/charges/ds={{ ds }}/charges.csv"
+      recipe:
+        steps:
+          - rename:    { billing_details.email: email }
+          - transform: { currency: upper, email: [trim, lower] }
+          - filter:    { id: not_null }
+          - cast:      { amount: int, amount_refunded: int, created: int }
+          - dedupe:    [id]
+
+  - name: clean_customers
+    depends_on: [extract]
+    step: csv-clean
+    with:
+      input:
+        url: "{{ lake }}/raw/stripe/ds={{ ds }}/customers.ndjson"
+        columns: [id, email, name, created, delinquent, address.country]
+        unknown: ignore
+      output: "{{ lake }}/clean/stripe/customers/ds={{ ds }}/customers.parquet"
+      rejects: "{{ lake }}/rejects/stripe/customers/ds={{ ds }}/customers.csv"
+      recipe:
+        steps:
+          - rename:    { address.country: country }
+          - transform: { email: [trim, lower], country: upper }
+          - filter:    { id: not_null }
+          - cast:      { created: int }
+          - dedupe:    [id]

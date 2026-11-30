@@ -14,7 +14,14 @@
     "check:loops": "node --experimental-strip-types --no-warnings scripts/check-loops.mjs",
     "check:diff": "node --experimental-strip-types --no-warnings scripts/check-diff.mjs",
     "check:params": "node --experimental-strip-types --no-warnings scripts/check-params.mjs",
-    "check:ci": "node --experimental-strip-types --no-warnings scripts/check-ci.mjs"
+    "check:ci": "node --experimental-strip-types --no-warnings scripts/check-ci.mjs",
+    "check:runs": "node --experimental-strip-types --no-warnings scripts/check-runs.mjs",
+    "check:state": "node --experimental-strip-types --no-warnings scripts/check-state.mjs",
+    "check:forge": "node --experimental-strip-types --no-warnings scripts/check-forge.mjs",
+    "check:tf-graph": "node --experimental-strip-types --no-warnings scripts/check-tf-graph.mjs",
+    "check:steps": "node --experimental-strip-types --no-warnings scripts/check-steps.mjs",
+    "check:kinds": "node --experimental-strip-types --no-warnings scripts/check-kinds.mjs",
+    "check:log-follow": "node --experimental-strip-types --no-warnings scripts/check-log-follow.mjs"
   },
   "dependencies": {
     "@dagrejs/dagre": "^1.1.8",

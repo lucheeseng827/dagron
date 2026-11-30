@@ -1,0 +1,54 @@
+# An S3-compatible store for trying the team setup on a throwaway cluster
+# (kind-e2e.sh): one MinIO with an `etl` bucket, in the namespace dagron runs
+# its tasks in, so ../libraries/s3-compatible.yaml's default endpoint,
+# http://minio:9000, reaches it unchanged.
+#
+# Dev-only: the keys below are throwaway, the storage is the pod's own and goes
+# with it, and the image is MinIO's 2024-10-13 release as Bitnami packaged it,
+# frozen. Use your real store anywhere else.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: etl-s3
+stringData:
+  access-key: etl-admin
+  secret-key: etl-admin-secret
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: minio
+  labels: { app: minio }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: minio }
+  template:
+    metadata:
+      labels: { app: minio }
+    spec:
+      containers:
+        - name: minio
+          image: docker.io/bitnamilegacy/minio:2024.10.13-debian-12-r0
+          env:
+            - name: MINIO_ROOT_USER
+              valueFrom: { secretKeyRef: { name: etl-s3, key: access-key } }
+            - name: MINIO_ROOT_PASSWORD
+              valueFrom: { secretKeyRef: { name: etl-s3, key: secret-key } }
+            - { name: MINIO_DEFAULT_BUCKETS, value: etl }
+          ports:
+            - containerPort: 9000
+          readinessProbe:
+            httpGet: { path: /minio/health/ready, port: 9000 }
+            periodSeconds: 3
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: minio
+spec:
+  selector: { app: minio }
+  ports:
+    - { name: s3, port: 9000, targetPort: 9000 }

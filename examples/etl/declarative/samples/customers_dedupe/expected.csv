@@ -1,0 +1,32 @@
+customer_id,email,name,country,addr_line1,addr_city,addr_postcode,created_at
+1001,hana.nguyen@example.com,Hana Nguyen,ZZ,167 High St,Kuala Lumpur,11966,2026-09-03
+1002,omar.patel@example.com,Omar Patel,US,154 High St,Berlin,52767,2023-10-27
+1003,jose.lim@example.com,José Lim,US,128 High St,Singapore,21139,2023-11-09
+1004,omar.muller@example.com,Omar Müller,GB,182 Main Rd,Austin,40102,2024-05-01
+1005,nia.garcia@example.com,Nia Garcia,GB,103 High St,Austin,60661,2020-01-28
+1006,hana.wong@example.com,Hana Wong,GB,121 Main Rd,Singapore,62091,2023-02-19
+1007,omar.wong@example.com,Omar Wong,US,87 High St,Austin,53592,2020-07-25
+1008,ivan.nguyen@example.com,Ivan Nguyen,GB,3 High St,Berlin,73808,2021-11-18
+1009,kai.abbott@example.com,Kai Abbott,US,188 High St,Berlin,94373,2023-02-13
+1010,dana.evans@example.com,Dana Evans,US,152 Main Rd,London,37618,2021-07-28
+1011,dana.cruz@example.com,Dana Cruz,US,114 Main Rd,London,89997,2022-05-13
+1012,nia.nguyen@example.com,Nia Nguyen,US,150 Jalan Ampang,Leeds,12032,2024-06-12
+1013,ivan.patel@example.com,Ivan Patel,SG,148 High St,Berlin,33963,2025-03-10
+1014,ivan.baker@example.com,Ivan Baker,US,186 High St,Leeds,92441,2024-04-22
+1015,kai.patel@example.com,Kai Patel,GB,108 High St,London,24293,2020-09-09
+1016,kai.khan@example.com,Kai Khan,MY,66 Main Rd,Kuala Lumpur,74356,2022-09-06
+1017,nia.lim@example.com,Nia Lim,SG,144 Jalan Ampang,Kuala Lumpur,90517,2020-05-07
+1018,omar.garcia@example.com,Omar Garcia,GB,69 Main Rd,Berlin,42645,2020-01-06
+1019,ben.muller@example.com,Ben Müller,ZZ,34 High St,Austin,28141,2023-06-22
+1020,hana.muller@example.com,Hana Müller,GB,122 Main Rd,Singapore,50868,2020-01-20
+1021,farah.cruz@example.com,Farah Cruz,US,82 High St,London,19864,2023-09-12
+1022,chen.ito@example.com,Chen Ito,GB,88 Main Rd,London,99803,2023-02-28
+1023,ben.lim@example.com,Ben Lim,SG,147 High St,Kuala Lumpur,96804,2023-07-19
+1024,jose.cruz@example.com,José Cruz,GB,24 Jalan Ampang,London,43712,2023-12-11
+1025,lena.silva@example.com,Lena Silva,ZZ,118 Main Rd,Berlin,80942,2020-09-25
+1026,kai.silva@example.com,Kai Silva,GB,124 High St,Leeds,24796,2023-10-22
+1027,ana.nguyen@example.com,Ana Nguyen,DE,78 High St,Singapore,90184,2021-09-06
+1028,kai.cruz@example.com,Kai Cruz,SG,62 Main Rd,Berlin,97280,2022-04-21
+1029,gus.patel@example.com,Gus Patel,US,55 Main Rd,Leeds,86429,2022-04-05
+1030,omar.lim@example.com,Omar Lim,GB,183 High St,Austin,32168,2020-08-16
+1202,comma.name@example.com,"Comma, Name",SG,4 Jalan Ampang,Singapore,04444,

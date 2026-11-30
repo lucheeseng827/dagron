@@ -67,6 +67,15 @@ spec:
                   name: {{ include "dagron.dbSecretName" . }}
                   key: {{ .Values.externalDatabaseSecret.listenKey }}
             {{- end }}
+            {{- if and (not .Values.postgres.enabled) .Values.externalDatabaseSecret.replicaKey }}
+            # A read replica, for history alone (SCALE_ROADMAP 1.2): every
+            # other read stays on DATABASE_URL.
+            - name: DATABASE_REPLICA_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "dagron.dbSecretName" . }}
+                  key: {{ .Values.externalDatabaseSecret.replicaKey }}
+            {{- end }}
             - name: DAGRON_JWT_SECRET
               valueFrom:
                 secretKeyRef:
@@ -80,6 +89,19 @@ spec:
               value: {{ .Values.dagronApi.cookieSecure | quote }}
             - name: RUST_LOG
               value: {{ .Values.dagronApi.rustLog | quote }}
+            {{- if .Values.ci.enabled }}
+            # Where runs asked for from the console (a run's "Request unlock")
+            # reach dagron-ci's run API: inside the cluster, which the ingress
+            # does not route. POST /api/ci/runs relays them, as the caller.
+            - name: DAGRON_CI_URL
+              value: {{ printf "http://%s-ci:%v" (include "dagron.fullname" .) .Values.ci.port | quote }}
+            # The relay carries the caller's credential, and refuses plaintext
+            # http:// off loopback unless told the path is secured. This is a
+            # Service inside the cluster: say so here, and keep a mesh with
+            # mTLS (or an encrypted pod network) between the two.
+            - name: DAGRON_CI_ALLOW_PLAINTEXT_CREDENTIAL
+              value: "1"
+            {{- end }}
             {{- if and .Values.workspaceId .Values.orgId }}
             # The workspace it serves, as the engine is told: a build that
             # audits names it on each row.

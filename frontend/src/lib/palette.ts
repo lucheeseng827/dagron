@@ -18,6 +18,7 @@
 // external storage instead — that's what the S3 blocks are for.
 
 import { modelToYaml, parseModel, type Task, type WorkflowModel } from "@/lib/spec-model";
+import { CLEAN_CSV_STEP, cleanCsvWith } from "@/lib/steps";
 
 export type SnippetCategory =
   | "Tasks"
@@ -225,6 +226,18 @@ export const SNIPPETS: Snippet[] = [
   },
 
   // ── Data engineering — everyday ETL steps ─────────────────────────────────
+  {
+    // The declarative path: no script and no image of its own. dagron checks
+    // the recipe by the step's rules when the workflow is saved; the panel
+    // offers the same check, and the steps the language has.
+    id: "clean-csv",
+    label: "Clean CSV",
+    description: "Clean a CSV with a YAML recipe (dagron-step-csv) — checked by dagron on save.",
+    category: "Data engineering",
+    kind: "task",
+    base: "clean-csv",
+    makeTask: () => ({ command: [], step: CLEAN_CSV_STEP, with: cleanCsvWith() }),
+  },
   {
     id: "csv-to-parquet",
     label: "CSV → Parquet",

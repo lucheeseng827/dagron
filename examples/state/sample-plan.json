@@ -1,0 +1,35 @@
+{
+  "models": [
+    {
+      "name": "stg_orders",
+      "reason": "directly_changed",
+      "unit": "full_model",
+      "depends_on": [],
+      "sql": {
+        "dialect": "postgres",
+        "statements": [
+          "CREATE TABLE analytics.stg_orders__next AS SELECT order_id, customer_id, CASE WHEN refunded THEN 0 ELSE amount END AS amount FROM raw.orders",
+          "DROP TABLE IF EXISTS analytics.stg_orders",
+          "ALTER TABLE analytics.stg_orders__next RENAME TO stg_orders"
+        ],
+        "atomic": true
+      }
+    },
+    {
+      "name": "mart_revenue",
+      "reason": { "downstream": { "because_of": "stg_orders", "via_columns": ["amount"] } },
+      "unit": "full_model",
+      "depends_on": ["stg_orders"],
+      "sql": {
+        "dialect": "postgres",
+        "statements": [
+          "CREATE TABLE analytics.mart_revenue__next AS SELECT c.region, sum(o.amount) AS revenue FROM analytics.stg_orders o JOIN analytics.stg_customers c USING (customer_id) GROUP BY c.region",
+          "DROP TABLE IF EXISTS analytics.mart_revenue",
+          "ALTER TABLE analytics.mart_revenue__next RENAME TO mart_revenue"
+        ],
+        "atomic": true
+      }
+    }
+  ],
+  "next_state": { "fingerprints": { "stg_orders": 912873, "mart_revenue": 551207 } }
+}

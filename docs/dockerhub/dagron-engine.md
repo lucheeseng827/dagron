@@ -15,10 +15,10 @@ dagron is a lightweight workflow scheduler in Rust. The engine parses a YAML DAG
 | Tag | Notes |
 |---|---|
 | `latest` | newest release |
-| `0.11.2` | pinned version (= current `latest`) |
-| `0.11` | floating minor — newest `0.11.x` |
+| `0.12.0` | pinned version (= current `latest`) |
+| `0.12` | floating minor — newest `0.12.x` |
 
-Pin in production: `mancube/dagron-engine:0.11.2`.
+Pin in production: `mancube/dagron-engine:0.12.0`.
 
 ## Run
 
@@ -27,7 +27,7 @@ docker run \
   -e DATABASE_URL=postgres://dagron:dagron@postgres:5432/workflow \
   -e API_ADDR=0.0.0.0:8787 \
   -e EXECUTOR=local \
-  mancube/dagron-engine:0.11.2
+  mancube/dagron-engine:0.12.0
 ```
 
 ## Configuration (env)

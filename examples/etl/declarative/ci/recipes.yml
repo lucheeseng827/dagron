@@ -1,0 +1,26 @@
+# Copy to .github/workflows/recipes.yml in your pipelines repository: the one
+# that holds pipelines/<name>.yaml and samples/<name>/{input,expected}.csv.
+#
+# On every pull request each pipeline's recipe is parsed, compiled against its
+# sample's header, run on the sample and compared with the expected output,
+# byte for byte. A misspelt column, a recipe that no longer parses, or a change
+# that alters the output fails the check, with the rows that differ in its log.
+name: recipes
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The step image has no shell, so it runs as a command, not as the job's
+      # container. Pin the same minor version your pipelines run.
+      - name: Test every recipe against its samples
+        run: docker run --rm -v "$PWD:/w" -w /w mancube/dagron-step-csv:0.12 dagron-step-csv test

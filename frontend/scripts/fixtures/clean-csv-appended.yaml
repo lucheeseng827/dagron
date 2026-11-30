@@ -1,0 +1,18 @@
+version: 1
+steps:
+  - transform: { "*": trim }
+  - rename: {Email: email}
+  - select: [id, email, amount]
+  - drop: [notes, tmp_*]
+  - transform: {'*': trim, email: lower, country: [trim, upper]}
+  - replace: {column: amount, find: ',', with: ''}
+  - filter: {id: not_null, email: '*@*.*', amount: '>= 0', status: '!= deleted'}
+  - cast: {id: int, amount: decimal(2), signup_date: date}
+  - derive: {full_name: '{first} {last}', source: crm}
+  - split: {column: full_name, by: ' ', into: [first_name, last_name]}
+  - dedupe: [id]
+# Add steps in order, one key each, e.g.:
+#   - rename:  { Email: email }
+#   - filter:  { id: not_null, email: "*@*.*" }
+#   - cast:    { id: int, amount: decimal(2), signup_date: date }
+#   - dedupe:  [id]

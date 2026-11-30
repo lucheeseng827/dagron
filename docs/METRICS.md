@@ -1,7 +1,8 @@
 # dagron metrics guide
 
 Every metric the dagron engine exports, what it measures, how to query it, what
-to alert on, and the Grafana dashboards that are built from it.
+to alert on, and the Grafana dashboards that are built from it; and dagron-ci's
+own series, which its dashboard reads beside the engine's.
 
 - [Where the metrics come from](#where-the-metrics-come-from)
 - [Reading them correctly](#reading-them-correctly)
@@ -40,6 +41,11 @@ scrape_configs:
         labels:
           namespace: dagron   # see "The namespace label" below
 ```
+
+**dagron-ci** serves its own Prometheus text at `GET /metrics` on its port
+(`CI_LISTEN`, 8090), with no authentication either. Scrape it as a job of its
+own (`examples/monitoring/prometheus/prometheus.yml` has one); its series are
+[below](#dagron-ci).
 
 On Kubernetes with the Prometheus Operator, use a `ServiceMonitor` on the engine
 Service; [`loadtest/deploy/dagron/servicemonitor.yaml`](../loadtest/deploy/dagron/servicemonitor.yaml)
@@ -119,6 +125,8 @@ standard `process_` names.
 | `scheduler_runs_admitted_total` | counter | | Runs this scheduler let in after they waited for their workflow's `max_active_runs` (`when_full`). |
 | `scheduler_image_pulls_total` | counter | | Pulls of a task's, a service's or a step's image the Docker executor made (each of the engine's own two images too). One image is pulled once at a time on a host however many tasks want it. |
 | `scheduler_image_pull_failures_total` | counter | | Those pulls that failed. |
+| `scheduler_kube_api_budget_waits_total` | counter | | Times the executor's budget (`DAGRON_KUBE_QPS`) held the Kubernetes client's queue: the request at its head waited for a token. `0` with no budget and on every other executor. Rising steadily is the budget holding the engine back: raise it, or check what the engine asks so much for. |
+| `scheduler_kube_api_budget_wait_seconds_total` | counter | | Seconds the budget held the client's queue: each wait is the request at its head waiting for a token, and the requests behind it waited it too, so it is the delay the budget added, not each request's time in the queue. |
 | `scheduler_image_cache_hits_total` | counter | | Images a task was given without a pull: held on the host already, or pinned to a digest for its run. |
 | `scheduler_runs_waiting` | gauge (datastore) | | Runs made while their workflow's `max_active_runs` was full, which wait for a turn and have started nothing. |
 | `scheduler_runs_waiting_oldest_age_seconds` | gauge (datastore) | | Seconds the run that has waited longest has waited. `0` when none waits. |
@@ -231,7 +239,7 @@ quiet engine reads under 1.
 
 The reconcile loop's maintenance sweeps, each by name in the `sweep` label:
 `orphans`, `leases`, `sessions`, `stops`, `quota_summary`, `deadlines`,
-`stopped_runs`, `admissions`, `alerts`, `approvals`, `subworkflows`, `fanouts`,
+`stopped_runs`, `admissions`, `alerts`, `approvals`, `finishes`, `subworkflows`, `fanouts`,
 `waits`, `url_waits`,
 `external_polls`, `external_cancels`, `dataset_waits`, `dataset_triggers`,
 `teardowns`, `gangs` and `reap`. Each runs at its own interval
@@ -360,6 +368,11 @@ A build with the catch-up feature also emits:
 |---|---|---|
 | `scheduler_admission_refused_disk_total` | counter | Runs refused by the free-disk floor (`DAGRON_MIN_FREE_BYTES`). |
 | `scheduler_admission_refused_gate_total` | counter | Runs refused because the admission gate (`DAGRON_ADMISSION_FILE`) was closed. |
+| `scheduler_admission_refused_inflight_runs_total` | counter | Runs the engine's `POST /runs` refused (429) at the in-flight run cap (`MAX_INFLIGHT_RUNS`). dagron-api's submits are refused by the same rule and logged, not counted here. |
+| `scheduler_admission_refused_inflight_team_runs_total` | counter | Runs the engine's `POST /runs` refused (429) because as many of their team's runs were in flight as `MAX_INFLIGHT_RUNS_PER_TEAM` allows. |
+| `scheduler_admission_refused_inflight_tasks_total` | counter | Runs the engine's `POST /runs` refused (429) because their tasks would take those in flight past `MAX_INFLIGHT_TASKS`: with no room left, before the spec is read, or as the run was expanded past the room. |
+| `scheduler_gc_runs_purged_total` | counter | Terminal runs past the retention window (`GC_RETENTION_SECS`) that GC purged, with their tasks and edges, archived first or not. Flat while GC is on and runs finish means nothing is old enough yet, or the sweep is failing: its warning is in the log. |
+| `scheduler_gc_rows_purged_total{table}` | counter | The rows retention GC purged, by table: `workflow_runs`, `task_runs`, `task_dependencies`, and `workflow_definitions` no run refers to any more. Every table is emitted, at zero too. What a sweep reclaimed, which the runs alone do not say: one run of 10,000 tasks and one of a single task are each one run. |
 | `scheduler_claims_paused` | gauge (engine) | `1` while `DAGRON_PRESSURE_FILE` is holding task claims at zero. |
 | `scheduler_external_orphans_total` | counter | Remote jobs (`defer:`) the engine gave up tearing down. Each may still be running and costing money. |
 | `scheduler_orphan_workloads_reaped_total` | counter | Pods or containers the fleet sweep deleted because their task was no longer live. Each one outlived a scheduler that died mid-task. |
@@ -426,6 +439,8 @@ refusals, not of people: the same spec refused twice counts twice.
 | `scheduler_db_pool_connections` | gauge | Open datastore connections. |
 | `scheduler_db_pool_in_use` | gauge | Connections checked out now. |
 | `scheduler_db_pool_max` | gauge | The pool's configured ceiling. |
+| `scheduler_db_replica_lag_seconds` | gauge | How far the read replica (`DATABASE_REPLICA_URL`) was behind its primary when last sampled, every 5 s. Absent while that cannot be read, and where no replica is named. |
+| `scheduler_db_replica_serving_history` | gauge | `1` while history is read from the read replica, `0` while it is read from the primary: before its lag has been read, while it cannot be, and while it is past `DAGRON_REPLICA_HORIZON_SECS`. Absent where no replica is named. |
 | `process_cpu_seconds_total` | counter | User plus system CPU time of the engine process. |
 | `process_resident_memory_bytes` | gauge | Resident memory. |
 | `process_virtual_memory_bytes` | gauge | Virtual memory. |
@@ -438,6 +453,40 @@ The `process_*` series are read from `/proc`, so they exist on Linux only. They
 cover the engine process, not the tasks it runs: a task under the Kubernetes or
 Docker executor is its own pod or container, and its resources belong to
 cAdvisor and kube-state-metrics.
+
+### dagron-ci
+
+Served by dagron-ci, not the engine (`crates/dagron-ci/README.md`, "Metrics",
+says each one in full). Every outcome of a counter is exported from the
+first scrape, at zero. A run dagron-ci starts is the engine's from then on:
+its outcome, duration, jobs and logs are the engine's series above.
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `dagron_ci_build_info{version}` | gauge | Always 1; the release the binary was built for. |
+| `dagron_ci_webhook_deliveries_total{forge, outcome}` | counter | Deliveries: `accepted`, `duplicate`, `ignored`, `unauthorized`, `bad_request`, `unknown_repo`, `not_configured`, `error`. |
+| `dagron_ci_events_pending` | gauge | Events queued and not yet handled. |
+| `dagron_ci_events_oldest_pending_age_seconds` | gauge | Age of the oldest pending event; 0 when none waits. |
+| `dagron_ci_event_workers` | gauge | Event workers this replica runs. |
+| `dagron_ci_events_finished_total{outcome}` | counter | Events finished: `done`, `skipped`, `failed`, `retried`, `waited`. |
+| `dagron_ci_poll_sweeps_total{outcome}` | counter | Poll sweeps: `baseline`, `queued`, `unchanged`, `failed`, `rate_limited`. |
+| `dagron_ci_poll_events_total` | counter | Events poll sweeps queued. |
+| `dagron_ci_api_requests_total{outcome}` | counter | Requests to dagron-ci's run API, by outcome. |
+| `dagron_ci_checkout_tokens_total{outcome}` | counter | Checkout credentials: `minted`, `anonymous`, `refused`, `failed`, `revoked`. |
+| `dagron_ci_commit_statuses_total{outcome}` | counter | Statuses and check runs meant for the forge: `posted`, `refused`, `failed`, `rate_limited`. |
+| `dagron_ci_pr_comments_total{outcome}` | counter | Writes of a pull request's summary comment that fell due (`CI_GITHUB_PR_COMMENT=on`): `written` (made or edited in place), `unchanged` (it already said so; no call to GitHub), `refused`, `failed`, `rate_limited`. |
+| `dagron_ci_runs_reopened_total{by}` | counter | Records re-opened as their run ran again: `rerun`, `credential`, `sweep`, `outbox`. |
+| `dagron_ci_report_notices_total` | counter | Changes of runs the reporter was told of through its cells' outboxes. |
+| `dagron_ci_report_feed_failures_total` | counter | Claims of a cell's outbox that failed. |
+| `dagron_ci_report_batches_total`, `dagron_ci_report_looks_written_total` | counter | The reporter's batches written, and the looks in them. |
+| `dagron_ci_report_writes_waiting` | gauge | Looks waiting to be written. |
+| `dagron_ci_report_write_oldest_wait_seconds` | gauge | How long the oldest look of the last batch waited. |
+| `dagron_ci_records_oldest_age_seconds` | gauge | Age of the oldest event or delivery kept in the database. |
+| `dagron_ci_segments_written_total`, `dagron_ci_events_dropped_total` | counter | Days of records written to `CI_OBJECT_STORE_URL`, and events dropped with their day, past `CI_RECORD_DAYS`. |
+| `dagron_ci_fleet_jobs_waiting{label}`, `dagron_ci_fleet_runners{label, state}` | gauge | Fleet mode, where it is configured: jobs waiting for a runner, and runners `wanted`, `launched` and `busy`. |
+
+These are the open build's series. A dagron-ci built with more features
+may add series of its own under the same `dagron_ci_` prefix.
 
 ## Query recipes
 
@@ -530,7 +579,7 @@ A `PrometheusRule` with the first five is in
 
 ## Dashboards
 
-Eight dashboards ship in
+Nine dashboards ship in
 [`examples/monitoring/grafana/dashboards/`](../examples/monitoring/grafana/dashboards/).
 Each answers one question. They share the `Namespace`, `Job` and `Engine`
 filters, and a menu in the top bar switches between them and keeps the time
@@ -546,6 +595,7 @@ range.
 | [Dead letter queue](#dead-letter-queue) | What could not become a run? |
 | [Instance metrics](#instance-metrics) | Is each engine process healthy as a process? |
 | [Health and latency](#health-and-latency) | Is dagron itself up and fast? |
+| [CI](#ci) | Is dagron-ci taking webhooks, running what they ask for and telling the forge? |
 
 The screenshots below were taken from a local stack: the repository's compose
 file plus `examples/monitoring/`, with a second engine added as a second
@@ -607,6 +657,10 @@ fails to become a run.
 
 `dagron-instance.json`. Each engine as a process: CPU, memory, file descriptors,
 threads, database connections, uptime, and how long `/metrics` takes to answer.
+Its **Sweeps** row reads the `scheduler_sweep_*` metrics an installation at a
+time, as [Sweeps](#sweeps) says: passes by sweep, time per pass, rows acted
+on, seconds since each sweep's last pass (the stalled-sweep alert's
+left-hand side) and the p95 of the sensor and deadline sweeps' lateness.
 
 ![Instance metrics](images/metrics/dagron-instance.png)
 
@@ -618,6 +672,29 @@ result wait, reconcile tick and claim batch size.
 
 ![Health and latency](images/metrics/dagron-health-latency.png)
 
+### CI
+
+`dagron-ci.json`. dagron-ci from its own `/metrics`, beside the engine's
+series for the runs it starts, which run in the engine: deliveries taken,
+events waiting and the oldest one's age, then rows for runs and jobs by
+outcome; run time, job time and queue wait (the oldest waiting event, and
+job dispatch p50 and p95); webhook intake (deliveries by forge and outcome,
+poll sweeps, the run API); events and dispatch (events by outcome, checkout
+credentials, jobs dispatched, fleet mode's runners); the reporter and its
+commit statuses; job logs, the log store and dagron-ci's records; and every
+error dagron-ci counts. Adds a `dagron-ci` filter. There is no series for
+the live log relay: dagron-api serves none.
+
+The screenshot was taken from the dagron-ci rig (`ee/deploy/ci-local`, up
+with `PUBLISH=1`) with this directory's Prometheus and Grafana pointed at its
+engine and its dagron-ci. Its legs made the runs: the install, pushes,
+the run API, pull requests, failures, refusals, a GitHub workflow with a
+matrix, check runs, fleet mode, a job that writes past its log's cap, and
+the log store's GC. One machine, a stand-in for GitHub: the numbers
+show what the panels look like, not how dagron-ci performs.
+
+![CI](images/metrics/dagron-ci.png)
+
 ### Grafana compatibility
 
 The dashboards are written for and tested on **Grafana 13.2.3**, the current
@@ -626,7 +703,7 @@ panels that ship with Grafana (stat, time series, heatmap, table, bar gauge,
 pie chart, state timeline) and need no plugins. The checks run against that
 version:
 
-- all eight load through file provisioning with no error;
+- all nine load through file provisioning with no error;
 - every panel query parses and runs against Prometheus;
 - Grafana converts each one to its `v1` and `v2` dashboard API schemas with
   `conversion.failed: false`, so they also open under its newer dashboard
@@ -634,7 +711,7 @@ version:
 
 Each dashboard picks its Prometheus through a `Data source` variable, so the
 same file works provisioned or imported by hand (Dashboards → New → Import).
-The seven newer dashboards are generated by
+The eight newer dashboards are generated by
 [`generate-dashboards.mjs`](../examples/monitoring/grafana/generate-dashboards.mjs);
 change the generator and re-run it rather than editing their JSON.
 

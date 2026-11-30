@@ -72,13 +72,14 @@ async fn claim(State(stub): State<Shared>, Path(id): Path<String>) -> Response {
             return Json(Claimed {
                 tasks,
                 drain: s.drain,
+                ..Claimed::default()
             })
             .into_response();
         }
         if s.drain {
             return Json(Claimed {
-                tasks: vec![],
                 drain: true,
+                ..Claimed::default()
             })
             .into_response();
         }
@@ -185,6 +186,15 @@ async fn start(
     stub: &Shared,
     secrets: Secrets,
 ) -> (tokio::task::JoinHandle<Result<()>>, watch::Sender<Shutdown>) {
+    start_on(stub, secrets, Arc::new(LocalExecutor::default())).await
+}
+
+/// [`start`], with the tasks run on `executor`.
+async fn start_on(
+    stub: &Shared,
+    secrets: Secrets,
+    executor: Arc<dyn dagron_executor::executor::Executor>,
+) -> (tokio::task::JoinHandle<Result<()>>, watch::Sender<Shutdown>) {
     let url = serve(Arc::clone(stub)).await;
     let cfg = Config {
         url: url.clone(),
@@ -201,7 +211,7 @@ async fn start(
     };
     let host = Host {
         kind: ExecutorKind::Local,
-        executor: Arc::new(LocalExecutor::default()),
+        executor,
         enforcer: Enforcer::from(ExecutorKind::Local),
         floor: None,
         docker_daemon: None,
@@ -381,6 +391,77 @@ async fn a_failing_task_is_said_failed_with_what_it_printed() {
         let report = &s.results[0].1;
         assert_eq!(report.outcome, Outcome::Failed);
         assert!(report.output.contains("broken"), "{}", report.output);
+    }
+    stop.send(Shutdown::Drain).unwrap();
+    tokio::time::timeout(Duration::from_secs(20), run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+/// An executor whose every task times out, and whose process it could not
+/// see go: the end a local task's executor says once its hold is out
+/// (`EndUnconfirmed`). No real process can be made that a kill does not end.
+struct UnconfirmedTimeout;
+
+#[async_trait::async_trait]
+impl dagron_executor::executor::Executor for UnconfirmedTimeout {
+    async fn execute(
+        &self,
+        _ctx: &dagron_executor::executor::ExecContext,
+    ) -> Result<dagron_executor::executor::ExecOutput> {
+        use dagron_executor::executor::{EndUnconfirmed, TimeoutError};
+        Err(anyhow::Error::new(TimeoutError { secs: 1 })
+            .context(EndUnconfirmed("pid 7 still there".into())))
+    }
+}
+
+/// A timeout whose process the runner could not see go goes up as a timeout
+/// that is not to be tried again, so that the engine does not start another
+/// attempt beside it; an ordinary failure goes up as one that may be.
+#[tokio::test]
+async fn a_timeout_whose_process_was_not_seen_to_go_is_said_not_to_be_retried() {
+    let _one = ONE_RUNNER.lock().await;
+    let stub: Shared = Default::default();
+    stub.lock()
+        .unwrap()
+        .jobs
+        .push(job("t-held", "sleep 600", vec![]));
+    let (run, stop) = start_on(&stub, Secrets::Server, Arc::new(UnconfirmedTimeout)).await;
+    until(&stub, "the result", |s| !s.results.is_empty()).await;
+    {
+        let s = stub.lock().unwrap();
+        let (task, report) = &s.results[0];
+        assert_eq!(task, "t-held");
+        assert_eq!(report.outcome, Outcome::TimedOut);
+        assert!(!report.retryable, "said not to be tried again");
+        assert!(
+            report.output.contains("not seen to stop"),
+            "{}",
+            report.output
+        );
+    }
+    stop.send(Shutdown::Drain).unwrap();
+    tokio::time::timeout(Duration::from_secs(20), run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    // The same runner's word on an ordinary failure, for contrast.
+    let stub: Shared = Default::default();
+    stub.lock()
+        .unwrap()
+        .jobs
+        .push(job("t-fail", "exit 3", vec![]));
+    let (run, stop) = start(&stub, Secrets::Server).await;
+    until(&stub, "the result", |s| !s.results.is_empty()).await;
+    {
+        let s = stub.lock().unwrap();
+        let report = &s.results[0].1;
+        assert_eq!(report.outcome, Outcome::Failed);
+        assert!(report.retryable);
     }
     stop.send(Shutdown::Drain).unwrap();
     tokio::time::timeout(Duration::from_secs(20), run)

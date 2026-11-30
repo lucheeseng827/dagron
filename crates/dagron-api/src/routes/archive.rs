@@ -70,7 +70,8 @@ pub async fn list_archived_runs(
     .bind(&params.name)
     .bind(limit)
     .bind(offset)
-    .fetch_all(&state.read_pool)
+    // The archive is written once a run has finished: history.
+    .fetch_all(state.reads.history())
     .await
     .map_err(internal)?;
     Ok(Json(rows))
@@ -168,7 +169,11 @@ pub async fn get_archived_run(
 /// * `403` — not an admin.
 /// * `404` — no such run in the hot store (already archived, or never existed).
 /// * `409` — the run is not terminal. Archiving a live run would purge state
-///   the scheduler is still driving.
+///   the scheduler is still driving. Or a task of it still owes a remote
+///   teardown: the one deleter keeps such a run until the teardown settles,
+///   so it would be written and indexed and then kept, listed in both places
+///   with a document from before the teardown ended. The retention sweep
+///   takes it once the teardown settles.
 /// * `501` — no sink configured on dagron-api. Without one there is nothing to
 ///   archive *to*, and proceeding would be a delete wearing a kinder word.
 /// * `502` — the sink refused the write. The run stays in the hot store.
@@ -217,6 +222,24 @@ pub async fn archive_run(
             json!({"error": "run is not terminal", "status": status}),
         ));
     }
+    // Asked before anything is written. A finished run takes on no new
+    // debt, so a run that owes none now still owes none at the purge.
+    let owes = dagron_core::db::run_owes_teardown(&state.write_pool, &id)
+        .await
+        .map_err(|e| {
+            tracing::error!(run_id = %id, error = %e, "teardown check failed");
+            err(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": "internal error"}))
+        })?;
+    if owes {
+        return Err(err(
+            StatusCode::CONFLICT,
+            json!({
+                "error": "a task of this run still owes a remote teardown; \
+                          it can be archived once that settles",
+                "status": status,
+            }),
+        ));
+    }
 
     let doc = dagron_core::db::archive_doc_for_run(&state.write_pool, &id)
         .await
@@ -261,6 +284,7 @@ pub async fn archive_run(
 
     let purged = dagron_core::db::purge_runs_by_id(&state.write_pool, std::slice::from_ref(&id))
         .await
+        .map(|purged| purged.runs)
         .map_err(|e| {
             // Archived and indexed but not purged: the run is listable in both
             // places until the next sweep reaches it, which is the harmless
@@ -357,7 +381,7 @@ async fn fetch_document(id: &str) -> anyhow::Result<Vec<u8>> {
         .filter(|v| !v.trim().is_empty())
         .context("neither GC_ARCHIVE_URL nor GC_ARCHIVE_DIR is configured on dagron-api")?;
     let path = std::path::Path::new(dir.trim()).join(format!("run-{id}.json"));
-    Ok(tokio::fs::read(&path).await.with_context(|| format!("reading {}", path.display()))?)
+    tokio::fs::read(&path).await.with_context(|| format!("reading {}", path.display()))
 }
 
 fn err(code: StatusCode, body: serde_json::Value) -> (StatusCode, Json<serde_json::Value>) {

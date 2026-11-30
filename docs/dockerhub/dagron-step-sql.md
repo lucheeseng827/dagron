@@ -13,7 +13,7 @@ You usually do **not** deploy this image. You copy the binary into whatever imag
 
 ```dockerfile
 FROM your-task-image:1.2.3
-COPY --from=mancube/dagron-step-sql:0.11 \
+COPY --from=mancube/dagron-step-sql:0.12 \
      /usr/local/bin/dagron-step-sql /usr/local/bin/dagron-step-sql
 ```
 
@@ -38,10 +38,11 @@ It bounds the read too. The ClickHouse path parses NDJSON off the response as it
 
 | `SQL_MODE` | What it writes |
 |---|---|
-| `exec` | **nothing to stdout** — the outcome is logged, and what the log carries differs by transport, so it is not something to gate on. For INSERT / MERGE / DDL |
+| `exec` | **nothing to stdout** — the outcome is logged (at `info`, to stderr), and what the log carries differs by transport, so it is not something to gate on. For INSERT / MERGE / DDL |
 | `scalar` | exactly one row, one column, to stdout — so a downstream `when:` can gate on it, and both are **enforced**: a multi-row result is refused rather than silently reduced to its first row. Bounded by a 1 KiB scalar limit, **not** by `SQL_MAX_BYTES`: this is the one mode that writes to the uncapped column on purpose, so it gets the stricter one |
 | `rows` | NDJSON into `$DAGRON_ARTIFACTS`. Never stdout |
 | `script` | several statements in order, nothing to stdout. Not on ClickHouse, whose HTTP interface takes one statement per request |
+| `export` | a query's rows into `SQL_OUTPUT`, a file or an `s3://`/`gs://`/`az://` object, as CSV, JSON lines or Parquet, plain or `.gz`/`.zst`. **Nothing to stdout**, no row budget: the output is a file, not the task's `output` column. Streamed, and the output appears only once the last row is in. Read-only: a statement that writes is refused. Postgres (through `COPY … TO STDOUT`); the other stores unload with their own statement as `exec` |
 
 ## Stores
 
@@ -72,16 +73,19 @@ For the statement APIs, `SQL_DSN` is the API's host with the session as query pa
 | Variable | Meaning |
 |---|---|
 | `SQL_ENGINE` | which store (table above) — **required** |
-| `SQL_DSN` | how to reach it — **required** |
+| `SQL_DSN` | how to reach it — **required**. Never a password, in its userinfo or as `password=` in its query: refused. A Postgres Unix socket is `postgresql://user@/db?host=/var/run/postgresql` |
 | `SQL_STATEMENT` / `SQL_STATEMENT_FILE` | the one statement to run |
-| `SQL_MODE` | `exec` · `scalar` · `rows` · `script` |
+| `SQL_MODE` | `exec` · `scalar` · `rows` · `script` · `export` |
 | `SQL_USER` | username, when the DSN does not carry one |
 | `SQL_PASSWORD` | the credential (the bearer token, for the statement APIs) — feed it from `value_from: { secret: … }` |
 | `SQL_TOKEN_TYPE` | Snowflake only: `programmatic_access_token` (default), `oauth`, `keypair_jwt` |
 | `SQL_MAX_ROWS` | row budget, refused before anything is written (default `10000`) |
 | `SQL_MAX_BYTES` | byte budget, same (default `8 MiB`) |
-| `SQL_TIMEOUT_SECS` | statement deadline; on the statement APIs, a statement still running at it is cancelled |
+| `SQL_TIMEOUT_SECS` | statement deadline; on the statement APIs, a statement still running at it is cancelled. Not applied to `export`, which the task's `timeout_secs` bounds |
 | `SQL_OUTPUT_NAME` | artifact filename in `rows` mode (default `result.ndjson`) |
+| `SQL_OUTPUT` | `export` only: where the rows land, a path or an object-store URL; its suffix says the format |
+| `SQL_OUTPUT_FORMAT`, `SQL_OUTPUT_OPTIONS` | `export` only: the format when the suffix does not say it (`csv`, `ndjson`, `parquet`), and its options as YAML. `{ null_as: NULL }` (or `'\N'`) writes a NULL as that text in a CSV and keeps it apart from an empty string in every format; unset, both are an empty cell |
+| `LOG_LEVEL` / `RUST_LOG` | how much the step logs, to stderr (default `warn`: stdout is the task's output, and the Docker and Kubernetes executors keep stderr in it too, a warning included: `error` keeps one out of a value a `when:` reads there) |
 
 **A password inline in `SQL_DSN` is refused, not warned about.** dagron's redactor masks task env vars by *name* — `SQL_DSN` matches none of its patterns, so an inline credential would appear unmasked in logs and in any error this step prints. `SQL_PASSWORD` is a name it does match.
 
@@ -108,12 +112,26 @@ tasks:
 
 A scalar to stdout is the one thing `when:` can read, which is what makes this the sanity check in front of a publish.
 
+An export (Postgres to CSV, JSON lines or Parquet) is also a step dagron knows, `step: sql-export`: dagron supplies this image and the command, and checks `with:` when the workflow is saved, a DSN with a password in it included:
+
+```yaml
+  - name: extract
+    step: sql-export
+    env:
+      - { name: SQL_PASSWORD, value_from: { secret: SHOP_DB_PASSWORD } }
+    with:
+      engine: postgres
+      dsn: postgres://etl@shop-db:5432/shop
+      query: SELECT * FROM orders WHERE updated_at >= date '{{ ds }}' AND updated_at < date '{{ ds }}' + 1
+      output: s3://lake/raw/shop/orders/ds={{ ds }}/orders.parquet
+```
+
 ## Tags
 
 | Tag | Notes |
 |---|---|
 | `latest` | newest release |
-| `0.11` | floating minor — newest `0.11.x` |
+| `0.12` | floating minor — newest `0.12.x` |
 
 Pin in production — pick the newest published tag rather than copying a version from this page, which ages.
 

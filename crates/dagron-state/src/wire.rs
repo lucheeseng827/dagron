@@ -33,12 +33,17 @@
 //! * **v5** — adds `cost.unpruned_millicu` to the planner's opt-in effort map. This
 //!   crate does not mirror `cost`, so a v5 plan parses exactly as a v4 one did; the
 //!   version moves so the two ends name the same revision.
+//! * **v6** — adds [`PlanResponse::cold`], on a plan made with no committed state to
+//!   diff against. A v5 plan parses with it `false`.
+//! * **v7** — adds `costs` to the planner's request and `cost.measured`, the effort
+//!   map priced in the team's own unit from the runs it records. This crate does not
+//!   mirror `cost`, so a v7 plan parses exactly as a v6 one did, as at v5.
 
 use serde::{Deserialize, Serialize};
 
 /// The contract revision this crate reads. Bump when a field or variant changes,
 /// and update the golden fixture in the same commit.
-pub const WIRE_CONTRACT_VERSION: &str = "planner-embed/5";
+pub const WIRE_CONTRACT_VERSION: &str = "planner-embed/7";
 
 /// A planner result: the minimal, topologically-ordered set of models to rebuild.
 ///
@@ -54,6 +59,17 @@ pub struct PlanResponse {
     pub next_state: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<PlanError>,
+    /// The planner made this plan with no committed state to diff against: a cold
+    /// plan (contract v6). Every model is `directly_changed` because nothing says
+    /// it was built before, so the plan rebuilds the project, not a change to it.
+    ///
+    /// The planner's word, and only the planner can give it: from here a cold plan
+    /// and a change that really touched every model look the same. It holds a plan
+    /// for a reviewer whatever the target's `auto_approve`
+    /// ([`crate::verdict::decide`]), and the explanation says it first. Absent — a
+    /// warm plan, or one from a planner before v6 — it is `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cold: bool,
 }
 
 /// One model in the plan: what to rebuild, why, at what granularity, and what it

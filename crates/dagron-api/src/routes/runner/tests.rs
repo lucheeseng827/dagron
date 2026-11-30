@@ -11,7 +11,7 @@ use axum::Json;
 use serde_json::Value;
 
 use dagron_core::db;
-use dagron_core::runner::{Heartbeat, Held, LogSegment, OpenSession, Outcome, Report, Secrets};
+use dagron_core::runner::{Heartbeat, Held, LogSegment, OpenSession, Outcome, Report, Secrets, TokensReserve, TokensSettle};
 
 use super::*;
 use crate::auth::{AuthUser, SessionAuth, SessionClaims};
@@ -110,6 +110,7 @@ async fn session(state: &AppState, token: &str, capacity: u32, secrets: Secrets)
                 secrets,
                 os: None,
                 arch: None,
+                agents: vec![],
             }),
         )
         .await,
@@ -157,7 +158,7 @@ async fn heartbeat_of(
             State(state.clone()),
             Path(session.to_string()),
             bearer(token),
-            Json(Heartbeat { running }),
+            Json(Heartbeat { running, activations: vec![] }),
         )
         .await,
     )
@@ -219,6 +220,7 @@ async fn a_join_token_enrols_once_and_a_session_speaks_a_protocol_both_ends_do()
         secrets: Secrets::Server,
         os: None,
         arch: None,
+        agents: vec![],
     };
     let (status, p) = body(
         open_session(
@@ -364,6 +366,7 @@ async fn a_result_is_kept_once_under_its_fence_for_an_engine_to_apply() {
         outcome: Outcome::Failed,
         exit_code: Some(1),
         output: "it failed".into(),
+        retryable: true,
     };
 
     let (status, _) = body(
@@ -420,6 +423,7 @@ async fn a_result_is_kept_once_under_its_fence_for_an_engine_to_apply() {
         (fence, 0, "failed")
     );
     assert_eq!(word.output.as_deref(), Some("it failed"));
+    assert!(word.retryable);
     assert!(word.claimed_by.ends_with(&session_id));
     // Taken: not taken again until a minute has gone by.
     let again = db::take_runner_results(&state.write_pool, "engine-other", 1000)
@@ -434,6 +438,84 @@ async fn a_result_is_kept_once_under_its_fence_for_an_engine_to_apply() {
         .fetch_one(&state.write_pool)
         .await
         .unwrap();
+    assert_eq!(left, 0);
+}
+
+/// A runner's word that its timeout is not to be tried again (the task's
+/// process was not seen to go) is kept as it was said, for the engine's retry
+/// branch; a runner that does not say it is kept as one that may be retried.
+#[tokio::test]
+async fn a_result_s_word_on_whether_it_may_be_tried_again_is_kept() {
+    let Some(state) = test_state("runner-result-retryable").await else {
+        return;
+    };
+    let label = class();
+    let (_, token) = runner(&state, &label).await;
+    let session_id = session(&state, &token, 2, Secrets::Server).await;
+    run_of(
+        &state,
+        &label,
+        "  - name: a\n    command: [\"sleep\", \"600\"]\n    max_attempts: 3\n  - name: b\n    command: [\"sleep\", \"600\"]\n    max_attempts: 3\n",
+    )
+    .await;
+    let claimed = claim_now(&state, &token, &session_id).await;
+    let jobs = claimed["tasks"].as_array().unwrap();
+    assert_eq!(jobs.len(), 2, "{claimed}");
+    // As the wire carries them: one said not to be tried again, and one of a
+    // runner that predates the word.
+    let words = [(&jobs[0], Some(false)), (&jobs[1], None)];
+    for (job, retryable) in words {
+        let mut wire = json!({
+            "session_id": session_id, "fence": job["fence"], "outcome": "timed_out",
+            "output": "timed out",
+        });
+        if let Some(retryable) = retryable {
+            wire["retryable"] = json!(retryable);
+        }
+        let report: Report = serde_json::from_value(wire).unwrap();
+        let (status, kept) = body(
+            result(
+                State(state.clone()),
+                Path(job["task_id"].as_str().unwrap().to_string()),
+                bearer(&token),
+                Json(report),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            (status, kept["recorded"].as_bool()),
+            (StatusCode::OK, Some(true))
+        );
+    }
+    for (job, retryable) in words {
+        let kept: bool =
+            sqlx::query_scalar("SELECT retryable FROM runner_results WHERE task_id = $1")
+                .bind(job["task_id"].as_str().unwrap())
+                .fetch_one(&state.write_pool)
+                .await
+                .unwrap();
+        assert_eq!(kept, retryable.unwrap_or(true), "{job}");
+    }
+    // The database is every live test's: what this one kept goes.
+    let applied: Vec<(String, i64)> = words
+        .iter()
+        .map(|(job, _)| {
+            (
+                job["task_id"].as_str().unwrap().to_string(),
+                job["fence"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    db::drop_runner_results(&state.write_pool, &applied)
+        .await
+        .unwrap();
+    let left: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM runner_results WHERE task_id = ANY($1)")
+            .bind(applied.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>())
+            .fetch_one(&state.write_pool)
+            .await
+            .unwrap();
     assert_eq!(left, 0);
 }
 
@@ -822,6 +904,48 @@ async fn a_task_an_engine_alone_can_run_is_failed_and_not_given_out() {
             .unwrap();
     assert_eq!(status, "failed");
     assert!(output.unwrap().contains("remote runner"));
+    // Failed here, not by an engine: queued for an engine to count, once.
+    let queued: Vec<bool> = sqlx::query_scalar(
+        "SELECT f.succeeded FROM task_finishes f JOIN task_runs t ON t.id = f.task_id WHERE t.run_id = $1",
+    )
+    .bind(&run)
+    .fetch_all(&state.write_pool)
+    .await
+    .unwrap();
+    assert_eq!(queued, vec![false]);
+}
+
+/// T1, a remote runner's half: a job is handed out with the envelope it goes
+/// out under recorded, fenced on its claim, as an engine records a task's at
+/// dispatch: what its run's attestation digests.
+#[tokio::test]
+async fn a_job_s_envelope_is_recorded_as_it_is_handed_out() {
+    let Some(state) = test_state("runner-envelope").await else {
+        return;
+    };
+    let label = class();
+    let (_, token) = runner(&state, &label).await;
+    let session_id = session(&state, &token, 1, Secrets::Server).await;
+    run_of(
+        &state,
+        &label,
+        "  - name: sealed\n    command: [\"true\"]\n    isolation: { read_only_root_fs: true, drop_all_capabilities: true }\n",
+    )
+    .await;
+    let claimed = claim_now(&state, &token, &session_id).await;
+    let jobs = claimed["tasks"].as_array().unwrap();
+    assert_eq!(jobs.len(), 1, "{claimed}");
+    let task_id = jobs[0]["task_id"].as_str().unwrap();
+    let want = dagron_core::isolation::IsolationSpec {
+        read_only_root_fs: Some(true),
+        drop_all_capabilities: Some(true),
+        ..Default::default()
+    }
+    .canonical();
+    assert_eq!(
+        db::dispatched_isolation(&state.write_pool, task_id).await.unwrap().as_deref(),
+        Some(want.as_str())
+    );
 }
 
 /// A task that reserves of a token budget is given out while the budget has
@@ -1161,4 +1285,441 @@ async fn a_task_s_identity_is_minted_for_its_runner_and_trades_for_a_token() {
         StatusCode::FORBIDDEN,
         "an audience the task was not given"
     );
+}
+
+
+// ── conversations: the second claim kind ────────────────────────────────────
+
+/// An agent's name of the test's own: its claims take only its own
+/// conversations of the shared database.
+fn agent() -> String {
+    format!("a{}", &uuid::Uuid::new_v4().simple().to_string()[..12])
+}
+
+/// A runner an admin let serve `agent` (the label `agent-<agent>`) beside a
+/// task class of its own: its credential.
+async fn agent_runner(state: &AppState, agent: &str) -> String {
+    let grant = format!("{}{agent}", dagron_core::runner::AGENT_LABEL_PREFIX);
+    let token = join_token(state, &[&class(), &grant], 1).await;
+    let (status, reg) = body(
+        register(
+            State(state.clone()),
+            Json(dagron_core::runner::RegisterRequest {
+                join_token: token,
+                name: Some("agent-worker".into()),
+                labels: vec![],
+                os: None,
+                arch: None,
+                capacity: 4,
+                version: Some("0.1.0".into()),
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{reg}");
+    reg["token"].as_str().unwrap().into()
+}
+
+async fn open_for(state: &AppState, token: &str, agents: &[&str]) -> (StatusCode, Value) {
+    body(
+        open_session(
+            State(state.clone()),
+            bearer(token),
+            Json(OpenSession {
+                labels: vec![],
+                capacity: 4,
+                version: "0.1.0".into(),
+                protocols: vec![0],
+                secrets: Secrets::Server,
+                os: None,
+                arch: None,
+                agents: agents.iter().map(|a| a.to_string()).collect(),
+            }),
+        )
+        .await,
+    )
+    .await
+}
+
+/// A conversation of `agent` with one event in its inbox: its id.
+async fn waiting(state: &AppState, agent: &str) -> String {
+    let (c, _) = db::create_conversation(&state.write_pool, agent, None, None, None).await.unwrap();
+    db::append_event(&state.write_pool, &c.id, "message", &serde_json::json!({"text": "hi"}), None, None)
+        .await
+        .unwrap();
+    c.id
+}
+
+async fn journal(state: &AppState, token: &str, id: &str, fence: i64, key: &str, out: Value) -> (StatusCode, Value) {
+    let step = dagron_core::conversation::NewStep {
+        step_key: key.into(),
+        turn: 1,
+        kind: "tool".into(),
+        status: dagron_core::conversation::StepStatus::Succeeded,
+        input_hash: None,
+        output: Some(out),
+        error: None,
+    };
+    body(
+        record_conversation_step(
+            State(state.clone()),
+            Path(id.to_string()),
+            bearer(token),
+            Json(dagron_core::runner::StepReport { fence, step }),
+        )
+        .await,
+    )
+    .await
+}
+
+async fn beat(state: &AppState, token: &str, session: &str, held: &[(&str, i64)]) -> (StatusCode, Value) {
+    let activations = held
+        .iter()
+        .map(|(id, fence)| dagron_core::runner::HeldActivation { conversation_id: id.to_string(), fence: *fence })
+        .collect();
+    body(
+        heartbeat(
+            State(state.clone()),
+            Path(session.to_string()),
+            bearer(token),
+            Json(Heartbeat { running: vec![], activations }),
+        )
+        .await,
+    )
+    .await
+}
+
+/// C9: an agent is served only where an admin let the runner serve it, and
+/// a session that names none (as every older runner's) is given no
+/// conversation.
+#[tokio::test]
+async fn c9_a_session_serves_only_the_agents_its_runner_was_let_serve() {
+    let Some(state) = test_state("runner-conversations").await else { return };
+    let (mine, other) = (agent(), agent());
+    let token = agent_runner(&state, &mine).await;
+
+    let (status, refused) = open_for(&state, &token, &[&other]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert!(refused["detail"].as_str().unwrap().contains(&format!("agent-{other}")), "{refused}");
+    let (status, _) = open_for(&state, &token, &["Not-An-Agent"]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let id = waiting(&state, &mine).await;
+    let (_, plain) = open_for(&state, &token, &[]).await;
+    assert_eq!(plain["agents"], serde_json::json!([]));
+    let plain = plain["session_id"].as_str().unwrap();
+    let claimed = claim_now(&state, &token, plain).await;
+    assert!(claimed.get("activations").is_none(), "{claimed}");
+
+    let (status, s) = open_for(&state, &token, &[&mine]).await;
+    assert_eq!((status, s["agents"].clone()), (StatusCode::CREATED, serde_json::json!([mine])));
+    let claimed = claim_now(&state, &token, s["session_id"].as_str().unwrap()).await;
+    let got = &claimed["activations"][0];
+    assert_eq!(got["conversation"]["id"], id.as_str(), "{claimed}");
+    assert_eq!(got["events"][0]["payload"]["text"], "hi");
+    assert_eq!(claimed["tasks"], serde_json::json!([]));
+}
+
+/// C9: the holder writes under its fence through the routes; a step is
+/// recorded once; another runner's word is refused; and the activation ends.
+#[tokio::test]
+async fn c9_the_holder_records_and_completes_under_its_fence() {
+    let Some(state) = test_state("runner-conversations").await else { return };
+    let a = agent();
+    let token = agent_runner(&state, &a).await;
+    let intruder = agent_runner(&state, &a).await;
+    let id = waiting(&state, &a).await;
+    let (_, s) = open_for(&state, &token, &[&a]).await;
+    let session = s["session_id"].as_str().unwrap().to_string();
+    let claimed = claim_now(&state, &token, &session).await;
+    let fence = claimed["activations"][0]["conversation"]["version"].as_i64().unwrap();
+
+    let (status, first) = journal(&state, &token, &id, fence, "1.0:fetch", serde_json::json!({"rows": 2})).await;
+    assert_eq!((status, first["recorded"].as_str()), (StatusCode::OK, Some("written")), "{first}");
+    let (_, again) = journal(&state, &token, &id, fence, "1.0:fetch", serde_json::json!("other")).await;
+    assert_eq!(again["recorded"], "existing");
+    assert_eq!(again["entry"]["output"], serde_json::json!({"rows": 2}), "the first word wins");
+    let (status, _) = journal(&state, &token, &id, fence, "nonsense", serde_json::json!(1)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = journal(&state, &intruder, &id, fence, "1.1:sneak", serde_json::json!(1)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "not that runner's conversation");
+    let (status, _) = journal(&state, &token, &id, fence - 1, "1.1:old", serde_json::json!(1)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "an old fence");
+
+    let end = |fence| dagron_core::runner::ActivationEnd {
+        fence,
+        completion: dagron_core::conversation::Completion {
+            read_through: 1,
+            seen_through: 1,
+            wake_at: None,
+            state: Some(serde_json::json!({"done": 1})),
+            answers: Vec::new(),
+        },
+    };
+    let (status, done) = body(
+        complete_conversation(State(state.clone()), Path(id.clone()), bearer(&token), Json(end(fence))).await,
+    )
+    .await;
+    assert_eq!((status, done), (StatusCode::OK, serde_json::json!({"completed": true})));
+    let (status, _) = body(
+        complete_conversation(State(state.clone()), Path(id.clone()), bearer(&token), Json(end(fence))).await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "let go already");
+    assert!(claim_now(&state, &token, &session).await.get("activations").is_none(), "finished");
+    let c = db::get_conversation(&state.write_pool, &id).await.unwrap().unwrap();
+    assert_eq!((c.read_seq, c.state, c.claimed_by), (1, serde_json::json!({"done": 1}), None));
+}
+
+/// C9: the session's heartbeat keeps its conversations' leases with its own;
+/// one taken over after its lease lapsed is said lost, and its old holder's
+/// word refused. A release hands it to the next claim as it was.
+#[tokio::test]
+async fn c9_a_heartbeat_keeps_its_conversations_and_says_which_it_lost() {
+    let Some(state) = test_state("runner-conversations").await else { return };
+    let a = agent();
+    let token = agent_runner(&state, &a).await;
+    let id = waiting(&state, &a).await;
+    let (_, s1) = open_for(&state, &token, &[&a]).await;
+    let s1 = s1["session_id"].as_str().unwrap().to_string();
+    let claimed = claim_now(&state, &token, &s1).await;
+    let fence = claimed["activations"][0]["conversation"]["version"].as_i64().unwrap();
+
+    let (status, ack) = beat(&state, &token, &s1, &[(&id, fence)]).await;
+    assert_eq!(status, StatusCode::OK, "{ack}");
+    assert!(ack.get("lost_activations").is_none(), "{ack}");
+    let lease: String = sqlx::query_scalar("SELECT lease_expires_at FROM conversations WHERE id = $1")
+        .bind(&id)
+        .fetch_one(&state.write_pool)
+        .await
+        .unwrap();
+    assert_eq!(lease, ack["lease_expires_at"].as_str().unwrap(), "the session's lease");
+
+    // Its worker stops heartbeating it; the lease lapses; another session
+    // takes it over.
+    sqlx::query("UPDATE conversations SET lease_expires_at = '2000-01-01T00:00:00+00:00' WHERE id = $1")
+        .bind(&id)
+        .execute(&state.write_pool)
+        .await
+        .unwrap();
+    let (_, s2) = open_for(&state, &token, &[&a]).await;
+    let s2 = s2["session_id"].as_str().unwrap().to_string();
+    let taken = claim_now(&state, &token, &s2).await;
+    let new_fence = taken["activations"][0]["conversation"]["version"].as_i64().unwrap();
+    assert_eq!(new_fence, fence + 1);
+
+    let (_, ack) = beat(&state, &token, &s1, &[(&id, fence)]).await;
+    assert_eq!(ack["lost_activations"], serde_json::json!([id]));
+    let (status, _) = journal(&state, &token, &id, fence, "1.0:late", serde_json::json!(1)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, released) = body(
+        release_conversation(
+            State(state.clone()),
+            Path(id.clone()),
+            bearer(&token),
+            Json(dagron_core::runner::ActivationRelease { fence: new_fence }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!((status, released), (StatusCode::OK, serde_json::json!({"released": true})));
+    let back = claim_now(&state, &token, &s1).await;
+    assert_eq!(back["activations"][0]["events"].as_array().unwrap().len(), 1, "nothing was consumed");
+}
+
+/// C9: a claim waiting on a session that serves an agent wakes when an
+/// event arrives in a conversation of it, not at its next recheck.
+#[tokio::test]
+async fn c9_an_event_wakes_a_waiting_claim() {
+    let Some(state) = test_state("runner-conversations").await else { return };
+    let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    crate::stream::spawn_listener(state.write_pool.clone(), state.tx.clone(), ready.clone());
+    for _ in 0..100 {
+        if ready.load(std::sync::atomic::Ordering::Acquire) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(ready.load(std::sync::atomic::Ordering::Acquire), "the listener subscribed");
+
+    let a = agent();
+    let token = agent_runner(&state, &a).await;
+    let (c, _) = db::create_conversation(&state.write_pool, &a, None, None, None).await.unwrap();
+    let (_, s) = open_for(&state, &token, &[&a]).await;
+    let session = s["session_id"].as_str().unwrap().to_string();
+
+    let waiter = {
+        let (state, token, session) = (state.clone(), token.clone(), session.clone());
+        tokio::spawn(async move {
+            body(
+                claim(State(state), Path(session), Query(ClaimParams { wait: Some(20) }), bearer(&token)).await,
+            )
+            .await
+        })
+    };
+    // Let it look, find nothing, and wait.
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let sent = std::time::Instant::now();
+    db::append_event(&state.write_pool, &c.id, "message", &serde_json::json!("now"), None, None)
+        .await
+        .unwrap();
+    let (status, claimed) = waiter.await.unwrap();
+    let took = sent.elapsed();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(claimed["activations"][0]["conversation"]["id"], c.id.as_str(), "{claimed}");
+    // The recheck is a second; a wake comes as the event commits.
+    assert!(took < std::time::Duration::from_millis(700), "woken in {took:?}");
+}
+
+async fn start_run(state: &AppState, token: &str, id: &str, request: ConversationRun) -> (StatusCode, Value) {
+    body(start_conversation_run(State(state.clone()), Path(id.to_string()), bearer(token), Json(request)).await).await
+}
+
+/// A3 and A4: a held conversation of a registered agent starts a stored
+/// workflow's run and a spec of its own, each once per step key, recorded as
+/// the agent's; an unregistered agent's, a stale fence's and another
+/// runner's word start nothing. A5: the run's end reaches the conversation.
+#[tokio::test]
+async fn a3_a_held_conversation_starts_one_run_per_step() {
+    let Some(state) = test_state("runner-conversations").await else { return };
+    let a = agent();
+    let token = agent_runner(&state, &a).await;
+    let intruder = agent_runner(&state, &a).await;
+    let id = waiting(&state, &a).await;
+    let (_, s) = open_for(&state, &token, &[&a]).await;
+    let session = s["session_id"].as_str().unwrap().to_string();
+    let claimed = claim_now(&state, &token, &session).await;
+    let fence = claimed["activations"][0]["conversation"]["version"].as_i64().unwrap();
+
+    let workflow = format!("wf-{a}");
+    // Asked for by its name: its id is a UUID, as a stored one's is.
+    sqlx::query("INSERT INTO workflows (id, name, spec, created_at, updated_at) VALUES ($1, $2, $3, 'now', 'now')")
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&workflow)
+        .bind(format!("name: {workflow}\ntasks:\n  - name: a\n    command: [echo, hi]\n"))
+        .execute(&state.write_pool)
+        .await
+        .unwrap();
+    let ask = |step: &str| ConversationRun {
+        fence,
+        step_key: step.to_string(),
+        workflow: Some(workflow.clone()),
+        ..Default::default()
+    };
+
+    // A2: not registered, so no run.
+    let (status, refused) = start_run(&state, &token, &id, ask("1.0:workflow")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert!(refused["detail"].as_str().unwrap().contains("PUT /api/agents/"), "{refused}");
+
+    db::put_agent(&state.write_pool, &a, &dagron_core::agent::AgentSpec::default(), Some("user:admin"))
+        .await
+        .unwrap();
+    let (status, made) = start_run(&state, &token, &id, ask("1.0:workflow")).await;
+    assert_eq!((status, made["created"].as_bool()), (StatusCode::CREATED, Some(true)), "{made}");
+    let run = made["run_id"].as_str().unwrap().to_string();
+    let (status, again) = start_run(&state, &token, &id, ask("1.0:workflow")).await;
+    assert_eq!((status, again["created"].as_bool()), (StatusCode::OK, Some(false)));
+    assert_eq!(again["run_id"], run.as_str(), "one run per step");
+
+    let (kind, principal, trust, source): (String, String, Option<String>, Option<String>) =
+        sqlx::query_as("SELECT kind, principal, trust, source FROM run_triggers WHERE run_id = $1")
+            .bind(&run)
+            .fetch_one(&state.write_pool)
+            .await
+            .unwrap();
+    assert_eq!((kind.as_str(), principal.as_str()), ("conversation", format!("agent:{a}").as_str()));
+    assert_eq!(trust, None, "a stored workflow's run is the installation's own");
+    assert_eq!(source, Some(format!("conversation:{id}/1.0:workflow")));
+
+    // A spec of the step's own is the agent's, and runs confined.
+    let own = ConversationRun {
+        fence,
+        step_key: "1.1:task".into(),
+        yaml: Some(r#"{"name": "own", "tasks": [{"name": "t", "command": ["echo", "x"]}]}"#.into()),
+        ..Default::default()
+    };
+    let (status, made) = start_run(&state, &token, &id, own).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let trust: Option<String> = sqlx::query_scalar("SELECT trust FROM run_triggers WHERE run_id = $1")
+        .bind(made["run_id"].as_str().unwrap())
+        .fetch_one(&state.write_pool)
+        .await
+        .unwrap();
+    assert_eq!(trust.as_deref(), Some("agent"));
+
+    // What the request gets wrong is refused, and starts nothing.
+    let (status, _) = start_run(&state, &token, &id, ConversationRun { fence, step_key: "1.2:x".into(), ..Default::default() }).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "neither a workflow nor a spec");
+    let both = ConversationRun { yaml: Some("name: x".into()), ..ask("1.2:x") };
+    assert_eq!(start_run(&state, &token, &id, both).await.0, StatusCode::BAD_REQUEST);
+    let (status, _) = start_run(&state, &token, &id, ConversationRun { workflow: Some("no-such".into()), ..ask("1.2:x") }).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(start_run(&state, &token, &id, ask("nonsense")).await.0, StatusCode::BAD_REQUEST);
+    let (status, _) = start_run(&state, &token, &id, ConversationRun { fence: fence - 1, ..ask("1.2:x") }).await;
+    assert_eq!(status, StatusCode::CONFLICT, "an old fence");
+    assert_eq!(start_run(&state, &intruder, &id, ask("1.2:x")).await.0, StatusCode::CONFLICT, "another runner's");
+    let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM run_triggers WHERE source LIKE $1")
+        .bind(format!("conversation:{id}/%"))
+        .fetch_one(&state.write_pool)
+        .await
+        .unwrap();
+    assert_eq!(runs, 2);
+
+    // A5: the run's end is put in the conversation's inbox, once.
+    let appended = db::report_run_to_conversation(&state.write_pool, &run, "succeeded").await.unwrap();
+    let Some(dagron_core::conversation::Appended::New { seq }) = appended else { panic!("{appended:?}") };
+    let events = db::list_conversation_events(&state.write_pool, &id, 0, 10).await.unwrap();
+    let ended = events.iter().find(|e| e.seq == seq).unwrap();
+    assert_eq!((ended.kind.as_str(), ended.payload["run_id"].as_str()), ("run.ended", Some(run.as_str())));
+    assert_eq!(ended.payload["workflow"], workflow.as_str());
+}
+
+/// A8 through the runner: a held conversation's step asks its budget, is
+/// refused past it with a reason, and gives back what it spent; a stale
+/// fence asks nothing. An open build meters nothing, and says so.
+#[tokio::test]
+async fn a8_a_step_asks_its_conversations_budget_through_the_runner() {
+    let Some(state) = test_state("runner-conversations").await else { return };
+    let a = agent();
+    let token = agent_runner(&state, &a).await;
+    let id = waiting(&state, &a).await;
+    let (_, s) = open_for(&state, &token, &[&a]).await;
+    let session = s["session_id"].as_str().unwrap().to_string();
+    let claimed = claim_now(&state, &token, &session).await;
+    let fence = claimed["activations"][0]["conversation"]["version"].as_i64().unwrap();
+    let ask = |step: &str, tokens: u64, fence: i64| TokensReserve { fence, step_key: step.into(), tokens };
+    let reserve = |asked: TokensReserve| {
+        let (state, id, token) = (state.clone(), id.clone(), token.clone());
+        async move { body(reserve_conversation_tokens(State(state), Path(id), bearer(&token), Json(asked)).await).await }
+    };
+
+    let (status, _) = reserve(ask("1.0:llm", 10, fence - 1)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "a stale fence asks nothing");
+
+    if cfg!(feature = "enterprise") {
+        let spec = dagron_core::agent::AgentSpec {
+            budget: Some(dagron_core::agent::AgentBudget { tokens: 1000 }),
+            ..Default::default()
+        };
+        db::put_agent(&state.write_pool, &a, &spec, None).await.unwrap();
+        let (status, given) = reserve(ask("1.0:llm", 800, fence)).await;
+        assert_eq!((status, given.clone()), (StatusCode::OK, serde_json::json!({"metered": true})), "{given}");
+        let (_, refused) = reserve(ask("1.1:llm", 300, fence)).await;
+        assert_eq!(refused["refused"]["asked"], 300, "{refused}");
+        assert!(refused["refused"]["reason"].as_str().unwrap().starts_with("token budget exhausted"));
+        let settle = TokensSettle { fence, step_key: "1.0:llm".into(), spent: Some(100) };
+        let (status, settled) = body(
+            settle_conversation_tokens(State(state.clone()), Path(id.clone()), bearer(&token), Json(settle)).await,
+        )
+        .await;
+        assert_eq!((status, settled), (StatusCode::OK, serde_json::json!({"settled": true})));
+        let (_, again) = reserve(ask("1.1:llm", 300, fence)).await;
+        assert_eq!(again, serde_json::json!({"metered": true}), "room again once it gave back");
+    } else {
+        let (status, open) = reserve(ask("1.0:llm", 800, fence)).await;
+        assert_eq!((status, open), (StatusCode::OK, serde_json::json!({"metered": false})));
+    }
 }

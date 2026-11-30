@@ -306,6 +306,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route(crate::bundles::CONTENT_PATH, get(crate::bundles::content))
         .route("/ci/v1/me", get(api::me))
+        .route("/ci/v1/pipelines", get(api::pipelines))
         .route("/ci/v1/runs/{id}", get(api::get_run))
         .route("/ci/v1/runs/{id}/rerun", post(api::rerun_run))
         .route("/ci/v1/runs/{id}/cancel", post(api::cancel_run))

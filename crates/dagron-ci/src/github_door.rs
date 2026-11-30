@@ -396,7 +396,7 @@ async fn linked(st: &AppState, door: &Door, run: &str, name: &str, query: &str) 
     ) else {
         return said(StatusCode::FORBIDDEN, "not a link of this door's");
     };
-    if expires < now() || !door.verified(run, &name, expires, &sig) {
+    if expires < now() || !door.verified(run, name, expires, &sig) {
         return said(
             StatusCode::FORBIDDEN,
             "not a link of this door's, or one that has lapsed",
@@ -405,7 +405,7 @@ async fn linked(st: &AppState, door: &Door, run: &str, name: &str, query: &str) 
     let Ok(Some((_, cell))) = st.db.run_place(run).await else {
         return said(StatusCode::NOT_FOUND, "Not Found");
     };
-    let path = format!("/api/runs/{run}/workflow-artifacts/{}", segment(&name));
+    let path = format!("/api/runs/{run}/workflow-artifacts/{}", segment(name));
     let answer = match cell_get(st, door, &cell, &path).await {
         Ok(answer) => answer,
         Err(refusal) => return refusal,

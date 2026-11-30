@@ -58,6 +58,21 @@ pub(crate) async fn prepare(
     if let Some(why) = not_carried(&spec) {
         return refused(why);
     }
+    // An agent's conversation started the run: what the task asks for is
+    // raised to the agent's floor, as an engine raises it, before a runner
+    // is given it.
+    let isolation = match db::any_agent_floor(pool).await? {
+        true => match db::agent_floor_of_run(pool, &task.run_id).await? {
+            Some(Ok(floor)) => {
+                let (raised, _) = spec.isolation.clone().unwrap_or_default().apply_floor(&floor);
+                (!raised.is_empty()).then_some(raised)
+            }
+            // Never run without the floor it was given.
+            Some(Err(why)) => return refused(why),
+            None => spec.isolation.clone(),
+        },
+        false => spec.isolation.clone(),
+    };
 
     let mut env: Vec<EnvVar> = spec.env.clone();
     // The pair a deferred submit names its remote job with, as the engine
@@ -97,8 +112,13 @@ pub(crate) async fn prepare(
     // environment's store and sends the values; it has no store of its own.
     // Under `home`, it sends nothing but each secret's name, for the runner
     // to resolve from its own store, which stands in for both.
+    // A service's secrets go the same way as the task's.
     let task_environment = spec.environment.as_deref();
+    let mut services = spec.services.clone();
     let names_a_secret = env.iter().any(|e| e.value_from.is_some())
+        || services
+            .iter()
+            .any(|s| s.env.iter().any(|e| e.value_from.is_some()))
         || spec
             .defer
             .as_ref()
@@ -107,13 +127,28 @@ pub(crate) async fn prepare(
     if names_a_secret {
         let resolved = match secrets_mode {
             Secrets::Server => {
-                secrets::resolve(
-                    pool,
-                    &task.run_id,
-                    task_environment,
-                    &mut env,
-                    &no_store_here,
-                )
+                async {
+                    secrets::resolve(
+                        pool,
+                        &task.run_id,
+                        task_environment,
+                        &mut env,
+                        &no_store_here,
+                    )
+                    .await?;
+                    for service in services.iter_mut() {
+                        secrets::resolve(
+                            pool,
+                            &task.run_id,
+                            task_environment,
+                            &mut service.env,
+                            &no_store_here,
+                        )
+                        .await
+                        .map_err(|e| e.context(format!("service '{}'", service.name)))?;
+                    }
+                    anyhow::Ok(())
+                }
                 .await
             }
             Secrets::Home => secrets::secret_source(pool, &task.run_id, task_environment)
@@ -193,9 +228,9 @@ pub(crate) async fn prepare(
         env,
         resources: spec.resources,
         service_account: spec.service_account,
-        isolation: spec.isolation,
+        isolation,
         workspace: spec.workspace,
-        services: spec.services,
+        services,
         docker_daemon: spec.docker_daemon,
         identity,
         artifact_api,

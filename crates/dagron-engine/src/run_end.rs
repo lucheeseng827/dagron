@@ -59,6 +59,21 @@ pub(crate) const NOTIFY: OutboxSink<'static> = OutboxSink {
     adopts_legacy: false,
 };
 
+/// The inbox of the conversation that started the run (`ctx.workflow`,
+/// `ctx.task`): its end, as a `run.ended` event (`dagron_core::agent`).
+pub(crate) const CONVERSATIONS: OutboxSink<'static> = OutboxSink {
+    name: "engine.conversations",
+    event_types: &["run.completed"],
+    adopts_legacy: false,
+};
+
+/// The run's attestation ([`crate::attest`]), where a signing key is given.
+pub(crate) const ATTEST: OutboxSink<'static> = OutboxSink {
+    name: "engine.attest",
+    event_types: &["run.completed"],
+    adopts_legacy: false,
+};
+
 /// The run's CDEvents ([`crate::cdevents`]).
 #[cfg(feature = "ops")]
 pub(crate) const CDEVENTS: OutboxSink<'static> = OutboxSink {
@@ -95,6 +110,8 @@ pub(crate) enum Part {
     Lineage(Arc<dagron_lineage::OpenLineageClient>),
     Forge(Arc<dagron_forge::ForgeClient>),
     Notify,
+    Conversations,
+    Attest(Arc<crate::attest::Attester>),
     #[cfg(feature = "ops")]
     CdEvents(Arc<crate::cdevents::CdEvents>),
 }
@@ -120,28 +137,48 @@ impl Part {
         }
     }
 
+    /// Whether an end older than [`STALE_SECS`] is let go. Not a
+    /// conversation's: a handler parked on its run waits for the end however
+    /// late it comes, where a commit status or a notification a day late is
+    /// one nobody wants. Nor an attestation: a record of what ran is wanted
+    /// however late, and a chain with a run missing from it is one an auditor
+    /// asks about.
+    fn lets_stale_go(&self) -> bool {
+        !matches!(self, Part::Conversations | Part::Attest(_))
+    }
+
+    /// Whether an end this part no longer owes is given up, dead and saying
+    /// why, rather than let go as done. An attestation's: it is a record of
+    /// each end, and an end left unattested (its run rerun or gone before it
+    /// was done) is a gap in it to be seen, not passed over.
+    fn keeps_what_it_did_not_do(&self) -> bool {
+        matches!(self, Part::Attest(_))
+    }
+
     pub(crate) fn sink(&self) -> &'static OutboxSink<'static> {
         match self {
             Part::RunSink(_) => &RUN_SINK,
             Part::Lineage(_) => &LINEAGE,
             Part::Forge(_) => &FORGE,
             Part::Notify => &NOTIFY,
+            Part::Conversations => &CONVERSATIONS,
+            Part::Attest(_) => &ATTEST,
             #[cfg(feature = "ops")]
             Part::CdEvents(_) => &CDEVENTS,
         }
     }
 
-    /// Do this part of `run_id`'s end in `status`, of the outbox row `end`.
-    /// `Err` is retried.
+    /// Do this part of `run_id`'s end in `status`, of the outbox row `end`,
+    /// written as the run ended at `ended_at` (`None` for an end no event
+    /// carries).
     async fn run(
         &self,
         pool: &db::Pool,
         end: &str,
+        ended_at: Option<&str>,
         run_id: &str,
         status: &str,
-    ) -> Result<(), String> {
-        #[cfg(not(feature = "ops"))]
-        let _ = end;
+    ) -> Result<(), Undone> {
         match self {
             Part::RunSink(sink) => {
                 sink.on_run_completed(run_id, status).await;
@@ -162,30 +199,38 @@ impl Part {
                 .await
                 {
                     Ok(Ok(())) => Ok(()),
-                    Ok(Err(e)) => Err(format!("OpenLineage emit failed: {e:#}")),
-                    Err(_) => Err(format!(
+                    Ok(Err(e)) => Err(Undone::Failed(format!("OpenLineage emit failed: {e:#}"))),
+                    Err(_) => Err(Undone::Failed(format!(
                         "OpenLineage emit took longer than {}s",
                         LINEAGE_TIMEOUT.as_secs()
-                    )),
+                    ))),
                 }
             }
-            Part::Forge(forge) => super::forge_status(forge, pool, run_id, status).await,
+            Part::Forge(forge) => super::forge_status(forge, pool, run_id, status).await.map_err(Undone::Failed),
             Part::Notify => {
                 crate::notify::notify_run_event(pool, run_id, status).await;
                 Ok(())
             }
+            // A run no conversation started is nothing to do: one read.
+            Part::Conversations => db::report_run_to_conversation(pool, run_id, status)
+                .await
+                .map(|_| ())
+                .map_err(|e| Undone::Failed(format!("putting the run's end in its conversation's inbox: {e:#}"))),
+            Part::Attest(attester) => attester.attest(pool, end, ended_at, run_id, status).await.map(|_| ()),
             #[cfg(feature = "ops")]
-            Part::CdEvents(cd) => cd.send_run_end(pool, end, run_id).await,
+            Part::CdEvents(cd) => cd.send_run_end(pool, end, run_id).await.map_err(Undone::Failed),
         }
     }
 }
 
 /// The parts this engine does: the run sink where its build has one, lineage,
-/// the forge and CDEvents where they are configured, and notifications always.
+/// the forge, the attestation and CDEvents where they are configured, and
+/// notifications and conversations' inboxes always.
 pub(crate) fn parts(
     run_sink: Arc<dyn RunSink>,
     lineage: Option<dagron_lineage::OpenLineageClient>,
     forge: Option<Arc<dagron_forge::ForgeClient>>,
+    attester: Option<Arc<crate::attest::Attester>>,
 ) -> Vec<Part> {
     let mut parts = Vec::new();
     if run_sink.delivers() {
@@ -198,6 +243,10 @@ pub(crate) fn parts(
         parts.push(Part::Forge(forge));
     }
     parts.push(Part::Notify);
+    parts.push(Part::Conversations);
+    if let Some(attester) = attester {
+        parts.push(Part::Attest(attester));
+    }
     #[cfg(feature = "ops")]
     if let Some(cd) = crate::cdevents::CdEvents::from_env() {
         info!("CDEvents enabled (DAGRON_CDEVENTS_URL)");
@@ -259,7 +308,7 @@ pub(crate) fn spawn_once(pool: &db::Pool, parts: &[Part], run_id: &str, status: 
         let (run_id, status) = (run_id.to_string(), status.to_string());
         tokio::spawn(async move {
             let end = format!("before-10.7/{run_id}");
-            if let Err(e) = part.run(&pool, &end, &run_id, &status).await {
+            if let Err(e) = part.run(&pool, &end, None, &run_id, &status).await {
                 warn!(sink = part.sink().name, %run_id, error = %e, "an end-of-run part failed");
             }
         });
@@ -289,6 +338,23 @@ pub(crate) async fn drain_once(pool: &db::Pool, part: &Part) -> anyhow::Result<u
         }
     }
     Ok(n)
+}
+
+/// Why a part did not do an end.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Undone {
+    /// It failed: tried again after a backoff, to [`MAX_ATTEMPTS`].
+    Failed(String),
+    /// It can never be done: given up now, and why kept with it.
+    Never(String),
+}
+
+impl std::fmt::Display for Undone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Undone::Failed(why) | Undone::Never(why) => f.write_str(why),
+        }
+    }
 }
 
 /// What an end's part is to do, by its event and what the run is now.
@@ -330,6 +396,10 @@ async fn deliver(pool: &db::Pool, part: &Part, row: db::OutboxUplinkRow) -> anyh
     let age = chrono::DateTime::parse_from_rfc3339(&row.created_at)
         .ok()
         .map(|at| (chrono::Utc::now() - at.with_timezone(&chrono::Utc)).num_seconds());
+    let age = if part.lets_stale_go() { age } else { None };
+    // Written in the transaction that ended the run, with the time it stamped
+    // on the run as it ended (`finished_at`): which end this is.
+    let ended_at = row.created_at;
     let ev = row.event;
     let status = match db::run_status(pool, &ev.run_id).await {
         Ok(s) => s.map(|s| s.to_string()),
@@ -338,6 +408,9 @@ async fn deliver(pool: &db::Pool, part: &Part, row: db::OutboxUplinkRow) -> anyh
     };
     let (run_id, st) = match owed(&ev, age, status.as_deref()) {
         Owed::Do { run_id, status } => (run_id, status),
+        Owed::Nothing(why) if part.keeps_what_it_did_not_do() => {
+            return give_up(pool, sink, &ev, &format!("not done: {why}")).await;
+        }
         Owed::Nothing(why) => {
             debug!(sink, event_id = %ev.id, run_id = %ev.run_id, why, "an end that is no longer owed");
             db::mark_outbox_delivered(pool, sink, &ev.id).await?;
@@ -345,14 +418,23 @@ async fn deliver(pool: &db::Pool, part: &Part, row: db::OutboxUplinkRow) -> anyh
         }
     };
     let timeout = part.timeout();
-    match tokio::time::timeout(timeout, part.run(pool, &ev.id, &run_id, &st)).await {
+    match tokio::time::timeout(timeout, part.run(pool, &ev.id, Some(&ended_at), &run_id, &st)).await {
         Ok(Ok(())) => db::mark_outbox_delivered(pool, sink, &ev.id).await?,
-        Ok(Err(e)) => fail(pool, sink, &ev, &e).await?,
+        Ok(Err(Undone::Failed(e))) => fail(pool, sink, &ev, &e).await?,
+        Ok(Err(Undone::Never(why))) => give_up(pool, sink, &ev, &why).await?,
         Err(_) => {
             let e = format!("took longer than {}s", timeout.as_secs());
             fail(pool, sink, &ev, &e).await?
         }
     }
+    Ok(())
+}
+
+/// `ev`'s part given up now, as it can never be done: dead, `why` kept with it
+/// (`outbox_deliveries.last_error`) and counted among the sink's dead.
+async fn give_up(pool: &db::Pool, sink: &str, ev: &OutboxEvent, why: &str) -> anyhow::Result<()> {
+    warn!(sink, event_id = %ev.id, run_id = %ev.run_id, why, "an end-of-run part can never be done: given up");
+    db::mark_outbox_dead(pool, sink, &ev.id, why).await?;
     Ok(())
 }
 
@@ -392,6 +474,41 @@ mod tests {
             attempts: 0,
             created_at: "2026-10-19T00:00:00+00:00".into(),
         }
+    }
+
+    #[test]
+    fn a_conversations_inbox_is_owed_its_runs_end_however_late() {
+        // A handler parked on its run waits however long that run took to be
+        // reported; a commit status or a notification a day late is let go.
+        assert!(!Part::Conversations.lets_stale_go());
+        assert!(Part::Notify.lets_stale_go());
+        assert_eq!(Part::Conversations.sink().name, "engine.conversations");
+        let sinks: Vec<&str> = parts(Arc::new(crate::hooks::NoopRunSink), None, None, None)
+            .iter()
+            .map(|p| p.sink().name)
+            .collect();
+        assert!(sinks.contains(&"engine.conversations"), "{sinks:?}");
+        assert!(!sinks.contains(&"engine.attest"), "no key, no attestation: {sinks:?}");
+    }
+
+    /// An attestation is owed its run's end however late, as a conversation
+    /// is; and it is a part only where a key is given.
+    #[test]
+    fn an_attestation_is_owed_its_runs_end_however_late() {
+        let attester = Arc::new(crate::attest::Attester::new(
+            dagron_crypto::bundle::SigningKey::from_bytes(&[5u8; 32]),
+            "local",
+        ));
+        let part = Part::Attest(Arc::clone(&attester));
+        assert!(part.keeps_what_it_did_not_do(), "an end it cannot attest is a gap to be seen");
+        assert!(!Part::Conversations.keeps_what_it_did_not_do() && !Part::Notify.keeps_what_it_did_not_do());
+        assert!(!part.lets_stale_go());
+        assert_eq!(part.sink().name, "engine.attest");
+        let sinks: Vec<&str> = parts(Arc::new(crate::hooks::NoopRunSink), None, None, Some(attester))
+            .iter()
+            .map(|p| p.sink().name)
+            .collect();
+        assert!(sinks.contains(&"engine.attest"), "{sinks:?}");
     }
 
     #[test]
@@ -534,6 +651,94 @@ mod tests {
             rows(&pool, FORGE.name, &rerun).await,
             [("delivered".to_string(), 0)]
         );
+
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The status, tries and last error of `sink`'s row of each end of
+    /// `run_id`, in the order the ends were written.
+    #[cfg(feature = "ops")]
+    async fn rows_why(pool: &db::Pool, sink: &str, run_id: &str) -> Vec<(String, i64, Option<String>)> {
+        sqlx::query_as(
+            "SELECT d.status, d.attempts, d.last_error FROM outbox_deliveries d JOIN event_outbox e ON e.id = d.outbox_id
+             WHERE d.sink = ? AND e.run_id = ? ORDER BY e.created_at",
+        )
+        .bind(sink)
+        .bind(run_id)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    /// An attestation is of the end it is owed, or of none. An end the run is
+    /// still in is attested once. An end superseded before the part reached it
+    /// is not signed with the rows of what ran after it, whether the run is
+    /// running again or has ended again in the same status: it is given up,
+    /// dead and saying why, and the end after it is attested as its own.
+    #[tokio::test]
+    #[cfg(feature = "ops")]
+    async fn an_attestation_is_of_its_own_end_or_given_up_saying_why() {
+        const SEALED: &str = "name: sealed\ntasks:\n- name: a\n  command: [\"true\"]\n";
+        let (pool, path) = temp_pool().await;
+        let attest = Part::Attest(Arc::new(crate::attest::Attester::new(
+            dagron_crypto::bundle::SigningKey::from_bytes(&[5u8; 32]),
+            "local",
+        )));
+        register(&pool, std::slice::from_ref(&attest)).await.unwrap();
+        let dag = crate::dag::DagGraph::from_yaml(SEALED).unwrap();
+        let ends = |run: String| {
+            let pool = pool.clone();
+            async move {
+                let mut ids: Vec<String> = db::run_attestations(&pool, &run).await.unwrap().into_iter().map(|a| a.end_id).collect();
+                ids.sort();
+                ids
+            }
+        };
+        let end_ids = |run: String| {
+            let pool = pool.clone();
+            async move {
+                let ids: Vec<String> = sqlx::query_scalar(
+                    "SELECT id FROM event_outbox WHERE run_id = ? AND event_type = 'run.completed' ORDER BY created_at",
+                )
+                    .bind(&run)
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+                ids
+            }
+        };
+
+        // The end the run is still in.
+        let run = db::create_run(&pool, &dag, SEALED).await.unwrap();
+        assert!(db::cancel_run(&pool, &run).await.unwrap().is_some());
+        assert_eq!(drain_once(&pool, &attest).await.unwrap(), 1);
+        assert_eq!(rows(&pool, ATTEST.name, &run).await, [("delivered".to_string(), 0)]);
+        assert_eq!(ends(run.clone()).await, end_ids(run.clone()).await);
+
+        // Rerun before the part reached its end: running again.
+        let running = db::create_run(&pool, &dag, SEALED).await.unwrap();
+        assert!(db::cancel_run(&pool, &running).await.unwrap().is_some());
+        assert!(db::rerun_from_failed(&pool, &running).await.unwrap().is_some());
+        assert_eq!(drain_once(&pool, &attest).await.unwrap(), 1);
+        let got = rows_why(&pool, ATTEST.name, &running).await;
+        assert_eq!((got[0].0.as_str(), got[0].1), ("dead", 1), "{got:?}");
+        assert!(got[0].2.as_deref().is_some_and(|why| why.contains("rerun")), "{got:?}");
+        assert!(ends(running.clone()).await.is_empty(), "nothing signed as that end");
+
+        // Rerun and ended again, in the same status, before the part reached
+        // the first end: the rows are the second end's, and are signed as its
+        // alone.
+        let again = db::create_run(&pool, &dag, SEALED).await.unwrap();
+        assert!(db::cancel_run(&pool, &again).await.unwrap().is_some());
+        assert!(db::rerun_from_failed(&pool, &again).await.unwrap().is_some());
+        assert!(db::cancel_run(&pool, &again).await.unwrap().is_some());
+        assert_eq!(drain_once(&pool, &attest).await.unwrap(), 2);
+        let got = rows_why(&pool, ATTEST.name, &again).await;
+        assert_eq!(got.iter().map(|r| (r.0.as_str(), r.1)).collect::<Vec<_>>(), [("dead", 1), ("delivered", 0)], "{got:?}");
+        assert!(got[0].2.as_deref().is_some_and(|why| why.contains("was rerun before this end was attested")), "{got:?}");
+        let ids = end_ids(again.clone()).await;
+        assert_eq!(ends(again.clone()).await, [ids[1].clone()], "the second end's, as its own");
 
         pool.close().await;
         let _ = std::fs::remove_file(&path);

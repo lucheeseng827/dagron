@@ -154,6 +154,9 @@ one-binary-per-concern convention (`dagron-plan`, `dagron-import`,
 freshet plan --project ./models --json | dagron-state explain -
 ```
 
+`validate`, `envelope` and `verdict` read a deploy target's manifest; see
+[Target manifests](#target-manifests).
+
 ```markdown
 ## State plan
 
@@ -189,6 +192,72 @@ The pruning percentage in the summary appears **only** when you pass `graph`. Th
 is unchanged by contract v2: a plan carries the edges among the models it rebuilds,
 never the models it skipped, so the project total still has to come from the caller.
 Claiming a saving it cannot measure would undercut the one number worth reporting.
+
+## Target manifests
+
+An envelope has two halves that change at different speeds: the **plan**, new
+with every commit, and the **setup** — the command each model runs, its env and
+secret names, ordering, retries, the project graph — which changes when the
+warehouse does. Assembling both by hand beside every plan is where mistakes
+come in, so the setup is written once per deploy target, in the repository:
+
+```yaml
+# .dagron/state/prod.yaml
+target: prod                     # the file is named after it; runs are tagged target.prod
+contract: planner-embed/7        # the planner's wire revision; newer than this build is refused
+graph: state-graph.json          # optional {model: [upstreams]}, from the repository root
+options:                         # the envelope's `options`, verbatim (CompileOptions)
+  command_template: ["dagron-step-sql"]
+  env: { SQL_ENGINE: "{{ dialect }}", SQL_MODE: script, SQL_STATEMENT: "{{ sql }}" }
+  secret_env: { SQL_PASSWORD: WAREHOUSE_PROD_PASSWORD }
+auto_approve:                    # optional: which plans need no reviewer
+  max_models: 3
+```
+
+```sh
+dagron-state validate                       # every manifest in .dagron/state
+dagron-state envelope .dagron/state/prod.yaml plan.json \
+  --commit "$CI_SHA" --repo "$CI_FORGE_HOST/$CI_REPO" --ci-run "$DAGRON_RUN_ID" > state-envelope.json
+dagron-state verdict .dagron/state/prod.yaml state-envelope.json   # nothing | small | rebuilds
+```
+
+`validate` checks a manifest before any plan exists, offline. It refuses an
+unknown key, naming the nearest one; a `target` that is not the file's name; a
+`contract` newer than this build reads; a tag dagron would refuse (`sha:abc` —
+dagron's tags are `[A-Za-z0-9_.-]`); a variable name that is not one; a graph that
+does not parse or has a cycle; and options that do not compile, which it finds by
+compiling a probe plan through the same `compile()` the API runs; and an
+`auto_approve.max_models` of 0. It warns about a
+placeholder that will not be filled — `{{ modle }}`, `{{model }}`. Exit 1 on an
+error; a warning alone does not fail it.
+
+`envelope` joins a manifest with the planner's own output (`freshet plan --json`)
+into one ordinary envelope: the manifest's options with the target's tag and each
+`--tag` appended, `--env NAME=value` added for this plan alone (one the manifest
+sets is refused), the graph inlined, and the plan carried exactly as the planner
+wrote it — `next_state` and fields this crate does not mirror included. Its
+`provenance` block says where the plan came from: `kind` (`plan`, or `restate` with
+`--restate`, which also tags the run `state-restate`), the manifest's `target`, and
+`--repo`, `--commit` and `--ci-run`, each checked for its shape. `compile` carries
+the block onto every task's `input`, and `explain` says it under the summary. It
+compiles the result first and refuses what `compile` would, so a plan made without
+`--sql` for a manifest that runs `{{ sql }}` fails here, not after a reviewer has
+read it. An empty plan still makes an envelope. None of the three subcommands takes
+`--command` or `--sequential`: a target's command and ordering are its manifest's.
+
+`verdict` says whether an envelope needs a person, under the manifest's
+`auto_approve`: `nothing` (no model rebuilds), `small` (at most `max_models`, with
+no warning `explain` would show — a widened write, statements that are not atomic —
+not a restatement, and not a cold plan, which the planner marks `"cold": true` when it
+had no committed state to diff against), or `rebuilds`. The word alone goes to stdout, for a
+pipeline's `when:`; each reason goes to stderr. It takes the envelope rather than
+the bare plan, and refuses one for another target, because the policy is a
+target's. Without `auto_approve`, every plan that rebuilds anything is `rebuilds`.
+
+[`examples/state`](../../examples/state/README.md) is a working layout — manifest,
+graph, a sample plan, and the dagron-ci pipeline that plans after a merge, holds the
+envelope for approval in the console (State plans → Pending) unless its verdict is
+`small`, and applies exactly the approved bytes, parked on the rebuild run. `docs/STATE_PLAN_USECASES.md`, "Reviewed apply", has the design.
 
 ## Use it
 
@@ -275,6 +344,7 @@ much harder than those thirty lines, the difficulty is in your run API, not here
 | `400` | The planner reported a failure, no `command_template` was given, the template uses `{{ sql }}` and the plan carries no SQL, or a variable is in both `env` and `secret_env` |
 | `401` | No valid credential (dagron layers its own auth over this component) |
 | `422` | The plan is **empty** — nothing to rebuild |
+| `429` | The host is at a capacity limit and made no run: in dagron, the in-flight caps (`MAX_INFLIGHT_RUNS`, `MAX_INFLIGHT_TASKS`) or the workflow's `max_active_runs`. Submit the same plan again later |
 
 `422` rather than `400` for an empty plan is deliberate: "nothing to rebuild" is the
 planner's *good* outcome. A caller planning on every commit hits it constantly and
@@ -467,10 +537,11 @@ buys, and the reason the API level is kept separate.
 `src/wire.rs` mirrors the planner's response DTOs rather than importing them, so the
 duplication needs a guard. Upstream gets one free (an exhaustive, no-wildcard match
 that breaks compilation when a variant is added); this side is guarded by
-`WIRE_CONTRACT_VERSION` (currently `planner-embed/5`) plus fixtures in
+`WIRE_CONTRACT_VERSION` (currently `planner-embed/7`) plus fixtures in
 `tests/wire_contract.rs` — one hand-written, and one per contract revision
 **captured verbatim from the planner CLI as actually built** (v2 fan-in, v3 widening,
-v4 cold plan and v4 restatement).
+v4 cold plan and v4 restatement, v6 cold plan, which says it is cold, and v7 plan,
+priced from a recorded run, which compiles as a v6 one does).
 
 If a contract test fails, the contract moved: fix `wire.rs` and bump the version.
 Do not edit the fixture to match the code.

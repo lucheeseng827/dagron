@@ -1,6 +1,6 @@
 //! The statement-API driver: submit, poll until the statement settles, page the
 //! result. A deadline covers all of it, and the statement is cancelled when the
-//! deadline passes.
+//! deadline passes, or when the step is stopped (see `crate::stop`).
 //!
 //! [`dagron_step_sql::statement_api`] decides what each request is and what each
 //! answer means. This half sends them. It holds the token, retries a read that
@@ -67,6 +67,7 @@ pub async fn run(
     let answer = session.settle(statement, &ask).await?;
     let id = answer.handle.as_ref().map(|h| h.id.clone()).unwrap_or_default();
     match mode {
+        Mode::Export => unreachable!("export runs on its own path (export.rs)"),
         Mode::Exec | Mode::Script => {
             tracing::info!(statement = %id, "statement executed");
             Ok(())
@@ -155,6 +156,10 @@ impl Session {
         let mut reply = self.reply(resp, ask.mode).await?;
         let mut wait = POLL_FIRST;
         let mut last: Option<Handle> = None;
+        // Held while the statement runs: a stop sends its cancel. Dropped when it
+        // settles, and the submit is not raced, since only its answer names what
+        // there is to cancel.
+        let mut _on_stop: Option<crate::stop::Guard> = None;
         loop {
             let handle = match reply {
                 Reply::Done(mut answer) => {
@@ -169,6 +174,19 @@ impl Session {
             };
             if last.is_none() {
                 tracing::info!(statement = %handle.id, "{api:?} is running the statement");
+                // A cancel that cannot be built (a token that would not refresh)
+                // costs the stop, not the statement, which is already running.
+                match self.canceller(&handle).await {
+                    Ok(cancel) => match crate::stop::on_stop(cancel).await {
+                        Ok(guard) => _on_stop = Some(guard),
+                        Err(signal) => return Err(stopped_running(signal, api, &handle)),
+                    },
+                    Err(e) => tracing::warn!(
+                        statement = %handle.id,
+                        error = %format!("{e:#}"),
+                        "could not prepare a cancel, so a stop will leave the statement running"
+                    ),
+                }
             }
             let now = Instant::now();
             if now >= self.deadline {
@@ -183,20 +201,26 @@ impl Session {
             }
             // The last wait is cut short at the deadline, so the statement gets one
             // more look before it is cancelled rather than being cancelled unseen.
-            tokio::time::sleep(wait.min(self.deadline - now)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(wait.min(self.deadline - now)) => {}
+                signal = crate::stop::requested() => return Err(stopped_running(signal, api, &handle)),
+            }
             wait = (wait * 2).min(POLL_MAX);
             let poll = self.target.poll(&handle, ask);
-            reply = match self.poll(&poll, ask.mode).await {
-                // A failure the answer reports, the statement's own included, has
-                // settled it: there is nothing left to cancel.
-                Polled::Answered(reply) => reply?,
-                Polled::Unanswered(e) => {
-                    self.cancel(&handle).await;
-                    return Err(e.context(format!(
-                        "polling {api:?} statement {}, which was then cancelled",
-                        handle.id
-                    )));
-                }
+            reply = tokio::select! {
+                polled = self.poll(&poll, ask.mode) => match polled {
+                    // A failure the answer reports, the statement's own included, has
+                    // settled it: there is nothing left to cancel.
+                    Polled::Answered(reply) => reply?,
+                    Polled::Unanswered(e) => {
+                        self.cancel(&handle).await;
+                        return Err(e.context(format!(
+                            "polling {api:?} statement {}, which was then cancelled",
+                            handle.id
+                        )));
+                    }
+                },
+                signal = crate::stop::requested() => return Err(stopped_running(signal, api, &handle)),
             };
             last = Some(handle);
         }
@@ -265,7 +289,12 @@ impl Session {
             if !again || attempt >= READ_ATTEMPTS || Instant::now() + backoff >= self.deadline {
                 return outcome;
             }
-            tracing::warn!(attempt, path = call.url.path(), "a read failed in transit; retrying");
+            // Progress, not a warning: a read that still fails after its
+            // retries is returned and said as the step's error. A warning is
+            // what a step logs by default, and the Docker and Kubernetes
+            // executors keep a task's stderr in its output, so a `scalar`
+            // that was retried once would put this line beside its value.
+            tracing::info!(attempt, path = call.url.path(), "a read failed in transit; retrying");
             tokio::time::sleep(backoff).await;
             backoff *= 2;
             attempt += 1;
@@ -273,6 +302,16 @@ impl Session {
     }
 
     async fn send(&mut self, call: &Call, timeout: Duration) -> Result<reqwest::Response> {
+        // The path, not the URL: a BigQuery page token is not worth a log line.
+        self.request(call, timeout)
+            .await?
+            .send()
+            .await
+            .with_context(|| format!("{:?} {}", call.method, call.url.path()))
+    }
+
+    /// A call, ready to send, with the token as it is now.
+    async fn request(&mut self, call: &Call, timeout: Duration) -> Result<reqwest::RequestBuilder> {
         let token = self.auth.bearer(&self.client).await?;
         let mut req = match call.method {
             Method::Get => self.client.get(call.url.clone()),
@@ -288,30 +327,53 @@ impl Session {
         if let Some(body) = &call.body {
             req = req.json(body);
         }
-        // The path, not the URL: a BigQuery page token is not worth a log line.
-        req.send().await.with_context(|| format!("{:?} {}", call.method, call.url.path()))
+        Ok(req)
     }
 
     /// Cancel a statement, once and best-effort. It is called on the way to an
     /// error that is already the news, so its own failure is logged, not raised.
     async fn cancel(&mut self, handle: &Handle) {
         let call = self.target.cancel(handle);
-        match self.send(&call, CANCEL_TIMEOUT).await {
-            Ok(resp) if resp.status().is_success() => {
-                tracing::warn!(statement = %handle.id, "cancelled the statement");
-            }
-            Ok(resp) => tracing::warn!(
-                statement = %handle.id,
-                status = resp.status().as_u16(),
-                "the cancel was refused, so the statement may still be running"
-            ),
-            Err(e) => tracing::warn!(
-                statement = %handle.id,
-                error = %format!("{e:#}"),
-                "the cancel did not get through, so the statement may still be running"
-            ),
-        }
+        report_cancel(&handle.id, self.send(&call, CANCEL_TIMEOUT).await);
     }
+
+    /// The cancel a stop sends for `handle`, built now so it needs nothing of this
+    /// session when it is sent. The stop sends it from outside the poll loop,
+    /// which may by then have been dropped.
+    async fn canceller(
+        &mut self,
+        handle: &Handle,
+    ) -> Result<impl FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + 'static>
+    {
+        let call = self.target.cancel(handle);
+        let request = self.request(&call, CANCEL_TIMEOUT).await?;
+        let id = handle.id.clone();
+        Ok(move || -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+            Box::pin(async move { report_cancel(&id, request.send().await.map_err(Into::into)) })
+        })
+    }
+}
+
+/// Log what became of a cancel. It is never the news, so it is never raised.
+fn report_cancel(statement: &str, sent: Result<reqwest::Response>) {
+    match sent {
+        Ok(resp) if resp.status().is_success() => tracing::warn!(statement, "cancelled the statement"),
+        Ok(resp) => tracing::warn!(
+            statement,
+            status = resp.status().as_u16(),
+            "the cancel was refused, so the statement may still be running"
+        ),
+        Err(e) => tracing::warn!(
+            statement,
+            error = %format!("{e:#}"),
+            "the cancel did not get through, so the statement may still be running"
+        ),
+    }
+}
+
+/// The error for a statement the stop cancelled while it ran.
+fn stopped_running(signal: crate::stop::Signal, api: Api, handle: &Handle) -> anyhow::Error {
+    crate::stop::stopped(signal, format!("a cancel was sent for {api:?} statement {}", handle.id))
 }
 
 /// What a poll came back with.
@@ -397,7 +459,14 @@ impl<'a> Rows<'a> {
                 );
             }
             let call = self.session.target.page(handle, &cursor, self.ask);
-            let resp = self.session.read(&call).await.context("fetching the next page of the result")?;
+            let resp = tokio::select! {
+                resp = self.session.read(&call) => resp.context("fetching the next page of the result")?,
+                // The statement has finished, so there is nothing to cancel: only
+                // the reading of its result stops.
+                signal = crate::stop::requested() => {
+                    return Err(crate::stop::stopped(signal, format!("statement {} had finished; reading its result was stopped", handle.id)));
+                }
+            };
             let status = resp.status().as_u16();
             let body = read_capped(resp, self.session.ceiling).await?;
             let page = self.session.target.read_page(&self.fields, &cursor, status, &body)?;

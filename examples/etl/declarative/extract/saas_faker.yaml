@@ -1,0 +1,79 @@
+# saas_faker: a SaaS source read through an existing connector, then cleaned.
+# Extract → clean, two step tasks, and no connector code of our own:
+#
+#   extract   step: connector   airbyte/source-faker → raw/faker/ds=…/users.ndjson, products.ndjson
+#   clean     step: csv-clean   raw/faker/ds=…/users.ndjson → clean/faker/ds=…/users.parquet
+#
+# `step: connector` runs the connector's own image, as Airbyte publishes it;
+# dagron installs its adapter into the task (from DAGRON_CI_EXEC_IMAGE, as it
+# installs the CI step runner), which runs the image's `spec`, `discover` and
+# `read` and lands each stream asked for as JSON lines, each whole, once the
+# read has ended well. So this needs the Docker or Kubernetes
+# executor with DAGRON_CI_EXEC_IMAGE set; a task asking for the adapter where
+# nothing installs it is refused, saying so.
+#
+# The faker source makes its records up, so this runs with no account and no
+# credential. A real source is the same task with its own image and config,
+# each credential written `{ from_env: VAR }`, from a dagron secret:
+#
+#   - name: extract
+#     step: connector
+#     docker_image: airbyte/source-stripe:7.1.0
+#     env:
+#       - { name: STRIPE_API_KEY, value_from: { secret: STRIPE_API_KEY } }
+#     with:
+#       config:
+#         account_id: acct_1234
+#         client_secret: { from_env: STRIPE_API_KEY }
+#         start_date: "{{ ds }}T00:00:00Z"
+#       streams: [charges, customers]
+#       output: "{{ lake }}/raw/stripe/ds={{ ds }}/"
+#
+# A credential written out in the config is refused when the workflow is
+# saved (a key that names one: client_secret, api_key, password, …), and when
+# it runs, by the connector's own word (a field its spec marks airbyte_secret).
+name: saas_faker
+tags: [etl, extract]
+parameters:
+  ds: "2026-11-20"
+  lake: s3://etl
+  s3_endpoint: http://minio:9000
+param_schema:
+  ds:          { required: true, pattern: '\d{4}-\d{2}-\d{2}', description: "the day, YYYY-MM-DD" }
+  lake:        { required: true, enum: ["s3://etl"], description: "where the lake is" }
+  s3_endpoint: { required: true, enum: ["http://minio:9000"], description: "the lake's S3 endpoint" }
+task_defaults:
+  timeout_secs: 1800
+  max_attempts: 3
+  retry_delay_secs: 300
+  env:
+    - { name: AWS_ENDPOINT_URL, value: "{{ s3_endpoint }}" }
+    - { name: AWS_REGION,       value: us-east-1 }
+    - { name: AWS_ALLOW_HTTP,   value: "true" }
+    - { name: AWS_ACCESS_KEY_ID,     value_from: { secret: S3_ACCESS_KEY_ID } }
+    - { name: AWS_SECRET_ACCESS_KEY, value_from: { secret: S3_SECRET_ACCESS_KEY } }
+
+tasks:
+  - name: extract
+    step: connector
+    # The connector, pinned to a release of it.
+    docker_image: airbyte/source-faker:7.2.4
+    with:
+      config: { count: 100, seed: 1, parallelism: 1 }
+      streams: [users, products]
+      output: "{{ lake }}/raw/faker/ds={{ ds }}/"
+
+  - name: clean
+    depends_on: [extract]
+    step: csv-clean
+    with:
+      input: "{{ lake }}/raw/faker/ds={{ ds }}/users.ndjson"
+      output: "{{ lake }}/clean/faker/ds={{ ds }}/users.parquet"
+      rejects: "{{ lake }}/rejects/faker/ds={{ ds }}/users.csv"
+      recipe:
+        steps:
+          - select:    [id, name, email, age, created_at]
+          - transform: { "*": trim, email: lower }
+          - filter:    { id: not_null }
+          - cast:      { id: int, age: int, created_at: timestamp }
+          - dedupe:    [id]

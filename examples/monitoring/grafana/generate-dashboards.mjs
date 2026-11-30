@@ -78,7 +78,7 @@ function stat(title, description, targets, { unit = "short", decimals, steps = [
   };
 }
 
-function timeseries(title, description, targets, { unit = "short", stack = false, fill = 10, legendCalcs = ["lastNotNull", "max"], legendPlacement = "bottom", min, max, softMax, decimals, overrides = [], bars = false, steps, points = false, perInterval = bars } = {}) {
+function timeseries(title, description, targets, { unit = "short", stack = false, fill = 10, legendCalcs = ["lastNotNull", "max"], legendPlacement = "bottom", min, max, softMax, decimals, overrides = [], bars = false, steps, points = false, perInterval = bars, noValue } = {}) {
   if (bars && softMax === undefined) softMax = 1;
   return {
     type: "timeseries", title, description, datasource: DS,
@@ -88,6 +88,7 @@ function timeseries(title, description, targets, { unit = "short", stack = false
         unit,
         ...(min === undefined ? {} : { min }), ...(max === undefined ? {} : { max }),
         ...(decimals === undefined ? {} : { decimals }),
+        ...(noValue ? { noValue } : {}),
         color: { mode: "palette-classic" },
         custom: {
           drawStyle: bars ? "bars" : points ? "points" : "line", lineInterpolation: "linear", lineWidth: 1,
@@ -234,10 +235,13 @@ const incStep = (metric, by = "") => `sum${by ? ` by (${by})` : ""} (increase(${
 // de-duplicated with `max` per namespace before anything is summed.
 const ds = (metric, labels, extra = "", sel = SEL) => `max by (namespace${labels ? ", " + labels : ""}) (${metric}{${sel}${extra ? ", " + extra : ""}})`;
 
-const queryVar = (name, label, query, { multi = true } = {}) => ({
+// allValue null: "All" is every value the query found, not ".*". The job
+// filter takes that, so that a job that is no engine's (dagron-ci, scraped
+// beside the engines) is not counted as one where a panel reads `up`.
+const queryVar = (name, label, query, { multi = true, allValue = ".*" } = {}) => ({
   name, label, type: "query", datasource: DS, definition: query,
   query: { qryType: 1, query, refId: "PrometheusVariableQueryEditor-VariableQuery" },
-  current: {}, includeAll: true, allValue: ".*", multi, options: [], refresh: 2, regex: "", sort: 1,
+  current: {}, includeAll: true, allValue, multi, options: [], refresh: 2, regex: "", sort: 1,
 });
 const WORKFLOW_VAR = queryVar("workflow", "Workflow", `label_values(scheduler_workflow_recent_runs{${SEL}}, workflow)`);
 
@@ -259,7 +263,7 @@ function dashboard({ uid, title, description, panels, extraVars = [], time = "no
       list: [
         { name: "datasource", label: "Data source", type: "datasource", query: "prometheus", current: {}, includeAll: false, multi: false, options: [], refresh: 1, regex: "" },
         queryVar("namespace", "Namespace", "label_values(scheduler_uptime_seconds, namespace)"),
-        queryVar("job", "Job", 'label_values(scheduler_uptime_seconds{namespace=~"$namespace"}, job)'),
+        queryVar("job", "Job", 'label_values(scheduler_uptime_seconds{namespace=~"$namespace"}, job)', { allValue: null }),
         queryVar("instance", "Engine", 'label_values(scheduler_uptime_seconds{namespace=~"$namespace", job=~"$job"}, instance)'),
         ...extraVars,
       ],
@@ -629,6 +633,24 @@ const recentTotal = (status) => `sum(${ds("scheduler_workflow_recent_runs", "wor
       [12, timeseries("DB connections", "Open, in use and the configured ceiling, summed over the selected engines.",
         [target(`sum(scheduler_db_pool_connections{${SEL}})`, "open"), target(`sum(scheduler_db_pool_in_use{${SEL}})`, "in use"), target(`sum(scheduler_db_pool_max{${SEL}})`, "max")], { decimals: 0, min: 0, fill: 0 })],
     ]),
+    // The installation's sweeps are shared by its engines (docs/METRICS.md,
+    // "Sweeps"): summed per installation and sweep, never across them, and the
+    // last pass is the newest of an installation's engines.
+    row("Sweeps"),
+    ...line(8, [
+      [8, timeseries("Passes by sweep", "Passes of each sweep the selected engines ran, per second. A shared sweep runs about once an interval for the installation, whichever engine holds its slot.",
+        [target(`sum by (namespace, sweep) (rate(scheduler_sweep_passes_total{${SEL}, outcome="ran"}[${RI}]))`, "{{namespace}} / {{sweep}}")], { unit: "ops", min: 0, fill: 0 })],
+      [8, timeseries("Time per pass", "Mean time a pass of each sweep took. Growing while the work due stays flat is a sweep reading more than what is due.",
+        [target(`sum by (namespace, sweep) (rate(scheduler_sweep_seconds_total{${SEL}}[${RI}])) / sum by (namespace, sweep) (rate(scheduler_sweep_passes_total{${SEL}, outcome="ran"}[${RI}]))`, "{{namespace}} / {{sweep}}")], { unit: "s", min: 0, fill: 0 })],
+      [8, timeseries("Rows acted on", "Rows each sweep acted on, per second: leases recovered, runs failed or reaped, sensors resolved, barriers expanded or joined, workloads deleted.",
+        [target(`sum by (namespace, sweep) (rate(scheduler_sweep_rows_total{${SEL}}[${RI}]))`, "{{namespace}} / {{sweep}}")], { unit: "ops", min: 0, fill: 0 })],
+    ]),
+    ...line(8, [
+      [12, timeseries("Since last pass", "Seconds since any selected engine last ran each sweep. A line that climbs past ten of its intervals (and five minutes) is the stalled-sweep alert in docs/METRICS.md. Sweeps switched off (interval 0) are left out.",
+        [target(`(time() - max by (namespace, sweep) (scheduler_sweep_last_pass_timestamp_seconds{${SEL}} > 0)) and on (namespace, sweep) (max by (namespace, sweep) (scheduler_sweep_interval_seconds{${SEL}}) > 0)`, "{{namespace}} / {{sweep}}")], { unit: "s", min: 0, fill: 0 })],
+      [12, timeseries("Lateness, p95", "How long after it fell due a sweep acted: a time sensor's wake, an HTTP sensor's poll, a deadline, an approval's timeout. For waits, url_waits, deadlines, alerts and approvals alone.",
+        [target(`histogram_quantile(0.95, sum by (namespace, sweep, le) (rate(scheduler_sweep_lateness_seconds_bucket{${SEL}}[${RI}])))`, "{{namespace}} / {{sweep}}")], { unit: "s", min: 0, fill: 0 })],
+    ]),
     row("Availability and scrape"),
     ...line(8, [
       [8, stateTimeline("Engine up", "Whether Prometheus could scrape each engine.",
@@ -640,7 +662,7 @@ const recentTotal = (status) => `sum(${ds("scheduler_workflow_recent_runs", "wor
   ];
   emit("dagron-instance.json", {
     uid: "dagron-instance", title: "dagron — instance metrics",
-    description: "Each engine process as a process: CPU, memory, file descriptors, threads, database connections, uptime and scrape health.",
+    description: "Each engine process as a process: CPU, memory, file descriptors, threads, database connections, the shared sweeps, uptime and scrape health.",
     panels,
   });
 }
@@ -704,4 +726,151 @@ const recentTotal = (status) => `sum(${ds("scheduler_workflow_recent_runs", "wor
     panels,
   });
 }
-console.log("wrote 7 dashboards to", outDir);
+// ── 8. dagron-ci ─────────────────────────────────────────────────────────────
+// dagron-ci's own /metrics (crates/dagron-ci/src/metrics.rs), beside the
+// engine's series for what dagron-ci starts: its runs and jobs run in the
+// engine, so their outcomes, durations and logs are the engine's to count.
+{
+  const CI = 'namespace=~"$namespace", instance=~"$ci"';
+  const c = (metric, extra = "") => `${metric}{${CI}${extra ? ", " + extra : ""}}`;
+  const ciInc = (metric, by, extra = "", range = STEP) => `sum${by ? ` by (${by})` : ""} (increase(${c(metric, extra)}[${range}]))`;
+  const ciRange = (metric, extra = "") => ciInc(metric, "", extra, "$__range");
+  const OUT = (pairs) => pairs.map(([name, color]) => fixed(name, color));
+  // Every outcome of each of dagron-ci's counters that says something went
+  // wrong, named as the errors panel shows them.
+  const errors = [
+    ["deliveries refused (signature)", "dagron_ci_webhook_deliveries_total", 'outcome="unauthorized"'],
+    ["deliveries unreadable", "dagron_ci_webhook_deliveries_total", 'outcome="bad_request"'],
+    ["deliveries not configured", "dagron_ci_webhook_deliveries_total", 'outcome="not_configured"'],
+    ["deliveries failed (database)", "dagron_ci_webhook_deliveries_total", 'outcome="error"'],
+    ["events failed", "dagron_ci_events_finished_total", 'outcome="failed"'],
+    ["events retried", "dagron_ci_events_finished_total", 'outcome="retried"'],
+    ["run API refused, failed or not configured", "dagron_ci_api_requests_total", 'outcome=~"unauthorized|forbidden|bad_request|not_found|conflict|unavailable|not_configured|error"'],
+    ["statuses refused", "dagron_ci_commit_statuses_total", 'outcome="refused"'],
+    ["statuses failed or rate limited", "dagron_ci_commit_statuses_total", 'outcome=~"failed|rate_limited"'],
+    ["checkout credentials refused or failed", "dagron_ci_checkout_tokens_total", 'outcome=~"refused|failed"'],
+    ["poll sweeps failed or rate limited", "dagron_ci_poll_sweeps_total", 'outcome=~"failed|rate_limited"'],
+    ["outbox claims failed", "dagron_ci_report_feed_failures_total", ""],
+  ];
+  const scraped = `0 * sum(${c("dagron_ci_build_info")})`;
+  const errorsRange = errors.map(([, m, e]) => `(${ciRange(m, e)} or ${scraped})`).join(" + ");
+  const tasksFinished = (range) => `sum(increase(scheduler_tasks_succeeded_total{${SEL}}[${range}])) + sum(increase(scheduler_tasks_failed_total{${SEL}}[${range}]))`;
+  const panels = [
+    ...line(4, [
+      [3, stat("Deliveries taken", "Webhook deliveries dagron-ci verified and queued as new events in the selected time range, from every forge.",
+        [target(ciRange("dagron_ci_webhook_deliveries_total", 'outcome="accepted"'), "accepted")], { decimals: 0, noValue: "0" })],
+      [3, stat("Events waiting", "Events queued and not yet handled by a worker.",
+        [target(`sum(${c("dagron_ci_events_pending")})`, "pending")], { decimals: 0, steps: [["green", null], ["yellow", 10], ["red", 100]] })],
+      [3, stat("Oldest waiting event", "How long the oldest pending event has waited for a worker; 0 when none waits.",
+        [target(`max(${c("dagron_ci_events_oldest_pending_age_seconds")})`, "age")], { unit: "s", steps: lat(30, 300) })],
+      [3, stat("Runs finished", "Runs the selected engines finalized in the selected time range, succeeded or failed: CI's runs, and any other the engines ran. A cancelled run has no duration and is not counted.",
+        [target(incRange("scheduler_run_duration_seconds_count"), "runs")], { decimals: 0, graphMode: "none" })],
+      [3, stat("Job success", "Jobs (tasks) that succeeded, as a share of the jobs that ended, in the selected time range. A job retried and then passed counts once, as succeeded.",
+        [target(`(sum(increase(scheduler_tasks_succeeded_total{${SEL}}[$__range])) or vector(0)) / (${tasksFinished("$__range")})`, "success")],
+        { unit: "percentunit", decimals: 1, graphMode: "none", noValue: "no finished jobs", steps: [["red", null], ["yellow", 0.8], ["green", 0.95]] })],
+      [3, stat("Run time p95", "95th percentile wall time of the runs finished in the selected time range.",
+        [target(quantile(0.95, "scheduler_run_duration_seconds", "$__range"), "p95")], { unit: "s", graphMode: "none", noValue: "no finished runs", steps: lat(600, 1800) })],
+      [3, stat("Statuses posted", "Commit statuses dagron-ci posted to the forge in the selected time range: one for each job as it is queued, starts and ends.",
+        [target(ciRange("dagron_ci_commit_statuses_total", 'outcome="posted"'), "posted")], { decimals: 0, noValue: "0" })],
+      [3, stat("Errors", "Everything dagron-ci counted as going wrong in the selected time range: the sum of the Errors row below. Nothing, not 0, while the selected dagron-ci is not scraped.",
+        [target(errorsRange, "errors")], { decimals: 0, graphMode: "none", noValue: "dagron-ci not scraped", steps: [["green", null], ["yellow", 1], ["red", 25]] })],
+    ]),
+    row("Runs and jobs"),
+    ...line(8, [
+      [8, timeseries("Runs finished by outcome", "Runs the selected engines finalized in each interval, succeeded or failed. dagron-ci's runs are among them; the run's workflow is the pipeline's name. A cancelled run has no duration and is not counted.",
+        [target(`sum by (status) (increase(scheduler_workflow_run_duration_seconds_count{${SEL}}[${STEP}]))`, "{{status}}")],
+        { decimals: 0, stack: true, bars: true, min: 0, overrides: STATUS_COLORS, legendCalcs: ["sum"] })],
+      [8, timeseries("Jobs finished by outcome", "Jobs (tasks) that ended in each interval: succeeded, failed after their last attempt, and attempts that failed and were retried.",
+        [target(incStep("scheduler_tasks_succeeded_total"), "succeeded"), target(incStep("scheduler_tasks_failed_total"), "failed"), target(incStep("scheduler_tasks_retried_total"), "retried")],
+        { decimals: 0, stack: true, bars: true, min: 0, overrides: [...STATUS_COLORS, fixed("retried", "orange")], legendCalcs: ["sum"] })],
+      [8, barGauge("Runs finished by pipeline", "Runs the selected engines finalized in the selected time range, succeeded or failed, by workflow, which is the pipeline's name for a run dagron-ci started. Cancelled runs are not counted.",
+        [instant(`sort_desc(sum by (workflow) (increase(scheduler_workflow_run_duration_seconds_count{${SEL}}[$__range])) > 0)`, "{{workflow}}")], { color: "continuous-BlPu" })],
+    ]),
+    row("Queue wait and duration"),
+    ...line(8, [
+      [8, timeseries("Run time", "Wall time from a run being created to reaching a terminal state, p50, p95 and p99.", quantiles("scheduler_run_duration_seconds"), { unit: "s", fill: 0 })],
+      [8, timeseries("Job time", "Wall time of each job's attempt in its pod or container, p50, p95 and p99.", quantiles("scheduler_task_duration_seconds"), { unit: "s", fill: 0 })],
+      [8, timeseries("Queue wait", "How long work waits before it starts: an event for a worker of dagron-ci's (the oldest pending event's age), and a ready job for a worker of the engine's (dispatch latency, p50 and p95).",
+        [target(`max(${c("dagron_ci_events_oldest_pending_age_seconds")})`, "oldest pending event"),
+          target(quantile(0.5, "scheduler_dispatch_latency_seconds"), "job dispatch p50"), target(quantile(0.95, "scheduler_dispatch_latency_seconds"), "job dispatch p95")],
+        { unit: "s", fill: 0, min: 0 })],
+    ]),
+    row("Webhook intake"),
+    ...line(8, [
+      [8, timeseries("Deliveries by outcome", "Webhook deliveries in each interval, by forge and outcome: accepted (queued as an event), duplicate (a redelivery), ignored (nothing in it leads to a run), unknown_repo, and the refusals.",
+        [target(`${ciInc("dagron_ci_webhook_deliveries_total", "forge, outcome")} > 0`, "{{forge}} {{outcome}}")],
+        { decimals: 0, stack: true, bars: true, min: 0, legendCalcs: ["sum"], overrides: OUT([["github accepted", "green"], ["github duplicate", "blue"], ["github ignored", "text"], ["github unauthorized", "red"], ["github unknown_repo", "orange"], ["gitlab accepted", "dark-green"]]) })],
+      [8, timeseries("Poll sweeps", "Each repository's poll of its forge, by outcome, and the events those sweeps queued: what a missed webhook is found by.",
+        [target(`${ciInc("dagron_ci_poll_sweeps_total", "outcome")} > 0`, "sweep {{outcome}}"), target(ciInc("dagron_ci_poll_events_total", ""), "events queued by polls")],
+        { decimals: 0, bars: true, min: 0, legendCalcs: ["sum"] })],
+      [8, timeseries("Run API requests", "Runs asked for through dagron-ci's own door (POST /ci/v1/runs), by outcome.",
+        [target(`${ciInc("dagron_ci_api_requests_total", "outcome")} > 0`, "{{outcome}}")],
+        { decimals: 0, stack: true, bars: true, min: 0, legendCalcs: ["sum"], overrides: OUT([["accepted", "green"], ["replayed", "blue"], ["bad_request", "orange"], ["unauthorized", "red"], ["forbidden", "purple"]]) })],
+    ]),
+    row("Events and dispatch"),
+    ...line(8, [
+      [8, timeseries("Events handled by outcome", "Events dagron-ci's workers finished in each interval: done (runs submitted), skipped (nothing to run), failed, retried later, and waited (a concurrency key full or the forge's rate limit spent, with no attempt spent).",
+        [target(`${ciInc("dagron_ci_events_finished_total", "outcome")} > 0`, "{{outcome}}")],
+        { decimals: 0, stack: true, bars: true, min: 0, legendCalcs: ["sum"], overrides: OUT([["done", "green"], ["skipped", "text"], ["failed", "red"], ["retried", "orange"], ["waited", "yellow"]]) })],
+      [8, timeseries("Event backlog", "Events queued and not yet handled, and the workers this replica runs to handle them.",
+        [target(`sum(${c("dagron_ci_events_pending")})`, "events pending"), target(`sum(${c("dagron_ci_event_workers")})`, "event workers")],
+        { decimals: 0, min: 0, fill: 0, overrides: [{ matcher: { id: "byName", options: "event workers" }, properties: [{ id: "custom.lineStyle", value: { fill: "dash", dash: [10, 10] } }] }] })],
+      [8, timeseries("Checkout credentials", "Each job's request for a credential to check its commit out, by outcome: minted (a token of the App's for the repository), anonymous (none needed), refused, failed and revoked.",
+        [target(`${ciInc("dagron_ci_checkout_tokens_total", "outcome")} > 0`, "{{outcome}}")],
+        { decimals: 0, stack: true, bars: true, min: 0, legendCalcs: ["sum"], overrides: OUT([["minted", "green"], ["anonymous", "blue"], ["refused", "red"], ["failed", "orange"], ["revoked", "purple"]]) })],
+    ]),
+    ...line(8, [
+      [12, timeseries("Jobs dispatched", "Jobs the selected engines handed to a worker each second, and the ready jobs waiting for one.",
+        [target(rate("scheduler_tasks_dispatched_total"), "dispatched/s"), target(`sum(${ds("scheduler_queue_depth", "")})`, "ready, waiting")],
+        { unit: "short", fill: 0, min: 0, overrides: [{ matcher: { id: "byName", options: "ready, waiting" }, properties: [{ id: "custom.axisPlacement", value: "right" }, { id: "decimals", value: 0 }] }] })],
+      [12, timeseries("Fleet runners", "Fleet mode: GitHub Actions jobs that asked for one of the fleet's labels and wait for a runner, and the runners dagron-ci has out, by state (wanted, launched and waiting for its job, busy). Exported only where a fleet is configured.",
+        [target(`sum by (label) (${c("dagron_ci_fleet_jobs_waiting")})`, "{{label}} jobs waiting"), target(`sum by (label, state) (${c("dagron_ci_fleet_runners")})`, "{{label}} runners {{state}}")],
+        { decimals: 0, min: 0, softMax: 2, noValue: "fleet mode is off", legendCalcs: ["lastNotNull", "max"] })],
+    ]),
+    row("Reporter and check updates"),
+    ...line(8, [
+      [8, timeseries("Commit statuses by outcome", "Statuses dagron-ci meant to post in each interval: posted, refused (not retried), failed and rate_limited (both retried).",
+        [target(`${ciInc("dagron_ci_commit_statuses_total", "outcome")} > 0`, "{{outcome}}")],
+        { decimals: 0, stack: true, bars: true, min: 0, legendCalcs: ["sum"], overrides: OUT([["posted", "green"], ["refused", "red"], ["failed", "orange"], ["rate_limited", "yellow"]]) })],
+      [8, timeseries("What the reporter is told and writes", "Changes of runs the reporter was told of through its cells' outboxes, and the looks it wrote back, each a run's record, in batches of one statement.",
+        [target(ciInc("dagron_ci_report_notices_total", ""), "changes told"), target(ciInc("dagron_ci_report_looks_written_total", ""), "looks written"), target(ciInc("dagron_ci_report_batches_total", ""), "batches written")],
+        { decimals: 0, min: 0, fill: 0, points: true, perInterval: true, legendCalcs: ["sum"] })],
+      [8, timeseries("Reporter's write queue", "Looks waiting to be written to the database, and how long the oldest look of the last batch waited.",
+        [target(`sum(${c("dagron_ci_report_writes_waiting")})`, "looks waiting"), target(`max(${c("dagron_ci_report_write_oldest_wait_seconds")})`, "oldest wait")],
+        { decimals: 0, min: 0, fill: 0, overrides: [{ matcher: { id: "byName", options: "oldest wait" }, properties: [{ id: "unit", value: "s" }, { id: "decimals", value: 2 }, { id: "custom.axisPlacement", value: "right" }] }] })],
+    ]),
+    ...line(7, [
+      [24, timeseries("Runs re-opened", "Runs whose record was over and was opened again because the run was seen running again, by what looked: a rerun through dagron-ci, a checkout credential asked for it, a sweep of a cell's running runs, or its cell's outbox.",
+        [target(ciInc("dagron_ci_runs_reopened_total", "by"), "{{by}}")],
+        { decimals: 0, stack: true, bars: true, min: 0, legendCalcs: ["sum"], legendPlacement: "right" })],
+    ]),
+    row("Logs and records"),
+    ...line(8, [
+      [8, timeseries("Job logs kept whole and capped", "Attempts whose log reached the engine's cap (DAGRON_LOG_TASK_CAP_BYTES), and the bytes left out of their middles.",
+        [target(incStep("scheduler_task_logs_capped_total"), "logs capped"), target(incStep("scheduler_task_log_bytes_omitted_total"), "bytes left out")],
+        { decimals: 0, min: 0, bars: true, legendCalcs: ["sum"], overrides: [{ matcher: { id: "byName", options: "bytes left out" }, properties: [{ id: "unit", value: "bytes" }, { id: "custom.axisPlacement", value: "right" }] }] })],
+      [8, timeseries("Log store", "The engine's log store (DAGRON_LOG_STORE): the logs its GC took out in each interval, once their runs were gone, and the tasks it is still to look at, or whose last removal failed.",
+        [target(incStep("scheduler_log_store_removed_objects_total"), "objects removed"), target(`max(scheduler_log_sweeps_waiting{${SEL}})`, "to sweep"), target(`max(scheduler_log_sweeps_failing{${SEL}})`, "failing")],
+        { decimals: 0, min: 0, bars: true, legendCalcs: ["lastNotNull", "sum"] })],
+      [8, timeseries("dagron-ci's records", "The oldest event or delivery dagron-ci keeps in its database, and the segments of records it wrote to its object store (CI_OBJECT_STORE_URL) past CI_RECORD_DAYS.",
+        [target(`max(${c("dagron_ci_records_oldest_age_seconds")})`, "oldest record"), target(`sum(${c("dagron_ci_segments_written_total")})`, "segments written")],
+        { min: 0, fill: 0, overrides: [{ matcher: { id: "byName", options: "oldest record" }, properties: [{ id: "unit", value: "s" }] }, { matcher: { id: "byName", options: "segments written" }, properties: [{ id: "decimals", value: 0 }, { id: "custom.axisPlacement", value: "right" }] }] })],
+    ]),
+    row("Errors"),
+    ...line(9, [
+      [12, timeseries("Errors by kind", "What went wrong in each interval, from each of dagron-ci's counters.",
+        errors.map(([name, m, e]) => target(`${ciInc(m, "", e)} > 0`, name)),
+        { decimals: 0, stack: true, bars: true, min: 0, legendCalcs: ["sum"] })],
+      [12, barGauge("Errors in the time range", "Each kind of error dagron-ci counted in the selected time range, zero included while the selected dagron-ci is scraped.",
+        errors.map(([name, m, e]) => instant(`${ciRange(m, e)} or ${scraped}`, name)), { color: "continuous-GrYlRd" })],
+    ]),
+  ];
+  emit("dagron-ci.json", {
+    uid: "dagron-ci", title: "dagron — CI",
+    description: "dagron-ci from its own /metrics, beside the engine's series for the runs it starts: webhooks taken, events handled, runs and jobs by outcome, queue wait and run time, checkouts, the reporter and its statuses, logs and records, and errors.",
+    panels, time: "now-1h",
+    extraVars: [queryVar("ci", "dagron-ci", 'label_values(dagron_ci_build_info{namespace=~"$namespace"}, instance)')],
+  });
+}
+
+console.log("wrote 8 dashboards to", outDir);

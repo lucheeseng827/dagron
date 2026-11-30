@@ -1,0 +1,27 @@
+# Orders: an export with padded values, mixed-case emails, thousands
+# separators, impossible dates and duplicate ids, cleaned into one row per order.
+# The recipe is the whole pipeline; etl-library supplies the image and wiring.
+name: orders-clean
+use: [etl-library]
+
+parameters:
+  input:  /data/samples/orders_clean/input.csv
+  output: /data/out/orders_clean.csv
+
+tasks:
+  - name: clean
+    template: csv-clean
+    arguments:
+      input:  "{{ input }}"
+      output: "{{ output }}"
+      recipe: |
+        version: 1
+        steps:
+          - rename:    { Email: email }
+          - select:    [id, email, full_name, amount, country, signup_date, status]
+          - transform: { "*": trim, email: lower, country: upper }
+          - replace:   { column: amount, find: ",", with: "" }
+          - filter:    { id: not_null, email: "*@*.*" }
+          - cast:      { id: int, amount: decimal(2), signup_date: date }
+          - filter:    { amount: ">= 0", status: "!= deleted" }
+          - dedupe:    [id]

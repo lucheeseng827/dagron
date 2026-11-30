@@ -1,0 +1,2 @@
+# What the laptop stack writes (make etl-up mounts this directory at /data).
+out/

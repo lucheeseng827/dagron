@@ -3,14 +3,28 @@
 //! Invoked as a task `command`. Reads the statement from `SQL_STATEMENT` (or
 //! `SQL_STATEMENT_FILE`), runs it against `SQL_ENGINE`, and honours the output
 //! contract in [`dagron_step_sql`]: nothing to stdout in `exec`, one bounded
-//! value in `scalar`, NDJSON into `$DAGRON_ARTIFACTS` in `rows`.
+//! value in `scalar`, NDJSON into `$DAGRON_ARTIFACTS` in `rows`, a file at
+//! `SQL_OUTPUT` in `export`.
+//!
+//! As a `step: sql-export` task it is configured by its `with:` instead
+//! (`DAGRON_STEP_WITH`, JSON, which dagron fills): an export, its `engine`,
+//! `dsn` (which names the user), `query` and `output` read by
+//! [`dagron_extract::sql`], the
+//! rules dagron checks the `with:` by when the workflow is saved. The variables that would say the same are refused beside
+//! it; the password is still `SQL_PASSWORD`, from a secret.
 //!
 //! `dagron-step-sql parity` is the other command: it compares one relation's rows
 //! on two stores (see `parity_driver`).
+//!
+//! Stopped by SIGTERM, which is how dagron cancels a run, either command cancels
+//! the statement it is waiting on and exits `128 + signal` (see `stop`).
 
 mod api_driver;
 mod duckdb_driver;
+#[cfg(feature = "export")]
+mod export;
 mod parity_driver;
+mod stop;
 
 use anyhow::{bail, Context, Result};
 use dagron_step_sql::{
@@ -23,26 +37,84 @@ use dagron_step_sql::{
 use dagron_step_sql::ndjson_line;
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() {
     // `--version` first: for it nothing is read and nothing is started.
     if dagron_logging::version_requested("dagron-step-sql") {
-        return Ok(());
+        return;
     }
-    dagron_logging::init("dagron-step-sql");
+    dagron_logging::init_step("dagron-step-sql");
+    stop::install();
+    // What an exported Parquet file says wrote it.
+    #[cfg(feature = "export")]
+    dagron_files::formats::set_created_by(dagron_logging::version_line("dagron-step-sql"));
 
     // `dagron-step-sql parity`: the same transports, two stores, one verdict.
-    if std::env::args().nth(1).as_deref() == Some("parity") {
-        return parity_driver::main().await;
+    let result = if std::env::args().nth(1).as_deref() == Some("parity") {
+        parity_driver::main().await
+    } else {
+        step().await
+    };
+    if let Err(e) = result {
+        // As `main() -> Result` would print it, with the stop's own exit status.
+        eprintln!("Error: {e:?}");
+        std::process::exit(e.downcast_ref::<stop::Stopped>().map_or(1, |s| s.signal.exit_code()));
+    }
+}
+
+/// A `step: sql-export` task's `with:`: the variables it says, and where the
+/// rows land.
+struct StepWith {
+    vars: Vec<(&'static str, String)>,
+    // Read by the export, which a build without the `export` feature refuses
+    // (an export is all a `with:` asks for).
+    #[cfg_attr(not(feature = "export"), allow(dead_code))]
+    output: serde_json::Value,
+}
+
+impl StepWith {
+    /// `DAGRON_STEP_WITH`, when the task is a step task: read by the rules
+    /// dagron checked it by, with the variables that would say the same
+    /// refused beside it.
+    fn from_env() -> Result<Option<StepWith>> {
+        let Some(raw) = std::env::var("DAGRON_STEP_WITH").ok().filter(|v| !v.trim().is_empty()) else {
+            return Ok(None);
+        };
+        if let Some(k) = dagron_extract::sql::ENV.iter().find(|k| std::env::var_os(k).is_some()) {
+            bail!("DAGRON_STEP_WITH and {k} are both set: a step task is configured by its `with:` alone");
+        }
+        let with: serde_json::Value =
+            serde_json::from_str(&raw).context("DAGRON_STEP_WITH is not JSON")?;
+        let Some(map) = with.as_object() else {
+            bail!("DAGRON_STEP_WITH is a mapping ({})", dagron_extract::sql::KEYS.join(", "));
+        };
+        let vars = dagron_extract::sql::vars(map).map_err(anyhow::Error::msg)?;
+        let output = map.get("output").cloned().unwrap_or(serde_json::Value::Null);
+        Ok(Some(StepWith { vars, output }))
     }
 
-    let settings = Settings::from_env("SQL_", |k| std::env::var(k).ok())?;
-    let mode = Mode::parse(std::env::var("SQL_MODE").ok().as_deref())?;
+    /// A variable as `with:` says it, or as the environment does where `with:`
+    /// has nothing to say (`SQL_PASSWORD`).
+    fn var(&self, k: &str) -> Option<String> {
+        if dagron_extract::sql::ENV.contains(&k) {
+            return self.vars.iter().find(|(name, _)| *name == k).map(|(_, v)| v.clone());
+        }
+        std::env::var(k).ok()
+    }
+}
 
-    let statement = match std::env::var("SQL_STATEMENT_FILE").ok().filter(|s| !s.trim().is_empty())
-    {
+/// One statement, run as a task.
+async fn step() -> Result<()> {
+    let with = StepWith::from_env()?;
+    let get = |k: &str| match &with {
+        Some(w) => w.var(k),
+        None => std::env::var(k).ok(),
+    };
+    let settings = Settings::from_env("SQL_", get)?;
+    let mode = Mode::parse(get("SQL_MODE").as_deref())?;
+
+    let statement = match get("SQL_STATEMENT_FILE").filter(|s| !s.trim().is_empty()) {
         Some(f) => std::fs::read_to_string(&f).with_context(|| format!("reading {f}"))?,
-        None => std::env::var("SQL_STATEMENT")
-            .ok()
+        None => get("SQL_STATEMENT")
             .filter(|s| !s.trim().is_empty())
             .context("SQL_STATEMENT (or SQL_STATEMENT_FILE) is required")?,
     };
@@ -57,6 +129,24 @@ async fn main() -> Result<()> {
     } else {
         None
     };
+
+    // `export` lands a query's rows in a file or an object: its own path, with
+    // its output resolved before anything runs, as the artifact path is below.
+    if mode == Mode::Export {
+        #[cfg(feature = "export")]
+        {
+            let target = match &with {
+                Some(w) => export::Target::from_with(&w.output)?,
+                None => export::Target::from_env(get)?,
+            };
+            return export::run(&settings, &statement, target).await;
+        }
+        #[cfg(not(feature = "export"))]
+        bail!(
+            "SQL_MODE=export: this build writes no files (build with the `export` feature, as \
+             the image is)"
+        );
+    }
 
     let budget = Budget::new(
         env_u64("SQL_MAX_ROWS", DEFAULT_MAX_ROWS)?,
@@ -88,8 +178,16 @@ pub(crate) async fn run(
     budget: Budget,
 ) -> Result<()> {
     debug_assert_eq!(sink.is_some(), mode == Mode::Rows, "a sink exactly when rows are kept");
+    if mode == Mode::Export {
+        bail!("SQL_MODE=export runs on its own path, not as a statement's result");
+    }
     let engine = settings.engine;
-    match engine.transport() {
+    // A stop that came before anything ran: start nothing, rather than a statement
+    // only to cancel it.
+    if let Some(signal) = stop::stopping() {
+        return Err(stop::stopped(signal, "nothing had been sent to the store"));
+    }
+    let done = match engine.transport() {
         Transport::Http if mode == Mode::Script => bail!(
             "SQL_MODE=script needs a wire transport: {engine:?} is reached over HTTP, which runs \
              one statement per request. Run each statement as its own task instead — sending \
@@ -99,6 +197,19 @@ pub(crate) async fn run(
         Transport::MySql | Transport::Postgres => run_wire(settings, statement, mode, sink, budget).await,
         Transport::Api(api) => api_driver::run(api, settings, statement, mode, sink, budget).await,
         Transport::DuckDb => duckdb_driver::run(settings, statement, mode).await,
+    };
+    // The stop sends its cancels before it wakes the transports, so a cancelled
+    // statement can fail first, with the store's own word for it ("canceling
+    // statement due to user request"). A failure while stopping is the stop's.
+    match done {
+        Err(e) if e.downcast_ref::<stop::Stopped>().is_none() => match stop::stopping() {
+            Some(signal) => Err(stop::stopped(
+                signal,
+                format!("a cancel was sent for its statement, which then ended: {e:#}"),
+            )),
+            None => Err(e),
+        },
+        done => done,
     }
 }
 
@@ -127,13 +238,103 @@ async fn run_http(
     statement: &str,
     mode: Mode,
     sink: Option<&mut RowSink>,
-    mut budget: Budget,
+    budget: Budget,
 ) -> Result<()> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(settings.timeout_secs))
         .build()
         .context("building the HTTP client")?;
 
+    // The query is named, so a stop can kill it by name: ClickHouse runs it to the
+    // end otherwise, whether or not anyone is still reading. A name is unique, so
+    // the kill can only ever reach this step's own query. The DSN's own
+    // `query_id`, if it sets one, is kept and used.
+    let given = reqwest::Url::parse(&settings.dsn)
+        .ok()
+        .and_then(|u| u.query_pairs().find(|(k, _)| k == "query_id").map(|(_, v)| v.into_owned()));
+    let query_id = given.clone().unwrap_or_else(stop::unique_name);
+    let kill = kill_query(&client, settings, &query_id);
+    let _on_stop = match stop::on_stop(move || kill.send_logged()).await {
+        Ok(guard) => guard,
+        Err(signal) => return Err(stop::stopped(signal, format!("KILL QUERY was sent for query {query_id}"))),
+    };
+    let named = if given.is_some() { None } else { Some(query_id.as_str()) };
+    tokio::select! {
+        done = http_statement(&client, settings, statement, mode, sink, budget, named) => done,
+        signal = stop::requested() => Err(stop::stopped(signal, format!("KILL QUERY was sent for query {query_id}"))),
+    }
+}
+
+/// `KILL QUERY` for one query id, as the stop sends it: with the step's own
+/// credentials, to the DSN the query went to, less any `query_id` it sets.
+fn kill_query(client: &reqwest::Client, settings: &Settings, query_id: &str) -> KillQuery {
+    // A ClickHouse string literal: backslash and quote escaped. The step's own
+    // names need neither; a `query_id` from the DSN might.
+    let literal = query_id.replace('\\', "\\\\").replace('\'', "\\'");
+    let mut req = client
+        .post(without_query_id(&settings.dsn))
+        .timeout(stop::CANCEL_BOUND)
+        .body(format!("KILL QUERY WHERE query_id = '{literal}'"));
+    if let Some(user) = &settings.user {
+        req = req.header("X-ClickHouse-User", user);
+    }
+    if let Some(pw) = &settings.password {
+        req = req.header("X-ClickHouse-Key", pw);
+    }
+    KillQuery { req, query_id: query_id.to_string() }
+}
+
+/// `dsn` without its `query_id` parameter, the others kept. A kill sent with the DSN's
+/// `query_id` would carry the id of the query it is killing, and ClickHouse refuses a
+/// new query under the id of one still running, so the query would run on.
+fn without_query_id(dsn: &str) -> String {
+    let Ok(mut url) = reqwest::Url::parse(dsn) else { return dsn.to_string() };
+    if !url.query_pairs().any(|(k, _)| k == "query_id") {
+        return dsn.to_string();
+    }
+    let kept: Vec<(String, String)> =
+        url.query_pairs().filter(|(k, _)| k != "query_id").map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+    url.set_query(None);
+    if !kept.is_empty() {
+        url.query_pairs_mut().extend_pairs(kept);
+    }
+    url.to_string()
+}
+
+struct KillQuery {
+    req: reqwest::RequestBuilder,
+    query_id: String,
+}
+
+impl KillQuery {
+    async fn send_logged(self) {
+        match self.req.send().await {
+            Ok(resp) if resp.status().is_success() => tracing::warn!(query_id = %self.query_id, "killed the query"),
+            Ok(resp) => tracing::warn!(
+                query_id = %self.query_id,
+                status = resp.status().as_u16(),
+                "KILL QUERY was refused, so the query may still be running"
+            ),
+            Err(e) => tracing::warn!(
+                query_id = %self.query_id,
+                error = %e,
+                "KILL QUERY did not get through, so the query may still be running"
+            ),
+        }
+    }
+}
+
+/// The statement itself, over HTTP. `query_id` names it on the URL, unless the
+/// DSN already does.
+async fn http_statement(
+    client: &reqwest::Client,
+    settings: &Settings,
+    statement: &str,
+    mode: Mode,
+    sink: Option<&mut RowSink>,
+    mut budget: Budget,
+    query_id: Option<&str>,
+) -> Result<()> {
     // ClickHouse answers JSONEachRow natively, which is NDJSON — so `rows` mode
     // is a copy rather than a re-encode, and the budget is applied line by line
     // as each line arrives off `bytes_stream()`. Nothing here holds the whole
@@ -146,6 +347,9 @@ async fn run_http(
     };
 
     let mut req = client.post(&settings.dsn).body(body);
+    if let Some(id) = query_id {
+        req = req.query(&[("query_id", id)]);
+    }
     if let Some(user) = &settings.user {
         req = req.header("X-ClickHouse-User", user);
     }
@@ -164,6 +368,7 @@ async fn run_http(
 
     match mode {
         Mode::Script => unreachable!("refused before any request is sent: see `main`"),
+        Mode::Export => unreachable!("export runs on its own path (export.rs)"),
         Mode::Exec => {
             // Not read at all. `exec` keeps nothing, and a successful INSERT or
             // DDL body is not part of this step's contract — so dropping the
@@ -496,27 +701,175 @@ async fn run_wire(
     statement: &str,
     mode: Mode,
     sink: Option<&mut RowSink>,
-    mut budget: Budget,
+    budget: Budget,
 ) -> Result<()> {
-    use futures_util::stream::TryStreamExt;
-    use sqlx::Row;
+    use sqlx::ConnectOptions;
 
     let engine = settings.engine;
     // The password is applied to the DSN here rather than being carried in it,
     // which is the whole point of the PASSWORD variable: the value is masked by
     // name everywhere it might be printed, and the DSN never holds it.
-    let dsn = match &settings.password {
-        Some(pw) => splice_password(&settings.dsn, pw, &settings.var("PASSWORD"))?,
-        None => settings.dsn.clone(),
-    };
+    let with_password = |dsn: &str| connectable(dsn, settings.password.as_deref(), &settings.var("PASSWORD"));
+    let (tagged, tag) = tag_connection(&settings.dsn, engine);
+    let dsn = with_password(&tagged)?;
 
     // One connection, one statement, no pool: a step process runs exactly one
     // query and then exits. The connection outlives the row stream borrowing it,
     // which is why it is bound here rather than inside a block.
     sqlx::any::install_default_drivers();
-    let mut conn = <sqlx::AnyConnection as sqlx::Connection>::connect(&dsn)
+    // sqlx warns of a statement that took a second or more, and a warning is
+    // what a step logs by default (`init_step`). The Docker and Kubernetes
+    // executors keep a task's stderr in its output, so a slow `scalar` would
+    // put that line beside its value, where a `when:` reads both: a slow
+    // statement is said at `info` here, with the step's other progress.
+    let options = dsn
+        .parse::<sqlx::any::AnyConnectOptions>()
+        .with_context(|| format!("connecting to {engine:?}"))?
+        .log_slow_statements(log::LevelFilter::Info, std::time::Duration::from_secs(1));
+    let mut conn = <sqlx::AnyConnection as sqlx::Connection>::connect_with(&options)
         .await
         .with_context(|| format!("connecting to {engine:?}"))?;
+
+    // A stop cancels the statement from a second connection, where that can be
+    // done without any risk of reaching another client's: see `wire_cancel`.
+    let mut cancels = false;
+    let mut _on_stop = None;
+    if let Some(cancel) = wire_cancel(&mut conn, engine, tag).await {
+        let untagged = with_password(&settings.dsn)?;
+        match stop::on_stop(move || send_wire_cancel(untagged, cancel)).await {
+            Ok(guard) => (cancels, _on_stop) = (true, Some(guard)),
+            Err(signal) => return Err(stop::stopped(signal, "a cancel was sent for its statement")),
+        }
+    }
+    tokio::select! {
+        done = wire_statement(conn, statement, mode, sink, budget) => done,
+        signal = stop::requested() => Err(stop::stopped(signal, if cancels {
+            "a cancel was sent for its statement".to_string()
+        } else {
+            format!("its statement could not be cancelled, and may still be running on {engine:?}: {}", why_no_cancel(engine))
+        })),
+    }
+}
+
+/// Name a Postgres connection for this step alone, `application_name` =
+/// `dagron-step-sql/<pid>-<nanos>-<n>`, unless the DSN names it already.
+///
+/// The name is how a stop finds this step's statement from a second connection.
+/// A backend pid would not do: behind a transaction-pooling proxy (PgBouncer, a
+/// hosted pooler) consecutive statements can run on different backends, and the
+/// pid read before the statement can belong to another client's query by the
+/// time it is cancelled. The proxy sets each client's `application_name` on the
+/// backend serving it, so the name follows the statement wherever it runs.
+#[cfg(any(feature = "mysql", feature = "postgres"))]
+fn tag_connection(dsn: &str, engine: dagron_step_sql::Engine) -> (String, Option<String>) {
+    if engine != dagron_step_sql::Engine::Postgres {
+        return (dsn.to_string(), None);
+    }
+    // A socket's `user@/db` is no URL to the parser: its user goes in the
+    // query first, or the connection would go untagged and uncancellable.
+    let dsn = &socket_user_in_query(dsn).unwrap_or_else(|| dsn.to_string());
+    let Ok(mut url) = reqwest::Url::parse(dsn) else { return (dsn.to_string(), None) };
+    if url.query_pairs().any(|(k, _)| k == "application_name") {
+        return (dsn.to_string(), None);
+    }
+    let name = stop::unique_name();
+    url.query_pairs_mut().append_pair("application_name", &name);
+    (url.to_string(), Some(name))
+}
+
+/// The statement that cancels a Postgres connection's query from another
+/// connection, by the `application_name` [`tag_connection`] gave it.
+#[cfg(any(feature = "mysql", feature = "postgres"))]
+fn postgres_cancel(tag: Option<String>) -> Option<String> {
+    // The name is the step's own (letters, digits, `/` and `-`), so it is
+    // safe as a literal.
+    tag.map(|name| {
+        format!(
+            "SELECT pg_cancel_backend(pid) FROM pg_stat_activity \
+             WHERE application_name = '{name}' AND pid <> pg_backend_pid()"
+        )
+    })
+}
+
+/// The statement a stop sends, on a second connection, to cancel this one's.
+///
+/// * **Postgres**: every backend carrying this step's name (`tag_connection`).
+/// * **Redshift**: the backend's pid, read now. Its `pg_stat_activity` has no
+///   `application_name` to find it by, and a pooler in front of Redshift is rare.
+/// * **MySQL, StarRocks, Doris**: none. A connection id is a pid's twin, with the
+///   same hazard behind a multiplexing proxy (ProxySQL), and no proxy-proof name
+///   to use instead.
+#[cfg(any(feature = "mysql", feature = "postgres"))]
+async fn wire_cancel(
+    conn: &mut sqlx::AnyConnection,
+    engine: dagron_step_sql::Engine,
+    tag: Option<String>,
+) -> Option<String> {
+    use dagron_step_sql::Engine;
+    match engine {
+        Engine::Postgres => postgres_cancel(tag),
+        Engine::Redshift => match sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(conn).await {
+            Ok(pid) => Some(format!("SELECT pg_cancel_backend({pid})")),
+            Err(e) => {
+                tracing::warn!(error = %e, "could not read the backend's pid, so a stop cannot cancel the statement");
+                None
+            }
+        },
+        _ => None,
+    }
+}
+
+/// Why a stopped statement on `engine` was left running.
+#[cfg(any(feature = "mysql", feature = "postgres"))]
+fn why_no_cancel(engine: dagron_step_sql::Engine) -> &'static str {
+    match engine.transport() {
+        Transport::Postgres => {
+            "the DSN sets its own application_name, which this step cannot tell from another \
+             client's, so it does not cancel by it"
+        }
+        _ => {
+            "a MySQL-protocol connection id can name another client's session behind a proxy, so \
+             this step does not cancel by it"
+        }
+    }
+}
+
+/// Send `cancel` on a connection of its own.
+///
+/// On a thread and a runtime of its own. The stop sends its cancels from a
+/// spawned task, so they must be `Send`, and a future holding a sqlx executor
+/// cannot be shown to be (the compiler's "`Executor` is not general enough").
+/// `block_on` asks no such thing of it.
+#[cfg(any(feature = "mysql", feature = "postgres"))]
+async fn send_wire_cancel(dsn: String, cancel: String) {
+    let sent = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+        rt.block_on(async {
+            let mut conn = <sqlx::AnyConnection as sqlx::Connection>::connect(&dsn).await?;
+            sqlx::raw_sql(&cancel).execute(&mut conn).await?;
+            <sqlx::AnyConnection as sqlx::Connection>::close(conn).await
+        })
+        .map_err(|e: sqlx::Error| e.to_string())
+    })
+    .await;
+    match sent {
+        Ok(Ok(())) => tracing::warn!("cancelled the statement"),
+        Ok(Err(e)) => tracing::warn!(error = %e, "the cancel did not get through, so the statement may still be running"),
+        Err(e) => tracing::warn!(error = %e, "the cancel did not run, so the statement may still be running"),
+    }
+}
+
+/// The statement itself, on its connection.
+#[cfg(any(feature = "mysql", feature = "postgres"))]
+async fn wire_statement(
+    mut conn: sqlx::AnyConnection,
+    statement: &str,
+    mode: Mode,
+    sink: Option<&mut RowSink>,
+    mut budget: Budget,
+) -> Result<()> {
+    use futures_util::stream::TryStreamExt;
+    use sqlx::Row;
 
     if mode == Mode::Exec {
         let done =
@@ -540,6 +893,7 @@ async fn run_wire(
 
     match mode {
         Mode::Exec | Mode::Script => unreachable!("handled above"),
+        Mode::Export => unreachable!("export runs on its own path (export.rs)"),
         Mode::Scalar => {
             // Two rows at most, then the stream is dropped — the driver never
             // decodes the rest of a result the gate was never going to look at,
@@ -607,9 +961,112 @@ fn to_obj(row: &sqlx::any::AnyRow) -> serde_json::Map<String, serde_json::Value>
     o
 }
 
-/// Put the password into the DSN's userinfo just before connecting.
+/// A Postgres DSN for a Unix socket names no host (`postgresql://etl@/shop?host=
+/// /var/run/postgresql`, as libpq writes it), and a URL parser takes no user or
+/// password without one. sqlx reads both from the query as well, so there they
+/// go: `postgresql:///shop?host=…&user=etl`. `None` for any other DSN.
+#[cfg(any(feature = "mysql", feature = "postgres"))]
+fn socket_user_in_query(dsn: &str) -> Option<String> {
+    let (scheme, rest) = dsn.split_once("://")?;
+    if !matches!(scheme, "postgres" | "postgresql") {
+        return None;
+    }
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (user, host) = rest[..end].rsplit_once('@')?;
+    if !host.is_empty() || user.is_empty() {
+        return None;
+    }
+    Some(with_query_pair(&format!("{scheme}://{}", &rest[end..]), "user", user))
+}
+
+/// Whether a Postgres DSN names no host (a Unix socket, `postgresql:///shop`).
+#[cfg(any(feature = "mysql", feature = "postgres"))]
+fn names_no_host(dsn: &str) -> bool {
+    match dsn.split_once("://") {
+        Some(("postgres" | "postgresql", rest)) => {
+            let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            rest[..end].rsplit_once('@').map_or(&rest[..end], |(_, h)| h).split(':').next() == Some("")
+        }
+        _ => false,
+    }
+}
+
+/// `dsn` with `key=value` added to its query, the value encoded for a query
+/// (every byte but the unreserved ones, so `&`, `=`, `+` and `#` stay in it). A
+/// `%XX` already in the value is kept, as a userinfo's percent-encoding is.
+#[cfg(any(feature = "mysql", feature = "postgres"))]
+fn with_query_pair(dsn: &str, key: &str, value: &str) -> String {
+    let mut enc = String::new();
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let escape = b == b'%' && bytes.len() > i + 2 && bytes[i + 1].is_ascii_hexdigit() && bytes[i + 2].is_ascii_hexdigit();
+        if escape {
+            enc.push_str(&value[i..i + 3]);
+            i += 3;
+            continue;
+        }
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            enc.push(b as char);
+        } else {
+            enc.push_str(&format!("%{b:02X}"));
+        }
+        i += 1;
+    }
+    let (base, fragment) = dsn.split_once('#').map_or((dsn, None), |(b, f)| (b, Some(f)));
+    let sep = match base.split_once('?') {
+        Some((_, q)) if !q.is_empty() && !q.ends_with('&') => "&",
+        Some(_) => "",
+        None => "?",
+    };
+    let mut out = format!("{base}{sep}{key}={enc}");
+    if let Some(f) = fragment {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
+}
+
+/// The DSN to connect with: a Postgres socket's user moved into the query (the
+/// URL parser takes no user without a host), with or without a password, then
+/// the password spliced in where there is one. Every connection the step makes,
+/// a stop's cancel included, is made with what this returns.
+#[cfg(any(feature = "mysql", feature = "postgres"))]
+fn connectable(dsn: &str, password: Option<&str>, password_var: &str) -> Result<String> {
+    match password {
+        Some(pw) => splice_password(dsn, pw, password_var),
+        None => Ok(socket_user_in_query(dsn).unwrap_or_else(|| dsn.to_string())),
+    }
+}
+
+/// Put the password into the DSN just before connecting: into its userinfo, or,
+/// for a Postgres socket (which names no host, so has no userinfo a URL parser
+/// takes), into its query beside the user.
 #[cfg(any(feature = "mysql", feature = "postgres"))]
 fn splice_password(dsn: &str, pw: &str, password_var: &str) -> Result<String> {
+    let socket = socket_user_in_query(dsn);
+    let dsn = socket.as_deref().unwrap_or(dsn);
+    if names_no_host(dsn) {
+        // `postgresql://:5432/db`: a port is for a host, so this is a host
+        // left out, not a socket.
+        let authority = dsn.split_once("://").map_or("", |(_, r)| &r[..r.find(['/', '?', '#']).unwrap_or(r.len())]);
+        if authority.rsplit_once('@').map_or(authority, |(_, h)| h).starts_with(':') {
+            bail!("the DSN names a port but no host: write scheme://user@host:port/db");
+        }
+        let query = dsn.split_once('?').map_or("", |(_, q)| q.split('#').next().unwrap_or(""));
+        if !query.split('&').any(|kv| kv.split('=').next() == Some("user")) {
+            bail!(
+                "the DSN names no user, so there is nowhere to apply {password_var}. For a Unix \
+                 socket write postgresql://user@/db?host=/var/run/postgresql (or user=… in the \
+                 query) and keep the password in {password_var}."
+            );
+        }
+        // Encoded as a userinfo's would be, `%` included: a raw `%73` would
+        // otherwise decode, and the wrong password be sent.
+        let raw: String = pw.chars().map(|c| if c == '%' { "%25".to_string() } else { c.to_string() }).collect();
+        return Ok(with_query_pair(dsn, "password", &raw));
+    }
     let (scheme, rest) = dsn
         .split_once("://")
         .context("SQL_DSN must look like scheme://[user@]host[:port]/db")?;
@@ -664,6 +1121,67 @@ async fn run_wire(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Postgres Unix socket, as libpq writes it: no host, so the user (and
+    /// the password, spliced) go in the query, which the driver reads.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn a_socket_dsn_takes_its_user_and_password_in_the_query() {
+        let sock = "postgresql://etl@/shop?host=/var/run/postgresql";
+        assert_eq!(socket_user_in_query(sock).unwrap(), "postgresql:///shop?host=/var/run/postgresql&user=etl");
+        assert_eq!(socket_user_in_query("postgresql://etl@/shop").unwrap(), "postgresql:///shop?user=etl");
+        assert_eq!(socket_user_in_query("postgres://etl@db:5432/shop"), None, "a host: as it was");
+        assert_eq!(socket_user_in_query("mysql://etl@/shop"), None, "Postgres only");
+
+        // Every byte a query would read otherwise is encoded; `%` first.
+        let pw = "p&s=w+o#r%73d";
+        let dsn = splice_password(sock, pw, "SQL_PASSWORD").unwrap();
+        assert_eq!(dsn, "postgresql:///shop?host=/var/run/postgresql&user=etl&password=p%26s%3Dw%2Bo%23r%2573d");
+        let url = reqwest::Url::parse(&dsn).unwrap();
+        let pairs: std::collections::HashMap<_, _> = url.query_pairs().collect();
+        assert_eq!((pairs["user"].as_ref(), pairs["password"].as_ref()), ("etl", pw), "read back as written");
+        let options: sqlx::postgres::PgConnectOptions = dsn.parse().unwrap();
+        assert_eq!(options.get_username(), "etl");
+        assert_eq!(options.get_socket().map(|p| p.to_str().unwrap()), Some("/var/run/postgresql"));
+
+        // The user already in the query; and none at all.
+        let q = splice_password("postgresql:///shop?host=/run/pg&user=etl", "x", "SQL_PASSWORD").unwrap();
+        assert_eq!(q, "postgresql:///shop?host=/run/pg&user=etl&password=x");
+        let e = splice_password("postgresql:///shop?host=/run/pg", "x", "SQL_PASSWORD").unwrap_err().to_string();
+        assert!(e.contains("names no user") && e.contains("Unix socket"), "{e}");
+        for portly in ["postgresql://:5432/shop", "postgresql://etl@:5432/shop"] {
+            let e = splice_password(portly, "x", "SQL_PASSWORD").unwrap_err().to_string();
+            assert!(e.contains("a port but no host"), "{portly}: {e}");
+        }
+        // A DSN with a host is spliced into its userinfo, as before.
+        assert_eq!(splice_password("postgres://etl@db:5432/shop", "a:b", "SQL_PASSWORD").unwrap(), "postgres://etl:a%3Ab@db:5432/shop");
+
+        // Without a password too (peer or trust authentication), for the
+        // statement's connection and a stop's cancel alike.
+        let bare = connectable(sock, None, "SQL_PASSWORD").unwrap();
+        assert_eq!(bare, "postgresql:///shop?host=/var/run/postgresql&user=etl");
+        let options: sqlx::postgres::PgConnectOptions = bare.parse().unwrap();
+        assert_eq!(options.get_username(), "etl");
+        assert_eq!(connectable("postgres://etl@db/shop", None, "SQL_PASSWORD").unwrap(), "postgres://etl@db/shop");
+
+        // And tagged, so a stop can find its statement.
+        let (tagged, tag) = tag_connection(sock, dagron_step_sql::Engine::Postgres);
+        let tag = tag.expect("a socket connection is tagged");
+        assert!(tagged.contains("user=etl") && tagged.contains(&format!("application_name={}", tag.replace('/', "%2F"))), "{tagged}");
+        let with_pw = splice_password(&tagged, "x", "SQL_PASSWORD").unwrap();
+        assert!(with_pw.parse::<sqlx::postgres::PgConnectOptions>().is_ok(), "{with_pw}");
+    }
+
+    #[test]
+    fn a_kill_drops_the_dsn_s_query_id_and_keeps_the_rest() {
+        assert_eq!(
+            without_query_id("https://ch:8443/?database=dw&query_id=nightly&max_threads=4"),
+            "https://ch:8443/?database=dw&max_threads=4"
+        );
+        assert_eq!(without_query_id("http://ch:8123/?query_id=x"), "http://ch:8123/");
+        assert_eq!(without_query_id("http://ch:8123/?database=dw"), "http://ch:8123/?database=dw", "untouched");
+        assert_eq!(without_query_id("not a url"), "not a url");
+    }
 
     /// A byte stream that hands out the chunks given, in order — standing in for
     /// `bytes_stream()`, whose chunk boundaries have nothing to do with where the

@@ -1,0 +1,16 @@
+name: my-pipeline
+tasks:
+  - name: clean-csv
+    step: csv-clean
+    with:
+      input: /data/input.csv
+      output: /data/out/clean.csv
+      recipe: |
+        version: 1
+        steps:
+          - transform: { "*": trim }
+        # Add steps in order, one key each, e.g.:
+        #   - rename:  { Email: email }
+        #   - filter:  { id: not_null, email: "*@*.*" }
+        #   - cast:    { id: int, amount: decimal(2), signup_date: date }
+        #   - dedupe:  [id]

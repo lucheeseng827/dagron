@@ -49,6 +49,10 @@ services:
       DATABASE_URL: postgres://dagron:dagron@postgres:5432/workflow
       API_ADDR: 0.0.0.0:8787   # keeps the process resident + serves the internal ops API
       EXECUTOR: local
+      # Fire the schedules dagron-api manages (the console's, POST /api/schedules):
+      # the engine leaves them alone unless this is set, and a schedule saved
+      # without it is stored and never fires.
+      DB_SCHEDULES: "1"
       # Turns on the artifact store, which the checkpoint/resume and batch
       # examples require: the engine injects DAGRON_ARTIFACTS per run and
       # DAGRON_CHECKPOINT_DIR per task. Without it those examples fail at once

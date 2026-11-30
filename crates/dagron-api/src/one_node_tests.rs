@@ -47,6 +47,7 @@ pub(crate) async fn one_node() -> (Router, AppState) {
         token_cache: Default::default(),
         read_pool: pool.clone(),
         write_pool: pool.clone(),
+        reads: dagron_core::replica::Reads::primary(pool.clone()),
         tx: tokio::sync::broadcast::channel(16).0,
         jwt_secret: "one-node-test-secret-of-32-bytes!".to_string(),
         cookie_secure: false,
@@ -58,6 +59,8 @@ pub(crate) async fn one_node() -> (Router, AppState) {
         listener_ready: Arc::new(AtomicBool::new(true)),
         oidc: None,
         relay: Arc::new(crate::relay::Relay::new(Default::default())),
+        inflight: dagron_core::inflight::Caps::OFF,
+        team_caps: Arc::new(dagron_core::inflight::TeamCaps::off()),
     };
     (crate::build_app(state.clone(), "").unwrap(), state)
 }
@@ -358,4 +361,266 @@ async fn health_count_plans_on_the_live_index() {
         "{lines:?}"
     );
     assert!(lines.iter().all(|l| !l.starts_with("SCAN")), "{lines:?}");
+}
+
+/// The run list a page at a time (SCALE_ROADMAP 0.2): a full page names the
+/// next in `X-Next-Cursor`, the last names none, the pages together are
+/// every run once, and bounds that do not read are a `400`.
+#[tokio::test]
+async fn the_run_list_pages_by_its_next_cursor() {
+    let (app, _state) = one_node().await;
+    let s = signed_in(&app).await;
+    for _ in 0..3 {
+        let (status, _, made) =
+            call(&app, "POST", "/api/runs", Some(&s), Some(json!({ "yaml": SPEC })), &[]).await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+    }
+    // A GET, with the X-Next-Cursor it was answered with.
+    let list = |uri: String| {
+        let app = app.clone();
+        let s = s.clone();
+        async move {
+            let mut req = Request::builder()
+                .uri(uri)
+                .header(header::COOKIE, format!("{}={s}", crate::auth::SESSION_COOKIE))
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))));
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let next = resp
+                .headers()
+                .get("x-next-cursor")
+                .map(|v| v.to_str().unwrap().to_string());
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+            let body = serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+            (status, next, body)
+        }
+    };
+    let (status, next, first) = list("/api/runs?limit=2".into()).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first.as_array().unwrap().len(), 2);
+    let next = next.expect("a full page names the next");
+    let (status, after, second) = list(format!("/api/runs?limit=2&cursor={next}")).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second.as_array().unwrap().len(), 1);
+    assert_eq!(after, None, "the last page names none");
+    let mut ids: Vec<&str> = first
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(second.as_array().unwrap())
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), 3, "each run once");
+
+    let (status, _, bounded) = list("/api/runs?since=2000-01-01&until=2000-01-02".into()).await;
+    assert_eq!((status, bounded), (StatusCode::OK, json!([])));
+    for refused in [
+        format!("/api/runs?cursor={next}&offset=2"),
+        "/api/runs?since=tomorrow".to_string(),
+        "/api/runs?cursor=zz".to_string(),
+    ] {
+        let (status, _, said) = list(refused.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}: {said}");
+    }
+}
+
+/// The in-flight valve (SCALE_ROADMAP 0.6) holds a submit as the engine's
+/// `POST /runs` holds one: a run whose tasks would take those in flight past
+/// the cap is refused, 429, with nothing written, and the `Idempotency-Key`
+/// it came with stays free, so the same submit is taken once there is room.
+/// At the run cap, a run is refused however small.
+#[tokio::test]
+async fn a_submit_past_the_in_flight_caps_is_refused() {
+    let (_app, state) = one_node().await;
+    let capped = |runs: i64, tasks: i64| {
+        let state = AppState {
+            inflight: dagron_core::inflight::Caps { runs, tasks },
+            ..state.clone()
+        };
+        crate::build_app(state, "").unwrap()
+    };
+    let runs = || async {
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM workflow_runs")
+            .fetch_one(&state.read_pool)
+            .await
+            .unwrap();
+        n
+    };
+    let app = capped(0, 3);
+    let s = signed_in(&app).await;
+    // Two tasks each.
+    let submit = json!({ "yaml": SPEC });
+    let (status, _, first) = call(&app, "POST", "/api/runs", Some(&s), Some(submit.clone()), &[]).await;
+    assert_eq!(status, StatusCode::CREATED, "2 in flight of 3: {first}");
+    let (status, _, said) = call(&app, "POST", "/api/runs", Some(&s), Some(submit.clone()),
+        &[("idempotency-key", "k-1")]).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "2 and 2 more would pass 3: {said}");
+    let said = said.as_str().unwrap_or_default();
+    assert!(said.contains("2 in flight") && said.contains("MAX_INFLIGHT_TASKS"), "{said}");
+    assert_eq!(runs().await, 1, "nothing was written");
+
+    // Once the first has finished, the same submit under the same key is taken.
+    for finish in [
+        "UPDATE task_runs SET status = 'succeeded'",
+        "UPDATE workflow_runs SET status = 'succeeded'",
+    ] {
+        sqlx::query(finish).execute(&state.write_pool).await.unwrap();
+    }
+    let (status, _, taken) = call(&app, "POST", "/api/runs", Some(&s), Some(submit.clone()),
+        &[("idempotency-key", "k-1")]).await;
+    assert_eq!(status, StatusCode::CREATED, "the key was left free: {taken}");
+
+    // A run cap of one, and one in flight: refused however small the run.
+    let app = capped(1, 0);
+    let one = json!({ "yaml": "name: small\ntasks:\n  - { name: a, command: [\"true\"] }\n" });
+    let (status, _, said) = call(&app, "POST", "/api/runs", Some(&s), Some(one), &[]).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{said}");
+    assert!(said.as_str().unwrap_or_default().contains("MAX_INFLIGHT_RUNS"), "{said}");
+    assert_eq!(runs().await, 2);
+}
+
+/// SCALE_ROADMAP 1.5: dagron-api holds a team to its cap as the engine's
+/// `POST /runs` does: refused, 429, naming the team and the knob, with nothing
+/// written, while another team's run is taken.
+#[tokio::test]
+async fn a_team_at_its_cap_is_refused_and_another_taken() {
+    let (_app, state) = one_node().await;
+    let team_caps = Arc::new(dagron_core::inflight::TeamCaps::parse("data:1").unwrap());
+    let app = crate::build_app(AppState { team_caps, ..state.clone() }, "").unwrap();
+    let s = signed_in(&app).await;
+    let of = |team: &str| {
+        json!({ "yaml": format!("name: t\nteam: {team}\ntasks:\n  - {{ name: a, command: [\"true\"] }}\n") })
+    };
+    let (status, _, first) = call(&app, "POST", "/api/runs", Some(&s), Some(of("data")), &[]).await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    let (status, _, said) = call(&app, "POST", "/api/runs", Some(&s), Some(of("data")), &[]).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{said}");
+    let said = said.as_str().unwrap_or_default();
+    assert!(said.contains("team 'data'") && said.contains("MAX_INFLIGHT_RUNS_PER_TEAM"), "{said}");
+    let (status, _, other) = call(&app, "POST", "/api/runs", Some(&s), Some(of("ml")), &[]).await;
+    assert_eq!(status, StatusCode::CREATED, "another team's room: {other}");
+    let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM workflow_runs")
+        .fetch_one(&state.read_pool)
+        .await
+        .unwrap();
+    assert_eq!(runs, 2, "the refused run wrote nothing");
+
+    // Each run is listed with its team, `?team=` narrows the list to one
+    // team's, and a run's detail names its team.
+    let (status, _, all) = call(&app, "GET", "/api/runs", Some(&s), None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    let mut teams: Vec<&str> = all.as_array().unwrap().iter().map(|r| r["team"].as_str().unwrap()).collect();
+    teams.sort();
+    assert_eq!(teams, ["data", "ml"]);
+    let (status, _, data) = call(&app, "GET", "/api/runs?team=data", Some(&s), None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{data}");
+    let data = data.as_array().unwrap();
+    assert_eq!(data.len(), 1);
+    assert_eq!((&data[0]["id"], &data[0]["team"]), (&first["run_id"], &json!("data")));
+    let (_, _, none) = call(&app, "GET", "/api/runs?team=other&status=running", Some(&s), None, &[]).await;
+    assert_eq!(none, json!([]));
+    let id = first["run_id"].as_str().unwrap();
+    let (status, _, detail) = call(&app, "GET", &format!("/api/runs/{id}"), Some(&s), None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["team"], "data");
+}
+
+/// A plan submitted through the `state` component at a cap is refused as any
+/// submit is, `429`, and not as the server's own fault (`500`): nothing was
+/// made, and the same plan is taken once there is room.
+#[tokio::test]
+async fn a_plan_submitted_at_a_cap_is_told_to_come_back() {
+    let (_app, state) = one_node().await;
+    let inflight = dagron_core::inflight::Caps { runs: 1, tasks: 0 };
+    let app = crate::build_app(AppState { inflight, ..state.clone() }, "").unwrap();
+    let s = signed_in(&app).await;
+    let plan = json!({
+        "plan": { "models": [{ "name": "stg_orders", "reason": "directly_changed", "unit": "full_model" }] },
+        "options": { "command_template": ["sh", "-c", "echo {{ model }}"] },
+    });
+    let submit = || call(&app, "POST", "/api/state/plans/submit", Some(&s), Some(plan.clone()), &[]);
+    let (status, _, first) = submit().await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    let (status, _, said) = submit().await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "one run in flight of one: {said}");
+    assert!(said.as_str().unwrap_or_default().contains("MAX_INFLIGHT_RUNS"), "{said}");
+
+    for finish in [
+        "UPDATE task_runs SET status = 'succeeded'",
+        "UPDATE workflow_runs SET status = 'succeeded'",
+    ] {
+        sqlx::query(finish).execute(&state.write_pool).await.unwrap();
+    }
+    let (status, _, taken) = submit().await;
+    assert_eq!(status, StatusCode::CREATED, "taken once there is room: {taken}");
+}
+
+/// `?source=` narrows the run list to the runs one kind of submitter made: every
+/// rebuild a state plan made is recorded as the `plan` source's, which is how the
+/// console's State plans → Applied finds them among everything else.
+#[tokio::test]
+async fn the_runs_a_state_plan_made_are_listed_by_their_source() {
+    let (app, _state) = one_node().await;
+    let s = signed_in(&app).await;
+    let plan = json!({
+        "plan": { "models": [{ "name": "stg_orders", "reason": "directly_changed", "unit": "full_model" }] },
+        "options": { "command_template": ["sh", "-c", "echo {{ model }}"] },
+    });
+    let (status, _, made) =
+        call(&app, "POST", "/api/state/plans/submit", Some(&s), Some(plan), &[]).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let yaml = json!({ "yaml": "name: by-hand\ntasks:\n  - { name: a, command: [\"true\"] }\n" });
+    let (status, _, by_hand) = call(&app, "POST", "/api/runs", Some(&s), Some(yaml), &[]).await;
+    assert_eq!(status, StatusCode::CREATED, "{by_hand}");
+
+    let ids = |list: &serde_json::Value| -> Vec<String> {
+        list.as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap().to_string()).collect()
+    };
+    let (status, _, plans) = call(&app, "GET", "/api/runs?source=plan", Some(&s), None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{plans}");
+    assert_eq!(ids(&plans), [made["run_id"].as_str().unwrap()], "the plan's run, and only it");
+    let (_, _, none) = call(&app, "GET", "/api/runs?source=ci", Some(&s), None, &[]).await;
+    assert_eq!(none, json!([]));
+    // An empty `source=` filters nothing.
+    let (_, _, all) = call(&app, "GET", "/api/runs?source=", Some(&s), None, &[]).await;
+    assert_eq!(ids(&all).len(), 2, "{all}");
+}
+
+/// Conversations are served on one node, not answered 501: one made, written
+/// to under an idempotency key, read back, and closed, through the router as a caller reaches it.
+#[tokio::test]
+async fn a_conversation_is_kept_on_one_node() {
+    let (app, _state) = one_node().await;
+    let s = signed_in(&app).await;
+    let (status, _, c) = call(&app, "POST", "/api/conversations", Some(&s),
+        Some(json!({ "agent": "triage", "key": "ticket-1" })), &[]).await;
+    assert_eq!(status, StatusCode::CREATED, "{c}");
+    let id = c["id"].as_str().unwrap().to_string();
+    let events = format!("/api/conversations/{id}/events");
+
+    let hello = json!({ "payload": { "text": "hello" }, "idempotency_key": "m-1" });
+    let (status, _, first) = call(&app, "POST", &events, Some(&s), Some(hello.clone()), &[]).await;
+    assert_eq!((status, first), (StatusCode::CREATED, json!({ "seq": 1, "duplicate": false })));
+    let (status, _, again) = call(&app, "POST", &events, Some(&s), Some(hello), &[]).await;
+    assert_eq!((status, again), (StatusCode::OK, json!({ "seq": 1, "duplicate": true })));
+
+    let (status, _, inbox) = call(&app, "GET", &events, Some(&s), None, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(inbox[0]["payload"], json!({ "text": "hello" }));
+    assert_eq!(inbox[0]["kind"], "message");
+    let (_, _, read) = call(&app, "GET", &format!("/api/conversations/{id}"), Some(&s), None, &[]).await;
+    assert_eq!((read["event_seq"].as_i64(), read["status"].as_str()), (Some(1), Some("open")));
+
+    let (status, _, _) = call(&app, "POST", &format!("/api/conversations/{id}/close"), Some(&s), None, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = call(&app, "POST", &events, Some(&s), Some(json!({ "payload": 1 })), &[]).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _, _) = call(&app, "GET", "/api/conversations/nope", None, None, &[]).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "signed in only");
 }

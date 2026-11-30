@@ -1,0 +1,48 @@
+[package]
+name = "dagron-step-http"
+version = "0.1.0"
+edition = "2021"
+# MSRV — see the root Cargo.toml for how 1.88 was measured.
+rust-version = "1.88"
+description = "dagron HTTP extract step — page through a JSON API declaratively and land its records as JSON lines, local or in object storage."
+
+[[bin]]
+name = "dagron-step-http"
+path = "src/main.rs"
+
+[lib]
+name = "dagron_step_http"
+path = "src/lib.rs"
+
+[features]
+# Lean by default: local outputs. `object-store` lands records at s3://, gs://,
+# az:// and file:// URLs (dagron-files); `compression` writes .gz and .zst.
+# The image is built with both.
+default = []
+object-store = ["dagron-files/object-store"]
+compression = ["dagron-files/compression"]
+
+[dependencies]
+# The spec, YAML as a recipe is; the records, kept as the text the API sent
+# (`raw_value`).
+serde_yaml = "0.9"
+serde_json = { version = "1", features = ["raw_value"] }
+# The client, as the SQL step's: rustls with the platform's roots, and gzip,
+# which an API may answer with.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "gzip"] }
+# The runtime the client runs on (a request races the stop: `select!`); the
+# page loop itself is synchronous.
+tokio = { version = "1", features = ["rt", "time", "macros"] }
+# The spec, parsed and checked with no I/O: the code dagron checks a `step:
+# http-extract` task's `with:` by.
+dagron-extract = { path = "../dagron-extract" }
+# Where the records land: the files the clean step reads, by the same code.
+dagron-files = { path = "../dagron-files" }
+# `--version`, answered as every dagron binary answers it.
+dagron-logging = { path = "../dagron-logging" }
+# The stop: SIGTERM recorded in an atomic, so the output is dropped, not left.
+libc = "0.2"
+# `Retry-After` in its HTTP-date form; already in the tree, through hyper.
+httpdate = "1"
+# A query's pairs, one at a time; already in the tree, through url.
+form_urlencoded = "1"

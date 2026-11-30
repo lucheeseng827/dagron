@@ -55,6 +55,9 @@ pub struct RunSummary {
     pub queued_at: Option<String>,
     #[sqlx(default)]
     pub admitted_at: Option<String>,
+    /// The team the run is counted against (SCALE_ROADMAP 1.5): its
+    /// workflow's `team:`, or `default`. What `?team=` narrows a list to.
+    pub team: String,
 }
 
 /// A run's trigger kind, over `workflow_runs wr` joined to `schedule_backfills
@@ -87,7 +90,7 @@ macro_rules! trigger_joins_sql {
 pub(crate) const SUMMARY_SELECT: &str = concat!(
     "SELECT wr.id, wr.definition_id, wr.status, wr.created_at, wr.finished_at, d.name,
         wr.triage_state, wr.triage_note, wr.triaged_at, wr.triaged_by,
-        wr.clock_confidence, wr.stopping_as, wr.queued_at, wr.admitted_at,
+        wr.clock_confidence, wr.stopping_as, wr.queued_at, wr.admitted_at, wr.team,
         ",
     trigger_kind_sql!(),
     " AS trigger_kind
@@ -103,7 +106,19 @@ pub struct TaskRow {
     pub name: String,
     pub status: String,
     pub attempt: i64,
+    /// The end of the task's output (its stdout, the value `when:` and
+    /// `{{ tasks.x.output }}` read): its last
+    /// [`dagron_core::models::TASK_OUTPUT_TAIL_CHARS`]
+    /// characters, all of it when it is no longer than that.
     pub output: Option<String>,
+    /// The length of the task's whole `output`, in characters; `null` with no
+    /// output.
+    pub output_chars: Option<i64>,
+    /// `output` is the end of a longer text: the whole is
+    /// `GET …/tasks/{tid}/output` (this same stdout, a window at a time). The
+    /// log view (`…/logs`) is another text, stdout and stderr together, so
+    /// `output_chars` is no offset into it.
+    pub output_truncated: bool,
     pub scheduled_at: Option<String>,
     pub finished_at: Option<String>,
     /// Why a parked task is parked. Each park form keeps the row `running` with
@@ -199,7 +214,24 @@ pub struct RunFailure {
 /// The quota-wait columns are never cleared once written, so they are guarded
 /// rather than selected bare: a row is waiting only while it is `ready` and no
 /// claim has moved `version` past the one it was handed back at.
-const RUN_TASK_ROWS_SQL: &str = "SELECT id, name, status, attempt, output, scheduled_at, finished_at,
+///
+/// Each task's `output` is cut to its end in the query (`length`/`substr`,
+/// the same on Postgres and SQLite, in characters), so the database does not
+/// send the rest. A cut output loses its trailing whitespace first (`rtrim`
+/// of [`dagron_core::models::TASK_OUTPUT_TRAILING`], as
+/// [`dagron_core::models::output_tail`] does), so a message followed by a
+/// page of blanks is kept. The SQL cannot name
+/// [`dagron_core::models::TASK_OUTPUT_TAIL_CHARS`];
+/// `the_task_rows_query_cuts_where_the_constant_says` holds the two equal.
+const RUN_TASK_ROWS_SQL: &str = "SELECT id, name, status, attempt,
+        CASE WHEN length(output) > 16384 THEN
+             CASE WHEN length(rtrim(output, ' \t\r\n')) > 16384
+                  THEN substr(rtrim(output, ' \t\r\n'), length(rtrim(output, ' \t\r\n')) - 16383)
+                  ELSE rtrim(output, ' \t\r\n') END
+             ELSE output END AS output,
+        CAST(length(output) AS BIGINT) AS output_chars,
+        COALESCE(length(output), 0) > 16384 AS output_truncated,
+        scheduled_at, finished_at,
         wake_at, wait_url, wait_dataset, sub_run_id,
         pool, priority, cache_hit, decided_by, decision_comment, stop_requested_at, fault_class,
         CASE WHEN status = 'ready' AND quota_wait_version = version
@@ -348,6 +380,9 @@ pub struct RunDetail {
     /// it is let in. Both `null` on a run that never waited.
     pub queued_at: Option<String>,
     pub admitted_at: Option<String>,
+    /// The team the run is counted against (SCALE_ROADMAP 1.5): its
+    /// workflow's `team:`, or `default`.
+    pub team: String,
     /// Why this run failed, when it did — `null` otherwise, so a
     /// caller can branch on presence without inspecting `status`.
     pub failure: Option<RunFailure>,
@@ -392,7 +427,7 @@ pub struct RunTriggerView {
     pub event_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct ListParams {
     pub status: Option<String>,
     /// Filter to one workflow's runs (definition name, exact match).
@@ -408,8 +443,103 @@ pub struct ListParams {
     /// trigger records carry: a CI service's event, which may have made a
     /// run for each of several pipelines.
     pub event: Option<String>,
+    /// Filter to one team's runs (SCALE_ROADMAP 1.5): the workflow's
+    /// `team:`, or `default`.
+    pub team: Option<String>,
+    /// Filter to the runs whose trigger record names this source: what the
+    /// service that submitted a run said submitted it. `plan` is every rebuild
+    /// a state plan made (`POST /api/state/plans/submit`), which the console's
+    /// State plans → Applied lists.
+    pub source: Option<String>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
+    /// Runs made at or after this instant (RFC 3339, or a date).
+    pub since: Option<String>,
+    /// Runs made before this instant.
+    pub until: Option<String>,
+    /// The `X-Next-Cursor` of the page before: the page after it, read from
+    /// where it ended rather than past an offset.
+    pub cursor: Option<String>,
+    /// The order the runs are read in: `started_desc`, newest first (the
+    /// default), or `started_asc`, oldest first ([`RunOrder`]).
+    pub order: Option<String>,
+}
+
+/// The order a run list is read in, as `order` asks: by when each run was
+/// made, newest first unless asked otherwise, and by id among runs made in
+/// one instant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunOrder {
+    StartedDesc,
+    StartedAsc,
+}
+
+impl RunOrder {
+    /// `order` as given: absent or empty is newest first, and a name not
+    /// listed is `400`, not a silent default.
+    pub(crate) fn read(raw: Option<&str>) -> Result<Self, (StatusCode, String)> {
+        match raw.map(str::trim).filter(|o| !o.is_empty()) {
+            None | Some("started_desc") => Ok(Self::StartedDesc),
+            Some("started_asc") => Ok(Self::StartedAsc),
+            Some(other) => Err((
+                StatusCode::BAD_REQUEST,
+                format!("order '{other}' is not one of: started_desc, started_asc"),
+            )),
+        }
+    }
+
+    fn sql(self) -> &'static str {
+        match self {
+            Self::StartedDesc => dagron_core::runlist::ORDER,
+            Self::StartedAsc => "ORDER BY wr.created_at ASC, wr.id ASC",
+        }
+    }
+}
+
+/// The header a full page of a run list names the page after it in, as
+/// `cursor`. The body stays the array of runs it always was.
+pub(crate) const NEXT_CURSOR: &str = "x-next-cursor";
+
+/// A run list's bounds as `since`, `until` and `cursor` ask for them, under
+/// this process's lookback cap: `400` with the reason where they do not
+/// read. A cursor and an offset are two ways to say where a page starts, and
+/// together are refused.
+pub(crate) fn run_window(
+    since: Option<&str>,
+    until: Option<&str>,
+    cursor: Option<&str>,
+    offset: i64,
+    status: Option<&str>,
+) -> Result<dagron_core::runlist::Window, (StatusCode, String)> {
+    let window = dagron_core::runlist::Window::read(
+        since,
+        until,
+        cursor,
+        status,
+        dagron_core::runlist::max_days(),
+        chrono::Utc::now(),
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    if window.cursor.is_some() && offset > 0 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "cursor and offset both say where the page starts: give one".to_string(),
+        ));
+    }
+    Ok(window)
+}
+
+/// The `X-Next-Cursor` header for a page of `limit` runs: set where the
+/// page is full, absent on the last.
+pub(crate) fn next_cursor_header(limit: i64, rows: &[RunSummary]) -> axum::http::HeaderMap {
+    let mut headers = axum::http::HeaderMap::new();
+    let last = rows.last().map(|r| (r.created_at.as_str(), r.id.as_str()));
+    if let Some(next) = dagron_core::runlist::Window::next(limit, rows.len(), last) {
+        if let Ok(value) = axum::http::HeaderValue::from_str(&next) {
+            headers.insert(NEXT_CURSOR, value);
+        }
+    }
+    headers
 }
 
 /// The repository a run's trigger record names, as one text: `host/owner/name`,
@@ -419,46 +549,95 @@ pub struct ListParams {
 pub(crate) const TRIGGER_REPO_SQL: &str =
     "concat_ws('/', NULLIF(rt.forge_host, ''), NULLIF(rt.repo, ''))";
 
-/// `GET /api/runs?status=&name=&trigger=&repo=&event=&limit=&offset=` —
-/// most-recent-first run list with optional status / workflow-name / trigger /
-/// repository / event filters.
+/// `GET /api/runs?status=&name=&trigger=&repo=&event=&team=&source=&since=&until=&limit=&cursor=&order=`
+/// — most-recent-first run list with optional status / workflow-name /
+/// trigger / repository / event / team / trigger-source filters, made in
+/// `[since, until)`. A full
+/// page names the page after it in `X-Next-Cursor`, to be asked for as
+/// `cursor`; `offset` still pages, at the cost of every row before the page.
+/// `order=started_asc` reads the oldest first, paged by `offset` alone: a
+/// cursor names a place in the newest-first order, so it is refused with
+/// it, and none is named.
 pub async fn list_runs(
     _auth: AuthUser,
     State(state): State<AppState>,
     Query(params): Query<ListParams>,
-) -> Result<Json<Vec<RunSummary>>, StatusCode> {
+) -> Result<(axum::http::HeaderMap, Json<Vec<RunSummary>>), (StatusCode, String)> {
     let limit = params.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     let offset = params.offset.unwrap_or(0).max(0);
+    let order = RunOrder::read(params.order.as_deref())?;
+    let window = run_window(
+        params.since.as_deref(),
+        params.until.as_deref(),
+        params.cursor.as_deref(),
+        offset,
+        params.status.as_deref(),
+    )?;
+    if order != RunOrder::StartedDesc && window.cursor.is_some() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "a cursor pages the newest-first order: page an order=started_asc list by offset"
+                .to_string(),
+        ));
+    }
     // An empty `repo=` names no repository, and filters nothing. So with an
-    // empty `event=`.
+    // empty `event=`, and an empty `source=`.
     let repo = params.repo.as_deref().filter(|r| !r.is_empty());
     let event = params.event.as_deref().filter(|e| !e.is_empty());
+    let team = params.team.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    let source = params.source.as_deref().filter(|s| !s.is_empty());
 
     // Bind each filter as optional: when None, the `$n IS NULL` branch keeps
     // every row, so one parameterized query serves all filter combinations.
-    let rows = sqlx::query_as::<_, RunSummary>(&format!(
+    // The window's bounds are written only where given, so that the
+    // `created_at` index reads them as a range.
+    let mut n = 9;
+    let (bounds, values) = window.predicates(|| {
+        n += 1;
+        format!("${n}")
+    });
+    let bounds: String = bounds.iter().map(|b| format!(" AND {b}")).collect();
+    let sql = format!(
         "{SUMMARY_SELECT}
          WHERE (CAST($1 AS TEXT) IS NULL OR wr.status = $1)
            AND (CAST($2 AS TEXT) IS NULL OR d.name = $2)
            AND (CAST($3 AS TEXT) IS NULL OR {} = $3)
            AND (CAST($6 AS TEXT) IS NULL OR {TRIGGER_REPO_SQL} = $6)
            AND (CAST($7 AS TEXT) IS NULL OR rt.event_id = $7)
-         ORDER BY wr.created_at DESC
+           AND (CAST($8 AS TEXT) IS NULL OR wr.team = $8)
+           AND (CAST($9 AS TEXT) IS NULL OR rt.source = $9){bounds}
+         {}
          LIMIT $4 OFFSET $5",
-        trigger_kind_sql!()
-    ))
-    .bind(&params.status)
-    .bind(&params.name)
-    .bind(&params.trigger)
-    .bind(limit)
-    .bind(offset)
-    .bind(repo)
-    .bind(event)
-    .fetch_all(&state.read_pool)
-    .await
-    .map_err(internal)?;
+        trigger_kind_sql!(),
+        order.sql()
+    );
+    let mut read = sqlx::query_as::<_, RunSummary>(&sql)
+        .bind(&params.status)
+        .bind(&params.name)
+        .bind(&params.trigger)
+        .bind(limit)
+        .bind(offset)
+        .bind(repo)
+        .bind(event)
+        .bind(team)
+        .bind(source);
+    for value in values {
+        read = read.bind(value);
+    }
+    // A page that can hold only runs made before the read replica's horizon
+    // is history, and read from the replica where one is named; the first
+    // page, which holds the runs being made now, is the primary's.
+    let pool = state.reads.made_by(window.newest(), chrono::Utc::now());
+    let rows = read
+        .fetch_all(pool)
+        .await
+        .map_err(|e| (internal(e), "internal error".to_string()))?;
+    let headers = match order {
+        RunOrder::StartedDesc => next_cursor_header(limit, &rows),
+        RunOrder::StartedAsc => axum::http::HeaderMap::new(),
+    };
 
-    Ok(Json(rows))
+    Ok((headers, Json(rows)))
 }
 
 /// A repository that runs came from, as their trigger records name it.
@@ -669,7 +848,7 @@ pub async fn get_run(
                 wr.created_at, wr.finished_at, d.name,
                 wr.triage_state, wr.triage_note, wr.triaged_at, wr.triaged_by,
                 wr.clock_confidence, wr.clock_offset_ms, wr.clock_source,
-                wr.stopping_as, wr.stop_requested_at, wr.queued_at, wr.admitted_at,
+                wr.stopping_as, wr.stop_requested_at, wr.queued_at, wr.admitted_at, wr.team,
                 ",
         trigger_kind_sql!(),
         " AS trigger_kind
@@ -734,6 +913,7 @@ pub async fn get_run(
         stop_requested_at: run.stop_requested_at,
         queued_at: run.queued_at,
         admitted_at: run.admitted_at,
+        team: run.team,
         failure,
         #[cfg(feature = "enterprise")]
         tokens,
@@ -905,6 +1085,7 @@ struct RunSummaryFull {
     queued_at: Option<String>,
     #[sqlx(default)]
     admitted_at: Option<String>,
+    team: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1164,6 +1345,8 @@ mod failure_summary_tests {
             status: status.to_string(),
             attempt: 1,
             output: output.map(str::to_string),
+            output_chars: output.map(|o| o.chars().count() as i64),
+            output_truncated: false,
             scheduled_at: None,
             finished_at: finished_at.map(str::to_string),
             wake_at: None,
@@ -1181,6 +1364,36 @@ mod failure_summary_tests {
             stop_requested_at: None,
             fault_class: None,
         }
+    }
+
+    /// The cut in `RUN_TASK_ROWS_SQL` is the constant's: the SQL cannot name a
+    /// Rust constant, so the two are held equal here.
+    #[test]
+    fn the_task_rows_query_cuts_where_the_constant_says() {
+        let n = dagron_core::models::TASK_OUTPUT_TAIL_CHARS;
+        let ws: String = dagron_core::models::TASK_OUTPUT_TRAILING.iter().collect();
+        let trimmed = format!("rtrim(output, '{ws}')");
+        // The trimmed set as it is written, whitespace itself: the query holds
+        // it whole, every time it trims.
+        assert_eq!(
+            RUN_TASK_ROWS_SQL.matches(&trimmed).count(),
+            4,
+            "the query trims the set the engine trims"
+        );
+        // The rest compared with its whitespace runs as single spaces, so
+        // laying the query out again does not fail it.
+        let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let sql = flat(RUN_TASK_ROWS_SQL);
+        let has = |want: String| assert!(sql.contains(&flat(&want)), "{want}");
+        has(format!("WHEN length(output) > {n} THEN"));
+        has(format!(
+            "WHEN length({trimmed}) > {n} THEN substr({trimmed}, length({trimmed}) - {})",
+            n - 1
+        ));
+        has(format!("ELSE {trimmed} END"));
+        has(format!(
+            "COALESCE(length(output), 0) > {n} AS output_truncated"
+        ));
     }
 
     /// The failure says what broke it, as the engine classified it, and what
@@ -1337,5 +1550,38 @@ mod failure_summary_tests {
         let tasks = [task("blank", "failed", Some("2026-01-01T00:00:02Z"), Some("   \n"))];
         let f = summarize_failure("failed", None, &tasks).unwrap();
         assert_eq!(f.message, None);
+    }
+}
+
+#[cfg(test)]
+mod run_order_tests {
+    use super::*;
+
+    #[test]
+    fn order_reads_two_names_and_refuses_the_rest() {
+        assert_eq!(RunOrder::read(None).unwrap(), RunOrder::StartedDesc);
+        assert_eq!(RunOrder::read(Some("")).unwrap(), RunOrder::StartedDesc);
+        assert_eq!(
+            RunOrder::read(Some("started_desc")).unwrap(),
+            RunOrder::StartedDesc
+        );
+        assert_eq!(
+            RunOrder::read(Some("started_asc")).unwrap(),
+            RunOrder::StartedAsc
+        );
+        assert_eq!(
+            RunOrder::StartedDesc.sql(),
+            dagron_core::runlist::ORDER,
+            "the default is unchanged"
+        );
+        for bad in [
+            "asc",
+            "created_at; DROP TABLE workflow_runs",
+            "duration_desc",
+        ] {
+            let (status, said) = RunOrder::read(Some(bad)).unwrap_err();
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(said.contains("started_asc"), "{said}");
+        }
     }
 }

@@ -2137,7 +2137,7 @@
         },
         "current": {},
         "includeAll": true,
-        "allValue": ".*",
+        "allValue": null,
         "multi": true,
         "options": [],
         "refresh": 2,

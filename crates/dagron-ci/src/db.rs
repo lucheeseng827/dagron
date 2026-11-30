@@ -1266,6 +1266,18 @@ const CLAIM_REPORT_SQLITE: &str = "UPDATE ci_runs \
          LIMIT 1) \
      RETURNING run_id";
 
+// A reporter's claims, by the prefix its claims start with, let go: each run
+// due at once, not at its lease's end. For a reporter started again on its
+// host, which takes back what its killed process held. A finish is fenced on its claim, so the killed process's look, were
+// it to end late, writes nothing.
+const RELEASE_REPORTS_PG: &str = "UPDATE ci_runs \
+     SET report_claim = NULL, report_due_at = now() \
+     WHERE substr(report_claim, 1, length($1)) = $1";
+
+const RELEASE_REPORTS_SQLITE: &str = "UPDATE ci_runs \
+     SET report_claim = NULL, report_due_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+     WHERE substr(report_claim, 1, length(?1)) = ?1";
+
 // A run's statuses, and the credential its checkout is given, are for the
 // commit: the one an annotated tag names, where the event has it.
 const REPORT_VIEW: &str = "SELECT r.run_id, r.cell AS run_cell, r.pipeline, r.reported, \
@@ -4230,6 +4242,22 @@ impl Db {
     /// `lease`, as `claim`. `None` when none is due. A run whose event or
     /// repository cannot be read back comes with no report: the caller
     /// finishes it.
+    /// Let go of the report claims that start with `prefix`: how many.
+    pub async fn release_report_claims(&self, prefix: &str) -> sqlx::Result<u64> {
+        Ok(match self {
+            Db::Postgres(p) => sqlx::query(RELEASE_REPORTS_PG)
+                .bind(prefix)
+                .execute(p)
+                .await?
+                .rows_affected(),
+            Db::Sqlite(p) => sqlx::query(RELEASE_REPORTS_SQLITE)
+                .bind(prefix)
+                .execute(p)
+                .await?
+                .rows_affected(),
+        })
+    }
+
     pub async fn claim_report(
         &self,
         claim: &str,
@@ -5969,7 +5997,7 @@ pub(crate) mod tests {
             after: Duration::from_secs(1),
         };
         assert!(db.finish_event(&held.id, "w-gone", &later).await.unwrap());
-        exec(&db, "UPDATE ci_events SET next_attempt_at = NULL").await;
+        exec(db, "UPDATE ci_events SET next_attempt_at = NULL").await;
         assert_eq!(db.backlog().await.unwrap().pending, 1);
         assert_eq!(db.claim_event("w-1", LEASE).await.unwrap(), None);
         assert_eq!(db.backlog().await.unwrap().pending, 0);
@@ -6309,6 +6337,29 @@ pub(crate) mod tests {
             })
         );
         assert_eq!(db.run_commit("r-0").await.unwrap(), None);
+
+        // A reporter killed mid-look holds its run for the lease; started
+        // again on its host, it lets go of its host's claims, and the run is
+        // due at once. Another host's claims are not its to let go, and the
+        // killed look, ending late, writes nothing.
+        let (claimed, _) = db
+            .claim_report("report-h1/old", LEASE)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed, "r-1");
+        assert!(
+            db.claim_report("rep", LEASE).await.unwrap().is_none(),
+            "held for its lease"
+        );
+        assert_eq!(db.release_report_claims("report-h2/").await.unwrap(), 0);
+        assert_eq!(db.release_report_claims("report-h1/").await.unwrap(), 1);
+        assert!(
+            !db.finish_report("r-1", "report-h1/old", &ReportWrite::default())
+                .await
+                .unwrap(),
+            "fenced on its claim"
+        );
         let (claimed, _) = db.claim_report("rep", LEASE).await.unwrap().unwrap();
         assert_eq!(claimed, "r-1");
         let over = ReportWrite {
@@ -7601,7 +7652,6 @@ pub(crate) mod tests {
         pool.close().await;
         drop_schema(&admin, &schema).await;
     }
-
 }
 
 #[cfg(test)]

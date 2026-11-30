@@ -131,6 +131,60 @@ pub struct PlanEnvelope {
     pub graph: Option<BTreeMap<String, Vec<String>>>,
     #[serde(default)]
     pub options: CompileOptions,
+    /// Where the plan came from, when whoever assembled the envelope said so
+    /// (`dagron-state envelope`). Carried onto every compiled task's `input` and
+    /// into the explanation; this crate acts on none of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<Provenance>,
+}
+
+/// What made a plan, and for which target: the facts a reviewer approving it,
+/// and someone tracing a rebuild run back to it, both need.
+///
+/// It is the assembler's word — `dagron-state envelope` checks each value's
+/// shape, but nothing here can check that a commit is the one the plan was made
+/// at. A console renders it as text or as a link it builds itself.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Provenance {
+    /// A plan of what changed, or a restatement of named partitions.
+    #[serde(default)]
+    pub kind: PlanKind,
+    /// The deploy target the plan is for — its manifest's `target`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// The repository, `host/owner/name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// The commit the plan was made at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// The id of the dagron run that made the plan — the CI run holding it for
+    /// approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_run: Option<String>,
+}
+
+/// What kind of plan: a change's, or a restatement's.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanKind {
+    /// `freshet plan`: what a change to the SQL rebuilds. Committed state is
+    /// advanced once its rebuild has succeeded.
+    #[default]
+    Plan,
+    /// `freshet restate`: named partitions of a model rebuilt again, whatever the
+    /// fingerprints say — for data that changed under SQL that did not. It never
+    /// reads or advances committed state.
+    Restate,
+}
+
+impl PlanKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::Restate => "restate",
+        }
+    }
 }
 
 /// Why a plan could not become a run graph.
@@ -193,13 +247,7 @@ pub fn compile(env: &PlanEnvelope) -> Result<DagSpec, CompileError> {
     if let Some(name) = env.options.secret_env.keys().find(|k| env.options.env.contains_key(*k)) {
         return Err(CompileError::EnvConflict { name: name.clone() });
     }
-    let wants_sql = env
-        .options
-        .command_template
-        .iter()
-        .chain(env.options.env.values())
-        .any(|t| t.contains("{{ sql }}") || t.contains("{{sql}}"));
-    if wants_sql {
+    if uses_sql(&env.options) {
         // Blank counts as missing: a script of only empty statements would compile
         // here and be refused by the step only after the workflow was submitted.
         let runnable = |sql: &crate::wire::Sql| sql.statements.iter().any(|s| !s.trim().is_empty());
@@ -239,7 +287,7 @@ pub fn compile(env: &PlanEnvelope) -> Result<DagSpec, CompileError> {
             name: task_names[model.name.as_str()].clone(),
             command: env.options.command_template.iter().map(|arg| expand(arg, &values)).collect(),
             depends_on,
-            input: Some(task_input(model)),
+            input: Some(task_input(model, env.provenance.as_ref())),
             max_attempts: env.options.max_attempts,
             timeout_secs: env.options.timeout_secs,
             env: env
@@ -296,6 +344,23 @@ fn derived_edges(
     edges.sort();
     edges.dedup();
     edges
+}
+
+/// The placeholders [`compile`] fills, by name. Anything else written in braces
+/// is the command's own templating and passes through untouched — which is also
+/// how a misspelt `{{ modle }}` reaches a shell. The target manifest's checks
+/// read this list to tell the two apart (`crate::target`).
+pub const PLACEHOLDERS: &[&str] =
+    &["model", "unit", "partitions", "replace", "partition_column", "unique_key", "sql", "dialect"];
+
+/// Whether these options substitute `{{ sql }}` anywhere — the command or the env.
+/// Such options can only compile a plan the planner rendered SQL for.
+pub fn uses_sql(options: &CompileOptions) -> bool {
+    options
+        .command_template
+        .iter()
+        .chain(options.env.values())
+        .any(|t| t.contains("{{ sql }}") || t.contains("{{sql}}"))
 }
 
 /// Every placeholder's value for one model.
@@ -367,7 +432,7 @@ pub(crate) fn expand(template: &str, values: &BTreeMap<&'static str, String>) ->
 
 /// The planner's own facts, preserved on the task. The task name is sanitized and
 /// possibly suffixed, so it is not a reliable key back to the model — this is.
-fn task_input(model: &PlanModel) -> serde_json::Value {
+fn task_input(model: &PlanModel, provenance: Option<&Provenance>) -> serde_json::Value {
     let mut obj = serde_json::Map::new();
     obj.insert("model".into(), model.name.clone().into());
     match &model.reason {
@@ -412,6 +477,12 @@ fn task_input(model: &PlanModel) -> serde_json::Value {
         obj.insert("sql_statements".into(), sql.statements.clone().into());
         obj.insert("sql_atomic".into(), sql.atomic.into());
     }
+    // Where the plan came from, on every task: a run's tasks are what its API
+    // returns, so a rebuild is traced back to its commit and the CI run that held
+    // it for approval from any one of them.
+    if let Some(p) = provenance {
+        obj.insert("provenance".into(), serde_json::to_value(p).expect("provenance serializes"));
+    }
     serde_json::Value::Object(obj)
 }
 
@@ -442,4 +513,28 @@ pub(crate) fn unique_task_name(model: &str, taken: &mut BTreeSet<String>) -> Str
         }
     }
     unreachable!("an unbounded search for a free name cannot fall through")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [`PLACEHOLDERS`] is what the manifest checks call a known placeholder, and
+    /// [`placeholder_values`] is what `compile` actually fills. A name added to one
+    /// and not the other would have `validate` warn about a placeholder that works,
+    /// or stay silent about one that reaches the shell as written.
+    #[test]
+    fn the_placeholder_list_is_the_set_compile_fills() {
+        let model = PlanModel {
+            name: "m".into(),
+            reason: Reason::DirectlyChanged,
+            unit: Unit::FullModel,
+            depends_on: None,
+            replace: None,
+            sql: None,
+        };
+        let filled: BTreeSet<&str> = placeholder_values(&model).into_keys().collect();
+        let listed: BTreeSet<&str> = PLACEHOLDERS.iter().copied().collect();
+        assert_eq!(filled, listed);
+    }
 }

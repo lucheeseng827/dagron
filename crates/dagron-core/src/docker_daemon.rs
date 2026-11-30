@@ -20,7 +20,7 @@
 //!
 //! | Executor   | A daemon |
 //! |------------|----------|
-//! | Docker     | a service's container, privileged (or unprivileged on [`ENV_RUNTIME`]'s runtime), with the task's workspace and the operator's mounts at their own paths (but where a daemon keeps its own: [`OWN_PATHS`]) |
+//! | Docker     | a service's container, privileged (or unprivileged on [`ENV_RUNTIME`]'s runtime), with the task's workspace, its `/tmp` and the operator's mounts at their own paths (but where a daemon keeps its own: [`OWN_PATHS`]) |
 //! | Kubernetes | refused: a privileged sidecar is the cluster's policy to allow |
 //! | Local      | refused: a task there has no container to be beside |
 //!
@@ -29,6 +29,19 @@
 //! `docker run -v "$PWD:/src"` from the task finds the task's files. A
 //! `docker build .` sends its context to the daemon, and needs no such
 //! thing.
+//!
+//! **And its `/tmp`** ([`TMP_DIR`]). A hosted runner's steps and its
+//! daemon share one filesystem, and a step that makes a directory with
+//! `mktemp -d` and runs `docker run -v "$dir:/in"` has the daemon find it.
+//! So a task with a daemon and a workspace has a volume at `/tmp`, which
+//! the daemon has at its own `/tmp`: what the task writes there, the daemon
+//! can mount. (The volume is made with the workspace, by the init container:
+//! a task with no workspace and its daemon each keep their own.) This is
+//! all it shares: the rest of the task's filesystem (its `$HOME`, the
+//! image's directories) is the task's container's, and a path there that
+//! the task names to the daemon is an empty directory the daemon makes. The
+//! daemon was the task's to drive already, privileged; that it reads the
+//! task's `/tmp` gives the task nothing it did not have.
 //!
 //! **Unprivileged, on a runtime that makes it so.** Where the operator
 //! names a container runtime for it ([`ENV_RUNTIME`], Sysbox's
@@ -125,6 +138,10 @@ pub const HOST: &str = "tcp://127.0.0.1:2375";
 /// daemon would share one data root.
 pub const OWN_PATHS: &[&str] = &["/var/run", "/run", "/var/lib/docker"];
 
+/// Where a task with a daemon and the daemon share a volume, each at its
+/// own `/tmp`, so that what the task writes there the daemon can mount.
+pub const TMP_DIR: &str = "/tmp";
+
 /// The variable the Docker CLI reads the daemon's address from.
 pub const ENV_HOST: &str = "DOCKER_HOST";
 
@@ -213,6 +230,8 @@ pub fn service(image: &str) -> ServiceSpec {
         env: Vec::new(),
         ready: Some(Ready::Exec(vec!["docker".to_string(), "info".to_string()])),
         ready_timeout_secs: Some(READY_TIMEOUT_SECS),
+        ready_interval_secs: None,
+        ready_probe_timeout_secs: None,
         resources: None,
         daemon: true,
     }

@@ -75,6 +75,19 @@ Terraform.
 **`jq`** must be on the worker's PATH for `tf_stage` as well as `pulumi_stage`: the
 destroy guard reads the plan's JSON.
 
+**`dagron-step-tf`** (from 0.12.0) must be on the worker's PATH for `tf_stage`: it turns
+the plan into `plan_<env>/tfgraph.json`, the graph the Approvals page draws at the review,
+which the review binds with the plan's digest. See
+[`crates/dagron-step-tf`](../../crates/dagron-step-tf/).
+
+**No values reach a log or an artifact.** `tf_stage` keeps the saved plan beside the stack
+(`<tf_dir>/.terraform/dagron-plans/<run>/`, mode 700) with only its digest an artifact,
+sends the plan's text to /dev/null, and cuts apply's `Outputs:` from the log; `apply` checks
+the plan against its digest whether the stage is gated or not. `pulumi_stage` keeps the
+preview's JSON in a private temporary (only the counts and each step's op and URN are
+kept) and runs `pulumi up --suppress-outputs`. See
+[What reaches a log or an artifact](../terraform/README.md#what-reaches-a-log-or-an-artifact).
+
 **Pulumi is weaker than Terraform here, and the template says so.** Terraform
 applies the plan file that was reviewed. Pulumi's saved plans are experimental, so
 `pulumi_stage` pins the reviewed preview and a summary of its changes, and `apply`

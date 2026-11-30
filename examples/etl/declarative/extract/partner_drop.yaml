@@ -1,0 +1,68 @@
+# partner_drop: a partner's daily file, fetched from their SFTP server and
+# cleaned. Fetch → clean, two step tasks, no script and no image of its own:
+#
+#   fetch_orders   step: file-fetch   sftp://…/outbox/orders_<ds>.csv → raw/partner/orders/ds=…/orders.csv
+#   clean_orders   step: csv-clean    → clean/partner/orders/ds=…/orders.parquet
+#
+# The file lands as the partner sent it, byte for byte, whole or not at all; a
+# day the partner has not dropped yet fails the fetch (and dagron retries it,
+# `max_attempts`), rather than landing nothing as if it were empty.
+#
+# The partner's server is trusted by one key: `host_key` pins it, as
+# `ssh-keyscan -t ed25519 HOST` prints it after the host (check its
+# fingerprint with the partner, out of band). Replace the one below with
+# theirs. The private key is a dagron secret, PARTNER_SFTP_KEY (OpenSSH
+# format), never in the spec; the lake's keys are S3_ACCESS_KEY_ID and
+# S3_SECRET_ACCESS_KEY.
+#
+# `partner_host` decides where the private key is sent, and `lake` where the
+# data is written, so both are pinned to their one value (`enum`): a run
+# cannot move them. `ds` is held to a date.
+name: partner_drop
+tags: [etl, extract]
+parameters:
+  ds: "2026-11-17"
+  lake: s3://etl
+  partner_host: sftp.partner.example
+  s3_endpoint: http://minio:9000
+param_schema:
+  ds:           { required: true, pattern: '\d{4}-\d{2}-\d{2}', description: "the day, YYYY-MM-DD" }
+  lake:         { required: true, enum: ["s3://etl"], description: "where the lake is" }
+  partner_host: { required: true, enum: ["sftp.partner.example"], description: "the partner's SFTP server" }
+  s3_endpoint:  { required: true, enum: ["http://minio:9000"], description: "the lake's S3 endpoint" }
+task_defaults:
+  timeout_secs: 1800
+  max_attempts: 3
+  retry_delay_secs: 600
+  env:
+    - { name: AWS_ENDPOINT_URL, value: "{{ s3_endpoint }}" }
+    - { name: AWS_REGION,       value: us-east-1 }
+    - { name: AWS_ALLOW_HTTP,   value: "true" }
+    - { name: AWS_ACCESS_KEY_ID,     value_from: { secret: S3_ACCESS_KEY_ID } }
+    - { name: AWS_SECRET_ACCESS_KEY, value_from: { secret: S3_SECRET_ACCESS_KEY } }
+
+tasks:
+  - name: fetch_orders
+    step: file-fetch
+    env:
+      - { name: PARTNER_SFTP_KEY, value_from: { secret: PARTNER_SFTP_KEY } }
+    with:
+      source: "sftp://dagron@{{ partner_host }}/outbox/orders_{{ ds }}.csv"
+      auth: { private_key: PARTNER_SFTP_KEY }
+      host_key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJdD7y3aLq454yWBdwLWbieU1ebz9/cu7/QEXn9OIeZJ
+      output: "{{ lake }}/raw/partner/orders/ds={{ ds }}/orders.csv"
+      max_bytes: 1073741824
+
+  - name: clean_orders
+    depends_on: [fetch_orders]
+    step: csv-clean
+    with:
+      input: "{{ lake }}/raw/partner/orders/ds={{ ds }}/orders.csv"
+      output: "{{ lake }}/clean/partner/orders/ds={{ ds }}/orders.parquet"
+      rejects: "{{ lake }}/rejects/partner/orders/ds={{ ds }}/orders.csv"
+      recipe:
+        steps:
+          - transform: { "*": trim, email: lower }
+          - filter:    { order_id: not_null }
+          - cast:      { order_id: int, amount: decimal(2), ordered_at: timestamp }
+          - dedupe:    [order_id]

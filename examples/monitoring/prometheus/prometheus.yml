@@ -1,21 +1,70 @@
-# Scrapes the dagron engine's built-in Prometheus endpoint.
+# Scrapes the dagron engine's built-in Prometheus endpoint, and dagron-ci's.
 #
 # The engine exposes `GET /metrics` (text/plain; version=0.0.4) on its management
 # API when built with the `ops` feature and `API_ADDR` is set. In the root
 # compose stack the engine listens on `engine:8787` inside the `dagron-ui_default`
-# network — the target below. If you run the engine elsewhere, change `targets`
-# (or set it to `host.docker.internal:8787` when the engine runs on the host).
+# network. In compose.ci.yaml the engine, dagron-api and dagron-ci share the
+# `pod` service's network: with the overlay `compose.ci-engine.yaml` beside it,
+# the engine answers at `pod:8787` and dagron-ci at `pod:8090` on the network
+# `dagron-ci-metrics` (start this stack with DAGRON_NETWORK set to it,
+# README.md).
+#
+# Each target is found by its name in DNS, so a stack that is not running has
+# no target here, rather than one that is down: this stack joins one of the two
+# networks, and the dashboards count only the engines that are there. An engine
+# whose container is up and does not answer is down as ever. If you run the
+# engine elsewhere, change `names` and `port`, or use a `static_configs` target
+# (`host.docker.internal:8787` when the engine runs on the host).
 global:
   scrape_interval: 15s
   evaluation_interval: 15s
 
 scrape_configs:
+  # The root compose stack's engine.
   - job_name: dagron-engine
     metrics_path: /metrics
-    static_configs:
-      - targets: ["engine:8787"]
-        labels:
-          service: dagron-engine
-          # What a Kubernetes ServiceMonitor adds for you: the namespace the
-          # engine runs in. The dashboards group and filter by it.
-          namespace: dagron
+    dns_sd_configs:
+      - names: [engine]
+        type: A
+        port: 8787
+        refresh_interval: 30s
+    relabel_configs: &engine
+      # `instance` stays the address (ip:port), one for each replica a name
+      # resolves to; `target` is the name it was found by.
+      - source_labels: [__meta_dns_name]
+        target_label: target
+      - target_label: service
+        replacement: dagron-engine
+      # What a Kubernetes ServiceMonitor adds for you: the namespace the
+      # engine runs in. The dashboards group and filter by it.
+      - target_label: namespace
+        replacement: dagron
+
+  # compose.ci.yaml's engine, with compose.ci-engine.yaml: a job of its own,
+  # so that the Job filter says which stack an engine is in.
+  - job_name: dagron-ci-engine
+    metrics_path: /metrics
+    dns_sd_configs:
+      - names: [pod]
+        type: A
+        port: 8787
+        refresh_interval: 30s
+    relabel_configs: *engine
+
+  # dagron-ci's own /metrics, on its port (CI_LISTEN, 8090), unauthenticated
+  # like the engine's: the dagron-ci dashboard reads it beside the engine's.
+  # Under the Helm chart it is the `<release>-ci` Service.
+  - job_name: dagron-ci
+    metrics_path: /metrics
+    dns_sd_configs:
+      - names: [pod]
+        type: A
+        port: 8090
+        refresh_interval: 30s
+    relabel_configs:
+      - source_labels: [__meta_dns_name]
+        target_label: target
+      - target_label: service
+        replacement: dagron-ci
+      - target_label: namespace
+        replacement: dagron

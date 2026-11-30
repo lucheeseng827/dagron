@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { attemptReads } from "@/lib/attempts";
 import { getTaskAttempts } from "@/lib/dagron-api";
 import { errMsg } from "@/lib/err";
 import { absTime, timeAgo } from "@/lib/time";
@@ -160,13 +161,7 @@ export default function TaskIterations({
   );
 }
 
-/// What replaced an attempt, as the row says it.
-const REPLACED_BY: Record<string, string> = {
-  rerun: "rerun",
-  retry: "retried",
-  clear: "cleared",
-};
-
+/// One earlier attempt: how it ended, when, and its output on request.
 function AttemptRow({
   a,
   expanded,
@@ -176,21 +171,7 @@ function AttemptRow({
   expanded: boolean;
   onToggle: () => void;
 }) {
-  // A loop pass that simply hadn't converged yet is not a failure, and colouring
-  // them the same is how a healthy 30-iteration poll reads as 30 errors.
-  const loop = a.reason === "iteration";
-  // An attempt a rerun, a retry or a clear replaced says how it had ended, and
-  // what replaced it. One that had succeeded (a clear's) is not an error.
-  const replaced = a.reason === "rerun" || a.reason === "retry" || a.reason === "clear";
-  const ended = a.status ?? "ended";
-  const label = loop ? "loop pass" : replaced ? `${ended}, then ${REPLACED_BY[a.reason] ?? a.reason}` : "failed";
-  const color = loop
-    ? "var(--blue)"
-    : replaced && ended === "succeeded"
-      ? "var(--green)"
-      : replaced && ended !== "failed"
-        ? "var(--muted)"
-        : "var(--red)";
+  const { label, color } = attemptReads(a);
   return (
     <div style={{ border: "1px solid var(--border)", borderRadius: 5, overflow: "hidden" }}>
       <button

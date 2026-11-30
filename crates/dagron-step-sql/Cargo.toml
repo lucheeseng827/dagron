@@ -22,16 +22,25 @@ default = []
 # StarRocks (:9030), Doris, MySQL — the MySQL wire protocol via sqlx.
 # `any` too: one code path serves both wires, so the driver is chosen at runtime
 # from the DSN scheme rather than duplicated per backend.
-mysql = ["dep:sqlx", "sqlx/any", "sqlx/mysql"]
+mysql = ["dep:sqlx", "dep:log", "sqlx/any", "sqlx/mysql"]
 # Postgres, Redshift, Materialize, CockroachDB, Greenplum — one wire, many stores.
-postgres = ["dep:sqlx", "sqlx/any", "sqlx/postgres"]
+postgres = ["dep:sqlx", "dep:log", "sqlx/any", "sqlx/postgres"]
+# `SQL_MODE=export`: a query's rows into a file or an object (s3://, gs://,
+# az://) as CSV, JSON lines or Parquet, written by dagron-files, the same code
+# the clean step reads them with. Postgres, through COPY. The image has it.
+export = ["postgres", "dep:dagron-files", "dep:serde_yaml", "dep:csv", "dagron-files/object-store", "dagron-files/parquet", "dagron-files/compression"]
 
 [dependencies]
 # `process` and `io-util` are the DuckDB transport's: it runs the DuckDB CLI as a
-# child and feeds it the script on stdin.
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "process", "io-util"] }
+# child and feeds it the script on stdin. `signal` and `sync` are the stop's
+# (src/stop.rs): SIGTERM caught, and every transport told once its cancel is sent.
+# dagron-ci and dagron-runner already use both, so the lock is unchanged.
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "process", "io-util", "signal", "sync"] }
 serde_json = "1"
 anyhow = "1"
+# A `step: sql-export` task's `with:`, read by the rules dagron checks it by
+# when the workflow is saved; no I/O, no driver.
+dagron-extract = { path = "../dagron-extract" }
 tracing = "0.1"
 dagron-logging = { path = "../dagron-logging" }
 # The house feature set, matching the mirrored crates that already use it — a
@@ -61,6 +70,15 @@ futures-util = "0.3"
 # sibling crate is safe; forwarding dagron-core's would exile this crate from
 # `--workspace` and from CI.
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls"], optional = true }
+# The level sqlx's slow-statement line is said at (`log_slow_statements`) is a
+# `log` one. sqlx already depends on it, so the lock gains an edge only.
+log = { version = "0.4", optional = true }
+
+# `export` only: the files it lands (dagron-files), its `SQL_OUTPUT_OPTIONS`
+# (YAML, as the clean step's options are) and the CSV COPY sends.
+dagron-files = { path = "../dagron-files", optional = true }
+serde_yaml = { version = "0.9", optional = true }
+csv = { version = "1.3", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
@@ -68,3 +86,6 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
 # version and default features dagron-ci and dagron-runner already use, so the
 # lock gains an edge and no package.
 axum = "0.8"
+# Reading an exported Parquet back field by field (a null is no empty string):
+# the version dagron-files writes it with.
+parquet = { version = "53", default-features = false }

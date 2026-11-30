@@ -42,6 +42,8 @@ pub fn take_report(output: &mut String) -> Option<u64> {
 
 #[cfg(feature = "enterprise")]
 include!("tokens_ee.rs");
+#[cfg(feature = "enterprise")]
+include!("conversation_tokens_ee.rs");
 
 #[cfg(test)]
 mod tests {

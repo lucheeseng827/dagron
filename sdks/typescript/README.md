@@ -8,9 +8,10 @@ hand.
 - **Zero dependencies.** ESM, global `fetch`, Node 18+, hand-written `.d.ts`.
 - **Two layers:** `Dag` (a validating spec builder) and `Client` (a typed wrapper
   over the authenticated `dagron-api` gateway).
-- **Full coverage.** `0.9.0` covers the whole `dagron-api` HTTP surface and the
-  engine's whole `TaskSpec`, method for method with the Python SDK. The version
-  tracks the API version it speaks to, so `0.9.x` means "covers the 0.9 gateway".
+- **Full coverage.** `0.12.0` covers the client-facing `dagron-api` HTTP surface
+  and the engine's authoring `TaskSpec`, method for method with the Python SDK
+  (the Python SDK's `ROADMAP.md` lists what is deliberately left out). The version
+  tracks the API version it speaks to, so `0.12.x` means "covers the 0.12 gateway".
 
 ## Install
 
@@ -60,6 +61,39 @@ dag.task("run-build", { template: "build", arguments: { target: "debug" } });
 dag.approval("sign-off", { dependsOn: ["run-build"], timeoutSecs: 3600 });
 dag.sensor("settle", { duration: "5m", dependsOn: ["sign-off"] });
 dag.trigger("publish", "publish-artifacts", { dependsOn: ["settle"] });
+```
+
+A **step** task runs a step dagron knows (`csv-clean`, `sql-export`,
+`http-extract`, `file-fetch`, `connector`), which supplies the command and
+image; its config is emitted as `with:`. `listSteps()` says what a server
+knows, and `checkStep()` checks a config by the step's own rules before
+anything is saved:
+
+```ts
+const dag = new Dag("orders");
+const raw = dag.step("extract", "sql-export", {
+  engine: "postgres",
+  dsn: "postgres://shop@db:5432/shop", // the password comes from SQL_PASSWORD
+  query: "SELECT id, email FROM orders",
+  output: "s3://raw/orders/{{ day }}.csv",
+}, { env: [{ name: "SQL_PASSWORD", valueFrom: "shop-db-password" }] });
+dag.step("clean", "csv-clean@1", {
+  input: "s3://raw/orders/{{ day }}.csv",
+  output: "s3://clean/orders/{{ day }}.csv",
+  recipe: { steps: [{ filter: { email: "not_null" } }] },
+}, { dependsOn: [raw] });
+
+// A database beside a test task, its password a secret:
+dag.task("test", {
+  image: "rust:1",
+  command: ["cargo", "test"],
+  services: [{
+    name: "db",
+    image: "postgres:16-alpine",
+    ready: "pg_isready -h localhost",
+    env: [{ name: "POSTGRES_PASSWORD", valueFrom: "db-password" }],
+  }],
+});
 ```
 
 `toSpec()`/`toJSON()` validate the graph client-side — unique names, known deps,
@@ -119,7 +153,9 @@ try {
 **Runs** — `submitRun` · `listRuns` · `iterRuns` · `getRun` · `getRunSpec`
 · `getRunGraph` · `getRunLogs` · `getTaskLogs` · `cancelRun` · `rerunRun`
 · `resubmitRun` · `retryTask` · `clearTask` · `approveTask` · `rejectTask`
-· `listApprovals` · `streamRun` · `streamEvents` · `waitRun` · `waitForRun`
+· `listApprovals` · `streamRun` · `streamEvents` · `followRunLogs`
+· `followTaskLogs` · `getTaskAttempts` · `getTaskOutput` · `readTaskOutput` · `runAttestations` · `attestationChain`
+· `waitRun` · `waitForRun`
 · `setTriage` · `clearTriage` · `archiveRun` · `listArchivedRuns`
 · `getArchivedRun`
 
@@ -139,7 +175,9 @@ try {
 · `setDeadLetterSettings`
 
 **Data & artifacts** — `listDatasets` · `listDatasetEvents` · `putArtifact`
-· `getArtifact` · `artifactExists` · `syncArtifacts`
+· `getArtifact` · `artifactExists` · `listRunArtifacts` · `syncArtifacts`
+
+**Steps** — `listSteps` · `checkStep`
 
 **Dead letters & GitOps** — `listDeadLetters` · `redriveDeadLetter`
 · `discardDeadLetter` · `listGitRepos` · `connectGitRepo` · `setGitRepoAuth`

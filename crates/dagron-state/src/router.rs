@@ -63,6 +63,9 @@ pub enum SubmitError {
     Rejected(String),
     /// The host could not be reached or is not ready (→ 503).
     Unavailable(String),
+    /// The host is at a capacity limit and made no run: the same plan may be
+    /// taken once some of what it is running has finished (→ 429).
+    Busy(String),
     /// Anything else (→ 500).
     Internal(String),
 }
@@ -72,6 +75,7 @@ impl SubmitError {
         match self {
             Self::Rejected(m) => (StatusCode::BAD_REQUEST, m),
             Self::Unavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, m),
+            Self::Busy(m) => (StatusCode::TOO_MANY_REQUESTS, m),
             Self::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, m),
         }
     }

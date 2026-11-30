@@ -7,7 +7,6 @@ import LogLines, { type RenderedLine } from "@/components/logview/LogLines";
 import TaskIterations from "@/components/logview/TaskIterations";
 import CiLogView from "@/components/ci/CiLogView";
 import { hasCiSteps } from "@/lib/ci-log";
-import { getTaskLogs } from "@/lib/dagron-api";
 import { statusColor, statusLabel, type WaitingOn } from "@/lib/adapter";
 import {
   DEFAULT_LOG_LIMIT,
@@ -16,8 +15,9 @@ import {
   taskDuration,
   type LogFilterState,
 } from "@/lib/log-filter";
+import { useTaskLogTail } from "@/lib/task-tail";
 import { absTime, fromNow } from "@/lib/time";
-import type { LogLine, TaskLogs } from "@/types/dagron";
+import type { TaskLogs } from "@/types/dagron";
 
 export interface TaskPanelProps {
   runId: string;
@@ -45,18 +45,9 @@ export interface TaskPanelProps {
   onFilterChange: (next: LogFilterState) => void;
 }
 
-const TAIL_INTERVAL_MS = 2000;
-
-/// Right-side drawer: task detail + logs for the clicked node. Logs tail live:
-/// after the initial full fetch, output past `next_offset` is polled and
-/// appended until the task is terminal (`eof`) — no full-refetch flicker.
-///
-/// With a filter set, the server applies it *inside* each tailed slice, so the
-/// tail keeps working: only matching new lines are appended, while `next_offset`
-/// still advances over the raw text. Changing the filter restarts from offset 0
-/// — the earlier slices were filtered under the old predicate, and re-deriving
-/// them client-side would need the raw output the filter exists to avoid
-/// fetching.
+/// Right-side drawer: task detail + logs for the clicked node, tailed live
+/// (`useTaskLogTail`). A quick look: the log at full width, with a way around
+/// it, is the full-page log the header links to.
 export default function TaskPanel({
   runId,
   taskId,
@@ -71,108 +62,15 @@ export default function TaskPanel({
   filter,
   onFilterChange,
 }: TaskPanelProps) {
-  const [logs, setLogs] = useState<TaskLogs | null>(null);
-  const [output, setOutput] = useState("");
-  const [lines, setLines] = useState<LogLine[]>([]);
-  const [error, setError] = useState<string | null>(null);
+  const { logs, output, lines, seen, error } = useTaskLogTail(runId, taskId, filter);
   const paneRef = useRef<HTMLDivElement | null>(null);
   const preRef = useRef<HTMLPreElement | null>(null);
   const stepsRef = useRef<HTMLDivElement | null>(null);
   // A CI job's log reads by step. The raw text is one click away, for the
   // reader who wants it whole, or as the runner wrote it.
   const [raw, setRaw] = useState(false);
-  // Tail cursor lives in a ref so the poll interval reads the latest value.
-  const offsetRef = useRef(0);
-  // Running totals over every slice fetched so far. The server reports these per
-  // slice; a tailing pane needs them for the whole task, or the summary would
-  // reset to "0 of 12 lines" on each poll.
-  const [seen, setSeen] = useState({ total: 0, matched: 0, truncated: false });
 
   const filtering = isEmptyFilter(filter) ? false : true;
-  // Re-key the fetch effect on the filter's serialized form: a new object with
-  // the same fields must not restart the tail.
-  const filterKey = useMemo(() => JSON.stringify(filter), [filter]);
-
-  useEffect(() => {
-    if (!taskId) {
-      setLogs(null);
-      return;
-    }
-    let live = true;
-    let timer: ReturnType<typeof setInterval> | null = null;
-    // In-flight guard: if a poll outlives the 2s interval (slow endpoint), the
-    // next tick must not start a second fetch from the same offset — two
-    // concurrent reads of the same delta would append duplicated output.
-    let inFlight = false;
-    // Drop the previous task's logs immediately so stale status/output/actions
-    // (and a misdirected retry) can't show while the new fetch is in flight.
-    setLogs(null);
-    setOutput("");
-    setLines([]);
-    setSeen({ total: 0, matched: 0, truncated: false });
-    setError(null);
-    offsetRef.current = 0;
-
-    const stop = () => {
-      if (timer) clearInterval(timer);
-      timer = null;
-    };
-
-    const applyFull = (l: TaskLogs) => {
-      setLogs(l);
-      setOutput(l.output ?? "");
-      setLines(l.lines ?? []);
-      setSeen({ total: l.total, matched: l.matched, truncated: l.truncated });
-      offsetRef.current = l.next_offset;
-    };
-
-    const poll = async () => {
-      if (inFlight) return;
-      inFlight = true;
-      try {
-        const l = await getTaskLogs(runId, taskId, offsetRef.current, filter);
-        if (!live) return;
-        if (l.next_offset < offsetRef.current) {
-          // Output shrank — the task was retried/cleared and restarted from
-          // scratch. Resync with a full fetch instead of appending garbage.
-          const fresh = await getTaskLogs(runId, taskId, undefined, filter);
-          if (!live) return;
-          applyFull(fresh);
-        } else {
-          setLogs((prev) => (prev ? { ...prev, ...l, output: prev.output } : l));
-          if (l.output) setOutput((o) => o + l.output);
-          if (l.lines?.length) setLines((prev) => [...prev, ...l.lines!]);
-          setSeen((s) => ({
-            total: s.total + l.total,
-            matched: s.matched + l.matched,
-            truncated: s.truncated || l.truncated,
-          }));
-          offsetRef.current = l.next_offset;
-        }
-        if (l.eof) stop();
-      } catch (e) {
-        if (live) setError(String(e));
-        stop();
-      } finally {
-        inFlight = false;
-      }
-    };
-
-    getTaskLogs(runId, taskId, undefined, filter)
-      .then((l) => {
-        if (!live) return;
-        applyFull(l);
-        if (!l.eof) timer = setInterval(poll, TAIL_INTERVAL_MS);
-      })
-      .catch((e) => live && setError(String(e)));
-
-    return () => {
-      live = false;
-      stop();
-    };
-    // `filter` is covered by `filterKey`.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [runId, taskId, filterKey]);
 
   // Follow-scroll: stick to the bottom while new output streams in, but only
   // when the user is already near the bottom — don't fight an upward scroll.
@@ -218,9 +116,21 @@ export default function TaskPanel({
         gap: "0.75rem",
       }}
     >
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-        <strong>{logs?.name ?? "Task"}</strong>
-        <button onClick={onClose} className="dy-pill" style={{ cursor: "pointer" }}>
+      <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+        <strong style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+          {logs?.name ?? "Task"}
+        </strong>
+        {/* The drawer is a quick look. The full page has the width a log
+            needs, and its steps, a find and links to lines to get around it. */}
+        <Link
+          href={`/runs/job/?id=${encodeURIComponent(runId)}&task=${encodeURIComponent(logs?.name ?? taskId)}`}
+          className="dy-pill"
+          title="Open this task's log full page: every step, find in the log, links to lines"
+          style={{ whiteSpace: "nowrap" }}
+        >
+          ⤢ Full log
+        </Link>
+        <button onClick={onClose} className="dy-pill" style={{ cursor: "pointer" }} aria-label="Close">
           ✕
         </button>
       </div>

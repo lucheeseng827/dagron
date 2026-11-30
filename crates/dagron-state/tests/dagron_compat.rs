@@ -47,6 +47,7 @@ fn options() -> CompileOptions {
 #[test]
 fn a_compiled_plan_is_a_valid_dagron_workflow() {
     let env = PlanEnvelope {
+        provenance: None,
         plan: plan_of(vec![
             direct("stg_orders"),
             PlanModel {
@@ -80,6 +81,7 @@ fn sanitized_and_deduplicated_names_survive_dagron_validation() {
     // Duplicate task names are a parse-time rejection in dagron, so the collision
     // suffixing in `unique_task_name` has to hold up against the real validator.
     let env = PlanEnvelope {
+        provenance: None,
         plan: plan_of(vec![
             direct("analytics.stg_orders"),
             direct("analytics-stg_orders"),
@@ -105,6 +107,7 @@ fn a_sequential_plan_is_a_valid_chain() {
     let mut options = options();
     options.ordering = Ordering::Sequential;
     let env = PlanEnvelope {
+        provenance: None,
         plan: plan_of(vec![direct("a"), direct("b"), direct("c")]),
         graph: None,
         options,
@@ -122,6 +125,7 @@ fn a_multi_parent_plan_from_an_explicit_graph_validates() {
     graph_edges.insert("mart".to_string(), vec!["a".to_string(), "b".to_string()]);
 
     let env = PlanEnvelope {
+        provenance: None,
         plan: plan_of(vec![
             direct("a"),
             direct("b"),
@@ -167,7 +171,7 @@ fn multi_line_sql_in_env_survives_dagron_s_own_parser() {
     let mut opts = options();
     opts.command_template = vec!["dagron-step-sql".into()];
     opts.env = BTreeMap::from([("SQL_STATEMENT".to_string(), "{{ sql }}".to_string()), ("SQL_MODE".to_string(), "script".to_string())]);
-    let yaml = compile_yaml(&PlanEnvelope { plan: plan_of(vec![m]), graph: None, options: opts });
+    let yaml = compile_yaml(&PlanEnvelope { provenance: None, plan: plan_of(vec![m]), graph: None, options: opts });
     let graph = DagGraph::from_yaml(&yaml).unwrap_or_else(|e| panic!("dagron rejected it: {e}\n{yaml}"));
     let task = graph.task_spec("events").expect("task present");
     let value = task.env.iter().find(|e| e.name == "SQL_STATEMENT").map(|e| e.value.as_str());
@@ -181,7 +185,7 @@ fn a_secret_env_reaches_dagron_as_value_from_and_never_as_a_value() {
     opts.command_template = vec!["dagron-step-sql".into()];
     opts.env = BTreeMap::from([("SQL_ENGINE".to_string(), "postgres".to_string())]);
     opts.secret_env = BTreeMap::from([("SQL_PASSWORD".to_string(), "WAREHOUSE_PASSWORD".to_string())]);
-    let yaml = compile_yaml(&PlanEnvelope { plan: plan_of(vec![direct("events")]), graph: None, options: opts });
+    let yaml = compile_yaml(&PlanEnvelope { provenance: None, plan: plan_of(vec![direct("events")]), graph: None, options: opts });
     let graph = DagGraph::from_yaml(&yaml).unwrap_or_else(|e| panic!("dagron rejected it: {e}\n{yaml}"));
     let task = graph.task_spec("events").expect("task present");
     let password = task.env.iter().find(|e| e.name == "SQL_PASSWORD").expect("SQL_PASSWORD is set");
@@ -216,4 +220,73 @@ fn a_compiled_move_parses_and_validates_in_dagron() {
     let unload = graph.spec.tasks.iter().find(|t| t.name == "events__dt_2026-06-20__unload").unwrap();
     let script = unload.env.iter().find(|e| e.name == "SQL_STATEMENT").map(|e| e.value.clone()).unwrap_or_default();
     assert!(script.contains("\nATTACH '' AS freshet_pg (TYPE postgres, READ_ONLY);\n"), "the script survives YAML: {script}");
+}
+
+/// The shipped target manifest, compiled — its probe and a real plan joined
+/// with it — is a workflow dagron accepts, tags and all. The tags matter most:
+/// `target.prod` and `sha.<commit>` are dagron's spelling, and a colon would be
+/// refused at submit, after someone had approved the plan.
+#[test]
+fn the_example_target_compiles_to_workflows_dagron_accepts() {
+    use dagron_state::target;
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/state");
+    let loaded = target::load(&root.join(".dagron/state/prod.yaml")).expect("the example loads");
+    assert!(loaded.findings.is_ok() && loaded.findings.warnings.is_empty(), "{:?}", loaded.findings);
+
+    let probe = compile_yaml(&loaded.manifest.probe());
+    DagGraph::from_yaml(&probe).unwrap_or_else(|e| panic!("dagron refused the probe: {e}\n{probe}"));
+
+    let plan = serde_json::from_str(&std::fs::read_to_string(root.join("sample-plan.json")).unwrap()).unwrap();
+    let envelope = target::assemble(
+        &loaded.manifest,
+        loaded.graph.as_ref(),
+        plan,
+        &[],
+        &[],
+        dagron_state::compile::Provenance {
+            kind: dagron_state::compile::PlanKind::Restate,
+            repo: Some("github.com/acme/analytics".into()),
+            commit: Some("4b4708e725f29891d22b4c96af9f0a403ff51c7c".into()),
+            ci_run: Some("0190f0a0-0000-7000-8000-000000000009".into()),
+            ..Default::default()
+        },
+    )
+    .expect("the sample plan assembles");
+    let envelope: PlanEnvelope = serde_json::from_value(envelope).unwrap();
+    let yaml = compile_yaml(&envelope);
+    let graph = DagGraph::from_yaml(&yaml).unwrap_or_else(|e| panic!("dagron refused the plan: {e}\n{yaml}"));
+    assert_eq!(graph.spec.tasks.len(), 2, "{yaml}");
+    // The provenance travels on each task's input, through dagron's own parse.
+    for task in &graph.spec.tasks {
+        let input = task.input.as_ref().expect("a compiled task carries its input");
+        assert_eq!(input["provenance"]["commit"], "4b4708e725f29891d22b4c96af9f0a403ff51c7c", "{yaml}");
+        assert_eq!(input["provenance"]["kind"], "restate", "{yaml}");
+    }
+    assert!(graph.spec.tags.iter().any(|t| t == "state-restate"), "{:?}", graph.spec.tags);
+}
+
+/// `target::check_tag` mirrors `dagron_core::dag::validate_tag`. The two must
+/// give the same answer, or a manifest that validates is refused at submit.
+#[test]
+fn the_tag_rule_is_dagrons() {
+    for tag in [
+        "state-plan",
+        "target.prod",
+        "sha.4b4708e725f29891d22b4c96af9f0a403ff51c7c",
+        "ci-run.0190f0a0-0000-7000-8000-000000000009",
+        "sha:4b4708e",
+        "target:prod",
+        "has space",
+        "",
+        &"x".repeat(64),
+        &"x".repeat(65),
+        "ünïcode",
+    ] {
+        assert_eq!(
+            dagron_state::target::check_tag(tag).is_ok(),
+            dagron_core::dag::validate_tag(tag).is_ok(),
+            "dagron-state and dagron disagree on the tag {tag:?}"
+        );
+    }
 }

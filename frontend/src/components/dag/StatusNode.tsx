@@ -44,11 +44,17 @@ export interface StatusNodeData {
   templateTasks?: number;
   /// Container image the task runs in (editor view); shown as a badge line.
   dockerImage?: string;
+  /// The step a step task runs (`step: csv-clean`), shown where an image would
+  /// be: the step supplies its image.
+  step?: string;
   /// Editor view: the loop this task carries, already phrased by `describeLoop`.
   /// This row is what makes a one-node-many-rows task honest on the canvas — a
   /// `with_items:` step draws as a single node, and this is where it says so.
   /// Null / absent for an ordinary task, which then draws no loop row.
   loop?: { badge: string; title: string } | null;
+  /// Editor view: what the task does beyond a command (sensor, approval gate,
+  /// cache, hook, values read from earlier tasks), phrased by `describeKinds`.
+  kinds?: { badge: string; title: string }[];
   /// Run view: dispatch/finish instants, for the duration line on the node.
   scheduledAt?: string | null;
   finishedAt?: string | null;
@@ -147,7 +153,12 @@ export default function StatusNode({ data, sourcePosition, targetPosition }: Nod
           {d.templateTasks ? ` · ${d.templateTasks} tasks` : ""}
         </div>
       )}
-      {!isRef && d.dockerImage && (
+      {!isRef && d.step && (
+        <div style={SUBTITLE} title={`Runs the step ${d.step}, configured by with:`}>
+          ▤ {d.step}
+        </div>
+      )}
+      {!isRef && !d.step && d.dockerImage && (
         <div style={SUBTITLE} title={`Runs in container image: ${d.dockerImage}`}>
           ◳ {d.dockerImage}
         </div>
@@ -160,6 +171,11 @@ export default function StatusNode({ data, sourcePosition, targetPosition }: Nod
           {d.loop.badge}
         </div>
       )}
+      {d.kinds?.map((k) => (
+        <div key={k.badge} style={{ ...SUBTITLE, color: "var(--blue)" }} title={k.title}>
+          {k.badge}
+        </div>
+      ))}
       <div
         style={{
           ...ROW,

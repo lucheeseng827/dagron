@@ -1,0 +1,47 @@
+digraph G {
+  rankdir = "RL";
+  node [shape = rect, fontname = "sans-serif"];
+  "data.local_file.inventory" [label="data.local_file.inventory"];
+  "local_file.inventory" [label="local_file.inventory"];
+  "random_pet.stack" [label="random_pet.stack"];
+  "terraform_data.audit" [label="terraform_data.audit"];
+  "terraform_data.cert" [label="terraform_data.cert"];
+  "terraform_data.dns" [label="terraform_data.dns"];
+  subgraph "cluster_module.app" {
+    label = "module.app"
+    fontname = "sans-serif"
+    "module.app.random_password.api_token" [label="random_password.api_token"];
+    "module.app.terraform_data.service" [label="terraform_data.service"];
+  }
+  subgraph "cluster_module.cluster" {
+    label = "module.cluster"
+    fontname = "sans-serif"
+    "module.cluster.random_id.name" [label="random_id.name"];
+    "module.cluster.terraform_data.control_plane" [label="terraform_data.control_plane"];
+    "module.cluster.terraform_data.node_pool" [label="terraform_data.node_pool"];
+  }
+  subgraph "cluster_module.network" {
+    label = "module.network"
+    fontname = "sans-serif"
+    "module.network.terraform_data.nat" [label="terraform_data.nat"];
+    "module.network.terraform_data.vpc" [label="terraform_data.vpc"];
+  }
+  subgraph "cluster_module.network.module.subnets" {
+    label = "module.network.module.subnets"
+    fontname = "sans-serif"
+    "module.network.module.subnets.terraform_data.subnet" [label="terraform_data.subnet"];
+  }
+  "data.local_file.inventory" -> "local_file.inventory";
+  "local_file.inventory" -> "module.cluster.terraform_data.node_pool";
+  "terraform_data.audit" -> "data.local_file.inventory";
+  "terraform_data.cert" -> "terraform_data.dns";
+  "terraform_data.dns" -> "module.app.terraform_data.service";
+  "module.app.random_password.api_token" -> "module.cluster.terraform_data.node_pool";
+  "module.app.terraform_data.service" -> "module.app.random_password.api_token";
+  "module.cluster.terraform_data.control_plane" -> "module.cluster.random_id.name";
+  "module.cluster.terraform_data.control_plane" -> "module.network.module.subnets.terraform_data.subnet";
+  "module.cluster.terraform_data.node_pool" -> "module.cluster.terraform_data.control_plane";
+  "module.network.terraform_data.nat" -> "module.network.module.subnets.terraform_data.subnet";
+  "module.network.terraform_data.vpc" -> "random_pet.stack";
+  "module.network.module.subnets.terraform_data.subnet" -> "module.network.terraform_data.vpc";
+}

@@ -1,0 +1,94 @@
+# from_meltano_github: a Meltano project (the Singer tap tap-github into a
+# JSON-lines target), moved to dagron. dagron's connector step speaks
+# Airbyte's protocol, not Singer's (Singer is on the list to revisit), so the
+# move is to Airbyte's GitHub source, which reads the same API into streams
+# of the same names. Where a tap has no Airbyte counterpart, run Meltano itself
+# as an ordinary task instead (migrate/README.md shows how).
+#
+# The project it replaces (meltano.yml):
+#
+#   plugins:
+#     extractors:
+#       - name: tap-github
+#         config: { repositories: [acme/web, acme/api], start_date: "2024-01-01" }
+#         select: [issues.*, pull_requests.*, commits.*]
+#     loaders:
+#       - name: target-jsonl
+#   schedules:
+#     - { name: github-daily, extractor: tap-github, loader: target-jsonl, interval: "@daily" }
+#   # the token in .env: TAP_GITHUB_AUTH_TOKEN=ghp_…
+#
+# How each part maps:
+#
+#   extractor + config     → step: connector, docker_image airbyte/source-github,
+#                            with.config as its spec names it (repositories is a
+#                            list, start_date a timestamp; the token goes under
+#                            credentials)
+#   select: [stream.*]     → with.streams
+#   the loader             → with.output, a prefix in the lake
+#   the token in .env      → a dagron secret, written { from_env: GITHUB_TOKEN }
+#   the STATE Meltano kept → none yet: each run reads from `since`
+#   interval: "@daily"     → a dagron schedule: "0 0 3 * * *"
+#
+# Field names differ between the tap and the connector here and there: check a
+# landed sample (dagron-step-csv preview --input …/issues.ndjson) before
+# porting a downstream recipe or query.
+#
+# Needs: the Docker or Kubernetes executor with DAGRON_CI_EXEC_IMAGE set, and
+# the dagron secrets GITHUB_TOKEN (a personal access token that can read the
+# repositories), LAKE_ACCESS_KEY_ID and LAKE_SECRET_ACCESS_KEY.
+# airbyte/source-github is licensed ELv2.
+name: from-meltano-github
+tags: [etl, extract, migrate]
+parameters:
+  ds: "2026-11-20"
+  since: "2024-01-01"
+  lake: s3://acme-lake
+param_schema:
+  ds:    { required: true, pattern: '\d{4}-\d{2}-\d{2}', description: "the day this run lands, YYYY-MM-DD" }
+  since: { required: true, pattern: '\d{4}-\d{2}-\d{2}', description: "where GitHub is read from, YYYY-MM-DD" }
+  lake:  { required: true, enum: ["s3://acme-lake"], description: "the lake (pinned: a run cannot send the data elsewhere)" }
+task_defaults:
+  timeout_secs: 3600
+  max_attempts: 3
+  retry_delay_secs: 300
+  env:
+    - { name: AWS_REGION,            value: us-east-1 }
+    - { name: AWS_ACCESS_KEY_ID,     value_from: { secret: LAKE_ACCESS_KEY_ID } }
+    - { name: AWS_SECRET_ACCESS_KEY, value_from: { secret: LAKE_SECRET_ACCESS_KEY } }
+
+tasks:
+  - name: extract
+    step: connector
+    docker_image: airbyte/source-github:2.8.7
+    env:
+      - { name: GITHUB_TOKEN, value_from: { secret: GITHUB_TOKEN } }
+    with:
+      config:
+        credentials:
+          option_title: PAT Credentials
+          personal_access_token: { from_env: GITHUB_TOKEN }
+        repositories: [acme/web, acme/api]
+        start_date: "{{ since }}T00:00:00Z"
+      streams: [issues, pull_requests, commits]
+      output: "{{ lake }}/raw/github/ds={{ ds }}/"
+
+  # One row per issue: who opened it (user.login, read flattened), its state
+  # and its times. The connector adds the repository each record came from.
+  - name: clean_issues
+    depends_on: [extract]
+    step: csv-clean
+    with:
+      input:
+        url: "{{ lake }}/raw/github/ds={{ ds }}/issues.ndjson"
+        columns: [repository, number, title, state, user.login, comments, created_at, updated_at, closed_at]
+        unknown: ignore
+      output: "{{ lake }}/clean/github/issues/ds={{ ds }}/issues.parquet"
+      rejects: "{{ lake }}/rejects/github/issues/ds={{ ds }}/issues.csv"
+      recipe:
+        steps:
+          - rename:    { user.login: author }
+          - transform: { title: trim, state: lower }
+          - filter:    { repository: not_null, number: not_null }
+          - cast:      { number: int, comments: int, created_at: timestamp, updated_at: timestamp, closed_at: timestamp }
+          - dedupe:    [repository, number]

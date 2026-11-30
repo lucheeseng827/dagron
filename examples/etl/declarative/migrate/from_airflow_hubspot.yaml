@@ -1,0 +1,122 @@
+# from_airflow_hubspot: an Airflow DAG that triggers an Airbyte sync and then
+# cleans its output with pandas, moved to dagron. The sync becomes a
+# `step: connector` task (the same connector image, with no Airbyte server to
+# trigger), and each PythonOperator a `csv-clean` recipe.
+#
+# The DAG it replaces (Airflow 2, the Airbyte provider):
+#
+#   default_args = {"retries": 2, "retry_delay": timedelta(minutes=5),
+#                   "execution_timeout": timedelta(hours=1)}
+#   with DAG("hubspot_daily", schedule="30 2 * * *", start_date=datetime(2024, 1, 1),
+#            catchup=False, default_args=default_args):
+#       sync = AirbyteTriggerSyncOperator(task_id="sync_hubspot",
+#                                         airbyte_conn_id="airbyte", connection_id="…")
+#       contacts = PythonOperator(task_id="clean_contacts", python_callable=clean_contacts)
+#       companies = PythonOperator(task_id="clean_companies", python_callable=clean_companies)
+#       sync >> [contacts, companies]
+#
+# How each part maps:
+#
+#   schedule="30 2 * * *"             → a dagron schedule, seconds first:
+#                                       ./etl.sh schedule from-airflow-hubspot "0 30 2 * * *"
+#   retries=2                         → max_attempts: 3 (Airflow counts retries,
+#                                       dagron counts attempts)
+#   retry_delay=5 min                 → retry_delay_secs: 300
+#   execution_timeout=1 h             → timeout_secs: 3600
+#   `sync >> [contacts, companies]`   → depends_on: [extract]; the two cleans run
+#                                       side by side
+#   {{ ds }} / catchup / backfill     → the `ds` parameter: a scheduled run passes
+#                                       its UTC date, a backfill is a run with another
+#   an Airflow Connection or Variable → a dagron secret, given to the task in env:
+#   XCom between tasks                → files in the lake, at paths that name the day
+#   the Airbyte server and connection → nothing: the connector runs as the task
+#
+# Needs: the Docker or Kubernetes executor with DAGRON_CI_EXEC_IMAGE set, and
+# the dagron secrets HUBSPOT_TOKEN (a private app's access token),
+# LAKE_ACCESS_KEY_ID and LAKE_SECRET_ACCESS_KEY. airbyte/source-hubspot is
+# licensed ELv2.
+name: from-airflow-hubspot
+tags: [etl, extract, migrate]
+parameters:
+  ds: "2026-11-20"
+  since: "2024-01-01"
+  lake: s3://acme-lake
+param_schema:
+  ds:    { required: true, pattern: '\d{4}-\d{2}-\d{2}', description: "the day this run lands, YYYY-MM-DD" }
+  since: { required: true, pattern: '\d{4}-\d{2}-\d{2}', description: "where HubSpot is read from, YYYY-MM-DD" }
+  lake:  { required: true, enum: ["s3://acme-lake"], description: "the lake (pinned: a run cannot send the data elsewhere)" }
+task_defaults:
+  timeout_secs: 3600
+  max_attempts: 3
+  retry_delay_secs: 300
+  env:
+    - { name: AWS_REGION,            value: us-east-1 }
+    - { name: AWS_ACCESS_KEY_ID,     value_from: { secret: LAKE_ACCESS_KEY_ID } }
+    - { name: AWS_SECRET_ACCESS_KEY, value_from: { secret: LAKE_SECRET_ACCESS_KEY } }
+
+tasks:
+  - name: extract
+    step: connector
+    docker_image: airbyte/source-hubspot:6.14.3
+    env:
+      - { name: HUBSPOT_TOKEN, value_from: { secret: HUBSPOT_TOKEN } }
+    with:
+      config:
+        # One of the connector's auth choices, by the title its spec gives it.
+        credentials:
+          credentials_title: Private App Credentials
+          access_token: { from_env: HUBSPOT_TOKEN }
+        start_date: "{{ since }}T00:00:00Z"
+      streams: [contacts, companies]
+      output: "{{ lake }}/raw/hubspot/ds={{ ds }}/"
+
+  # clean_contacts() was pandas: pick the columns, lower-case the email, drop
+  # rows without one, one row per contact. The connector lifts each record's
+  # `properties` to top-level `properties_*` fields.
+  - name: clean_contacts
+    depends_on: [extract]
+    step: csv-clean
+    with:
+      input:
+        url: "{{ lake }}/raw/hubspot/ds={{ ds }}/contacts.ndjson"
+        columns: [id, properties_email, properties_firstname, properties_lastname, properties_lifecyclestage, createdAt, updatedAt, archived]
+        unknown: ignore
+      output: "{{ lake }}/clean/hubspot/contacts/ds={{ ds }}/contacts.parquet"
+      rejects: "{{ lake }}/rejects/hubspot/contacts/ds={{ ds }}/contacts.csv"
+      recipe:
+        steps:
+          - rename:
+              properties_email: email
+              properties_firstname: first_name
+              properties_lastname: last_name
+              properties_lifecyclestage: lifecycle_stage
+              createdAt: created_at
+              updatedAt: updated_at
+          - transform: { email: [trim, lower], first_name: trim, last_name: trim }
+          - filter:    { email: not_null, archived: "!= true" }
+          - drop:      [archived]
+          - cast:      { id: int, created_at: timestamp, updated_at: timestamp }
+          - dedupe:    [id]
+
+  - name: clean_companies
+    depends_on: [extract]
+    step: csv-clean
+    with:
+      input:
+        url: "{{ lake }}/raw/hubspot/ds={{ ds }}/companies.ndjson"
+        columns: [id, properties_name, properties_domain, properties_industry, createdAt, updatedAt]
+        unknown: ignore
+      output: "{{ lake }}/clean/hubspot/companies/ds={{ ds }}/companies.parquet"
+      rejects: "{{ lake }}/rejects/hubspot/companies/ds={{ ds }}/companies.csv"
+      recipe:
+        steps:
+          - rename:
+              properties_name: name
+              properties_domain: domain
+              properties_industry: industry
+              createdAt: created_at
+              updatedAt: updated_at
+          - transform: { name: trim, domain: [trim, lower] }
+          - filter:    { id: not_null }
+          - cast:      { id: int, created_at: timestamp, updated_at: timestamp }
+          - dedupe:    [id]

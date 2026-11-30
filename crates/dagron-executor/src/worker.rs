@@ -13,7 +13,7 @@ use tracing::Instrument;
 
 use crate::checkout::{CheckoutTokens, Credential, TokenRequest};
 use crate::executor::{
-    ClaimLost, ExecContext, Executor, LogChunk, LogSink, TeardownUnseen, MAX_STOP_GRACE_SECS,
+    ClaimLost, ExecContext, Executor, LogChunk, LogSink, TeardownUnseen, STOP_CONFIRM_SECS,
 };
 use dagron_core::dag::TaskSpec;
 use dagron_core::metrics::Metrics;
@@ -43,21 +43,43 @@ pub trait LeaseKeeper: Send + Sync + 'static {
 /// constant only backs [`WorkerPool::new`], which runs without a keeper anyway.
 const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(10);
 
-/// The longest a worker waits for an executor to stop and remove an attempt
-/// whose claim is gone: the longest grace a task may name, and two minutes for
-/// the backend's own calls. Each backend bounds its teardown inside this (the
-/// Kubernetes one, at the longest grace, by a minute); it is here for an
-/// executor that does not hear the stop at all.
-///
-/// Past it the worker stops waiting, and says so: nothing saw the work stop.
-/// What keeps a later claim from running beside such a leftover is that
-/// claim's own dispatch: it stops and removes what a lower fence left, and
-/// starts nothing until it has seen it gone.
-const TEARDOWN_CAP: Duration = Duration::from_secs(MAX_STOP_GRACE_SECS + 120);
+/// What the worker's wait for a stop adds to [`STOP_CONFIRM_SECS`] past the
+/// task's grace: the few seconds the Docker and Kubernetes executors add to
+/// the grace they give a container or a pod, and a few for a backend that
+/// gave up at its own bound to say so before the worker gives up at this one.
+const STOP_CAP_SLACK_SECS: u64 = 10;
 
-/// [`TEARDOWN_CAP`], or what a test set in its place: no test can wait twelve
-/// minutes for an executor that never stops.
-fn teardown_cap() -> Duration {
+/// The longest a worker waits for an execution that was told to stop (its
+/// claim lost, or a stop asked of it), and for a teardown dispatch: the
+/// task's grace ([`ExecContext::stop_grace_secs`]), and
+/// [`STOP_CONFIRM_SECS`] and [`STOP_CAP_SLACK_SECS`] past it. Each backend
+/// bounds its own stop inside this; it is here for one that does not, or
+/// does not hear the stop at all.
+///
+/// Past it the worker stops waiting, and says so: the stop was not
+/// confirmed ([`ClaimLost::unseen`]). The execution is not dropped: it goes
+/// on in the background, to see its teardown through if it can, and says
+/// in the engine's log how that went. What keeps a later claim from running
+/// beside a leftover is that claim's own dispatch: it stops and removes what
+/// a lower fence left, and starts nothing until it has seen it gone.
+/// The reason a failed attempt records, told which clock killed it where that
+/// was the default: a task that names no `timeout_secs` gets
+/// [`DEFAULT_TASK_TIMEOUT_SECS`](crate::executor::DEFAULT_TASK_TIMEOUT_SECS),
+/// short for a model or tool call, and "timed out after 25s" alone does not
+/// say the fix is a field on the task. The kill itself is unchanged, so it is
+/// still a timeout to `retry_on_timeout` and the fault classes.
+fn timed_out_on(msg: String, timed_out: bool, default_clock: bool) -> String {
+    if timed_out && default_clock {
+        format!(
+            "{msg} — the default clock for a task that names no `timeout_secs`; \
+             set `timeout_secs` on the task for work that needs longer (a model or tool call often does)"
+        )
+    } else {
+        msg
+    }
+}
+
+fn stop_cap(ctx: &ExecContext) -> Duration {
     #[cfg(test)]
     {
         let ms = tests::TEARDOWN_CAP_MS.load(Ordering::Relaxed);
@@ -65,7 +87,141 @@ fn teardown_cap() -> Duration {
             return Duration::from_millis(ms);
         }
     }
-    TEARDOWN_CAP
+    Duration::from_secs(ctx.stop_grace_secs() + STOP_CONFIRM_SECS + STOP_CAP_SLACK_SECS)
+}
+
+/// One dispatch, seen through: its execution (or its teardown alone) to its
+/// end, its lease renewed meanwhile where there is a keeper, and a stop
+/// waited for no longer than [`stop_cap`].
+///
+/// Losing the claim ends the execution: the run was cancelled or ran past
+/// its deadline, a gang sibling's cancel took the task along, or another
+/// scheduler holds it now. Ceasing to wait is not that. Dropping the future
+/// left a container or a pod running with nobody waiting on it, so the
+/// executor is told ([`crate::executor::Stop`]) and given the time to stop
+/// and remove what this attempt made, and to reap a local process. This slot
+/// is busy until it has: the work is not over because its row says so. The
+/// same holds of a stop the engine asks for from outside (its sweep of the
+/// tasks asked to stop), which reaches the execution through the same
+/// signal.
+async fn see_through(
+    executor: Arc<dyn Executor>,
+    ctx: Arc<ExecContext>,
+    teardown: bool,
+    lease: Option<(&dyn LeaseKeeper, &String, &String, i64)>,
+    heartbeat_every: Duration,
+) -> Result<crate::executor::ExecOutput> {
+    let stop = ctx.stop.clone();
+    let cap = stop_cap(&ctx);
+    // Owned, so that it can go on in the background past the cap.
+    let mut exec = Box::pin({
+        let ctx = Arc::clone(&ctx);
+        async move { run(executor.as_ref(), &ctx, teardown).await }
+    });
+    let mut heartbeat = tokio::time::interval(heartbeat_every);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    heartbeat.tick().await; // the immediate first tick — skip it
+
+    // When the stop began: a teardown is one from its start.
+    let mut stopping: Option<Instant> = teardown.then(Instant::now);
+    // Whether the lease said the claim is gone.
+    let mut lost = false;
+    loop {
+        let deadline = stopping.map(|at| tokio::time::Instant::from_std(at + cap));
+        tokio::select! {
+            res = &mut exec => {
+                // Told to stop, whether or not the branch below heard it
+                // first: an execution that ends on the stop wakes with it.
+                let told = stopping.or_else(|| stop.is_requested().then(Instant::now));
+                let Some(at) = told else { return res };
+                let took_ms = at.elapsed().as_millis();
+                return match res {
+                    // The executor stopped, and could not see the work gone: a
+                    // stop or a removal that failed or was not answered. Its
+                    // word, passed on as it is; the executor has logged the
+                    // reason.
+                    Err(e) if e.is::<TeardownUnseen>() => {
+                        tracing::warn!(
+                            took_ms,
+                            "the task's work was told to stop and was not seen to; what it \
+                             started may still be running"
+                        );
+                        Err(e)
+                    }
+                    // A success the work reached by itself, in the moment
+                    // after it was told: the task's own, and said as it is.
+                    // What it did is done; said as a stop, an engine that is
+                    // shutting down would hand the task on to be run again,
+                    // and a deploy or a publish would happen twice. (A task a
+                    // cancel asked to stop is settled `cancelled` by the row's
+                    // own guard, and is not run again either.) Not where the
+                    // claim is lost: the row is another's.
+                    Ok(o) if o.success && !lost => {
+                        tracing::info!(took_ms, "the task's work succeeded as it was told to stop");
+                        Ok(o)
+                    }
+                    // Stopped and removed (or reaped). Or over by itself with
+                    // a failure or its timeout in the moment after it was
+                    // told, which the stop may well have caused: no result of
+                    // the task's, and said as a stop. A stop the engine asked
+                    // of its own accord (it is shutting down) has no row
+                    // behind it, and a failure said here would spend the
+                    // task's attempt where it should have been handed on.
+                    _ => {
+                        tracing::info!(took_ms, lost, "the task's work was stopped, and seen to stop");
+                        Err(anyhow::Error::new(ClaimLost))
+                    }
+                };
+            }
+            _ = stop.requested(), if stopping.is_none() => {
+                stopping = Some(Instant::now());
+            }
+            _ = async {
+                match deadline {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                tracing::warn!(
+                    cap_secs = cap.as_secs(),
+                    "the task's work was told to stop, and its stop was not confirmed in time: \
+                     no longer waiting on it here. Its executor goes on stopping it in the \
+                     background; what it started may still be running"
+                );
+                tokio::spawn(async move {
+                    match exec.await {
+                        Err(e) if e.is::<ClaimLost>() && !e.is::<TeardownUnseen>() => tracing::warn!(
+                            "a stop that was not confirmed in time has been seen through since"
+                        ),
+                        Err(e) => tracing::warn!(error = %format!("{e:#}"), "a stop that was not confirmed in time ended"),
+                        Ok(_) => tracing::warn!("a stop that was not confirmed in time ended with the task's own end"),
+                    }
+                });
+                return Err(ClaimLost::unseen(format!(
+                    "its stop was not confirmed within {} s",
+                    cap.as_secs()
+                )));
+            }
+            // Renewed while the work stops too, until the claim is lost: a
+            // stop may take longer than a lease (its grace and the
+            // confirmation's bound), and a lease that lapsed meanwhile would
+            // let another engine claim the task while its work is still here.
+            _ = heartbeat.tick(), if !lost => {
+                let Some((keeper, task_id, worker_id, fence)) = lease else { continue };
+                match keeper.renew(task_id, worker_id, fence).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        lost = true;
+                        stop.request();
+                        stopping.get_or_insert_with(Instant::now);
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "lease heartbeat failed (transient) — task keeps running");
+                    }
+                }
+            }
+        }
+    }
 }
 
 // ── Result type (produced by workers, consumed by the reconcile loop) ─────────
@@ -111,6 +267,11 @@ pub struct TaskResult {
     /// retried (`retry_on_timeout`, default true). The retry branch reads it
     /// alongside `timed_out` so it never re-parses the spec (#24).
     pub retry_on_timeout: bool,
+    /// Whether this failure may be tried again at all. `false` for a local
+    /// task's timeout or failure whose process was not seen to go
+    /// ([`crate::executor::EndUnconfirmed`]): its next attempt could run
+    /// beside it. `true` for every other result.
+    pub retryable: bool,
     /// Per-claim fencing token (the post-claim `version`). Mutations only apply
     /// if the row still carries this version, so a stale attempt whose lease was
     /// reclaimed — even by this same process — cannot overwrite a newer attempt.
@@ -360,10 +521,11 @@ impl Actor for WorkerActor {
 
             // Secret masking (#8): mask any sensitive task-env values out of the
             // captured output *before* it is persisted or surfaced. Built from
-            // this task's env, so it covers every executor backend centrally;
+            // this task's env and its services', so it covers every executor
+            // backend centrally;
             // and from the checkout's credential, which the task never holds
             // but a fetch's error could repeat.
-            let redactor = crate::redact::Redactor::from_task_env(&p.ctx.env).with_values(
+            let redactor = crate::redact::Redactor::from_task_env(&p.ctx.masked_env()).with_values(
                 p.ctx
                     .checkout_credential
                     .iter()
@@ -386,92 +548,36 @@ impl Actor for WorkerActor {
             // test never exercised. Recorded whether the task succeeds or errors.
             let started = Instant::now();
 
-            // Heartbeat while the task runs: renew the claim's lease on an
-            // interval so a task may outlive the claim-time lease window
-            // (long training jobs, stream consumers). A transient renew error
-            // is only logged: the task is healthy, and if the lease lapses
-            // anyway the fencing token voids our result.
-            //
-            // Losing the claim ends the execution: the run was cancelled or
-            // ran past its deadline, a gang sibling's cancel took the task
-            // along, or another scheduler holds it now. Ceasing to wait is
-            // not that. Dropping the future ends a local child and leaves a
-            // container or a pod running with nobody waiting on it, so the
-            // executor is told ([`Stop`]) and given the time to stop and
-            // remove what this attempt made. This slot is busy until it has:
-            // the work is not over because its row says so.
-            let result = match (&minted, &lease_keeper) {
-                (Err(e), _) => Err(anyhow::anyhow!("the workspace's checkout credential: {e:#}")),
-                (Ok(()), None) => run(executor.as_ref(), &p.ctx, p.teardown).await,
-                (Ok(()), Some(keeper)) => {
-                    let stop = p.ctx.stop.clone();
-                    let exec_fut = run(executor.as_ref(), &p.ctx, p.teardown);
-                    tokio::pin!(exec_fut);
-                    let mut heartbeat = tokio::time::interval(heartbeat_every);
-                    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                    heartbeat.tick().await; // the immediate first tick — skip it
-                    loop {
-                        tokio::select! {
-                            res = &mut exec_fut => break res,
-                            _ = heartbeat.tick() => {
-                                match keeper.renew(&p.task_id, &p.worker_id, p.fence).await {
-                                    Ok(true) => {}
-                                    Ok(false) => {
-                                        stop.request();
-                                        let stopping = Instant::now();
-                                        let cap = teardown_cap();
-                                        match tokio::time::timeout(cap, &mut exec_fut).await {
-                                            // The executor stopped, and could not see the
-                                            // work gone: a stop or a removal that failed or
-                                            // was not answered. Its word, passed on as it
-                                            // is; the executor has logged the reason.
-                                            Ok(Err(e)) if e.is::<TeardownUnseen>() => {
-                                                tracing::warn!(
-                                                    took_ms = stopping.elapsed().as_millis(),
-                                                    "the task's claim was lost and its work was not \
-                                                     seen to stop; what it started may still be running"
-                                                );
-                                                break Err(e);
-                                            }
-                                            // Stopped and removed. Or over by itself before
-                                            // it heard, with what any attempt that ends leaves.
-                                            Ok(_) => {
-                                                tracing::info!(
-                                                    took_ms = stopping.elapsed().as_millis(),
-                                                    "the task's claim was lost; its work was stopped"
-                                                );
-                                                break Err(anyhow::Error::new(ClaimLost));
-                                            }
-                                            // An executor that does not hear the stop: its
-                                            // execution is dropped, as it was before there
-                                            // was one to hear. Said as it is: nothing saw
-                                            // the work stop, and this attempt's result must
-                                            // not say it did.
-                                            Err(_) => {
-                                                tracing::warn!(
-                                                    cap_secs = cap.as_secs(),
-                                                    "the task's claim was lost and its executor did not \
-                                                     stop in time; no longer waiting on it, and what it \
-                                                     started may still be running"
-                                                );
-                                                break Err(ClaimLost::unseen(format!(
-                                                    "its executor did not stop within {} s",
-                                                    cap.as_secs()
-                                                )));
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        tracing::warn!(error = %e, "lease heartbeat failed (transient) — task keeps running");
-                                    }
-                                }
-                            }
-                        }
-                    }
+            // What is wanted of the context once the attempt is over. The
+            // context itself goes to the execution, which may go on after
+            // this worker has stopped waiting for it (below).
+            let checkout_credential = p.ctx.checkout_credential.clone();
+            let action_credentials = p.ctx.action_credentials.clone();
+            let log_sink = p.ctx.log_sink.clone();
+            let confined = p.ctx.confinement.is_some();
+            // A task that names no `timeout_secs` runs on the default clock,
+            // and a deadline kill of it should say so (see `timed_out_on`).
+            let default_clock = p.ctx.timeout_secs.is_none();
+            let ctx = Arc::new(std::mem::replace(
+                &mut p.ctx,
+                ExecContext::new(Vec::new(), None, None),
+            ));
+
+            let result = match &minted {
+                Err(e) => Err(anyhow::anyhow!("the workspace's checkout credential: {e:#}")),
+                Ok(()) => {
+                    see_through(
+                        Arc::clone(&executor),
+                        ctx,
+                        p.teardown,
+                        lease_keeper.as_deref().map(|keeper| (keeper, &p.task_id, &p.worker_id, p.fence)),
+                        heartbeat_every,
+                    )
+                    .await
                 }
             };
             if let (Some(tokens), Some(credential)) =
-                (&checkout_tokens, p.ctx.checkout_credential.take())
+                (&checkout_tokens, checkout_credential)
             {
                 revoke_checkout_credential(Arc::clone(tokens), credential);
             }
@@ -479,7 +585,7 @@ impl Actor for WorkerActor {
                 revoke_checkout_credential(Arc::clone(tokens), token);
             }
             if let Some(tokens) = &checkout_tokens {
-                for (_, credential) in std::mem::take(&mut p.ctx.action_credentials) {
+                for (_, credential) in action_credentials {
                     revoke_checkout_credential(Arc::clone(tokens), credential);
                 }
             }
@@ -496,6 +602,9 @@ impl Actor for WorkerActor {
             // Work that stopped because it was told to, and whether anyone
             // saw it go: the reconcile loop settles a task that was asked to
             // stop on this, not on what else the result says.
+            // A failure whose process was not seen to go is not tried again.
+            let retryable =
+                !matches!(&result, Err(e) if e.is::<crate::executor::EndUnconfirmed>());
             let stopped = match &result {
                 Err(e) if e.is::<TeardownUnseen>() => Stopped::Unseen,
                 Err(e) if e.is::<ClaimLost>() => Stopped::Gone,
@@ -509,7 +618,7 @@ impl Actor for WorkerActor {
             // any late chunk. Not where nothing ran, nor a teardown that was
             // not seen through. And a log that reached its cap is counted,
             // with what it left out.
-            if let Some(sink) = &p.ctx.log_sink {
+            if let Some(sink) = &log_sink {
                 if !backpressure && stopped != Stopped::Unseen {
                     sink.close();
                 }
@@ -543,7 +652,7 @@ impl Actor for WorkerActor {
                     let timed_out = e.is::<crate::executor::TimeoutError>();
                     // The error string (e.g. a failed connection URL) can carry a
                     // secret too — mask it before it is logged or stored.
-                    let msg = redactor.redact(&e.to_string()).into_owned();
+                    let msg = timed_out_on(redactor.redact(&e.to_string()).into_owned(), timed_out, default_clock);
                     // A claim that was lost is no failure of the task's, and
                     // its row is another's to write now: said once above, and
                     // kept out of the task's log.
@@ -557,7 +666,7 @@ impl Actor for WorkerActor {
                     // log as well, which the log views read first.
                     // As a note: a log that reached its cap still ends on
                     // why the attempt failed.
-                    if let (Some(sink), false) = (&p.ctx.log_sink, claim_lost) {
+                    if let (Some(sink), false) = (&log_sink, claim_lost) {
                         sink.note(&format!("{msg}
 "));
                     }
@@ -590,12 +699,13 @@ impl Actor for WorkerActor {
                 retry_delay_secs: p.retry_delay_secs,
                 retry_max_delay_secs: p.retry_max_delay_secs,
                 retry_on_timeout: p.retry_on_timeout,
+                retryable,
                 fence: p.fence,
                 finished: Instant::now(),
                 spec: p.spec,
                 stopped,
                 teardown: p.teardown,
-                confined: p.ctx.confinement.is_some(),
+                confined,
             }).is_err() {
                 tracing::warn!("result channel closed — reconcile loop may have exited");
             }
@@ -1225,7 +1335,7 @@ mod tests {
         }
     }
 
-    /// What a test sets [`teardown_cap`] to, in milliseconds; 0 for the real one.
+    /// What a test sets [`stop_cap`] to, in milliseconds; 0 for the real one.
     pub(super) static TEARDOWN_CAP_MS: std::sync::atomic::AtomicU64 =
         std::sync::atomic::AtomicU64::new(0);
 
@@ -1352,11 +1462,13 @@ mod tests {
         assert_eq!(result.fence, 1, "under the claim that is gone, so it is applied to nothing");
     }
 
-    /// An executor that never hears the stop is waited on up to the cap and
-    /// then dropped, which is all that was ever done before: a slot is not
-    /// lost for good to a backend that will not stop.
+    /// An executor that never hears the stop is waited on up to the cap, and
+    /// then no longer: a slot is not lost for good to a backend that will
+    /// not stop, and the result says the stop was not confirmed. The
+    /// execution is not dropped there: it goes on in the background, where a
+    /// backend that is slow to stop can still see its teardown through.
     #[tokio::test]
-    async fn an_executor_that_does_not_stop_is_dropped_once_the_cap_is_out() {
+    async fn an_executor_that_does_not_stop_is_left_to_the_background_once_the_cap_is_out() {
         let dropped: Arc<AtomicBool> = Arc::default();
         let executor = Arc::new(Running {
             hears: false,
@@ -1367,12 +1479,14 @@ mod tests {
         });
         let (result, took) = lose_the_claim(executor.clone(), Duration::from_millis(200)).await;
         assert!(took >= Duration::from_millis(200), "the cap was waited out: {took:?}");
-        assert!(dropped.load(Ordering::SeqCst), "and the execution dropped");
+        assert!(!dropped.load(Ordering::SeqCst), "the execution goes on in the background");
         assert!(!executor.stopped.load(Ordering::SeqCst));
         assert!(!result.success);
+        assert_eq!(result.stopped, Stopped::Unseen);
         // Nothing saw the work stop, and the result does not say it did.
         let said = result.output.unwrap_or_default();
         assert!(said.contains("may still be running"), "{said}");
+        assert!(said.contains("its stop was not confirmed within"), "{said}");
         assert_ne!(said, ClaimLost.to_string());
     }
 
@@ -1426,14 +1540,24 @@ mod tests {
     /// One dispatch through a pool of one with no lease keeper: the result,
     /// and the stop signal the dispatch carried.
     async fn dispatch_one(
-        executor: Arc<Tearing>,
+        executor: Arc<dyn Executor>,
         teardown: bool,
         stop_after: Option<Duration>,
+    ) -> TaskResult {
+        dispatch_on_clock(executor, teardown, stop_after, Some(600)).await
+    }
+
+    /// [`dispatch_one`], for a task that names `timeout_secs` (or not).
+    async fn dispatch_on_clock(
+        executor: Arc<dyn Executor>,
+        teardown: bool,
+        stop_after: Option<Duration>,
+        timeout_secs: Option<u64>,
     ) -> TaskResult {
         let _one = ONE_POOL.lock().await;
         let mut pool = WorkerPool::new(1, executor, Arc::new(Metrics::new())).await.unwrap();
         let (result_tx, mut results) = tokio::sync::mpsc::unbounded_channel();
-        let ctx = ExecContext::new(vec!["sleep".into(), "600".into()], Some(600), None);
+        let ctx = ExecContext::new(vec!["sleep".into(), "600".into()], timeout_secs, None);
         let stop = ctx.stop.clone();
         pool.dispatch(DispatchPayload {
             task_id: "t-1".into(),
@@ -1516,6 +1640,197 @@ mod tests {
         assert_eq!(executor.torn_down.load(Ordering::SeqCst), 0, "an execution tears itself down");
         assert_eq!(result.stopped, Stopped::Gone);
         assert!(!result.teardown && !result.success);
+    }
+
+    /// A task that ends with a failure of its own in the moment after it was
+    /// told to stop.
+    struct FailsWhenTold;
+
+    #[async_trait]
+    impl Executor for FailsWhenTold {
+        async fn execute(&self, ctx: &ExecContext) -> Result<ExecOutput> {
+            ctx.stop.requested().await;
+            Err(anyhow::anyhow!("exited 143"))
+        }
+    }
+
+    /// Work told to stop that then ends by itself, a failure here, is said
+    /// as a stop, not as the task's failure. The engine tells its work to
+    /// stop when it is shutting down, with no row asked to stop behind it:
+    /// a failure said then would spend the task's attempt, where the task
+    /// should go to another engine untouched.
+    #[tokio::test]
+    async fn work_that_fails_after_it_was_told_to_stop_is_said_as_a_stop() {
+        let result =
+            dispatch_one(Arc::new(FailsWhenTold), false, Some(Duration::from_millis(100))).await;
+        assert_eq!(result.stopped, Stopped::Gone);
+        assert!(!result.success && !result.timed_out && !result.backpressure);
+        assert_eq!(result.output.as_deref(), Some(ClaimLost.to_string().as_str()));
+    }
+
+    /// A task that finishes its work, successfully, in the moment after it
+    /// was told to stop.
+    struct SucceedsWhenTold;
+
+    #[async_trait]
+    impl Executor for SucceedsWhenTold {
+        async fn execute(&self, ctx: &ExecContext) -> Result<ExecOutput> {
+            ctx.stop.requested().await;
+            Ok(ExecOutput {
+                success: true,
+                output: "deployed".into(),
+                dropped: 0,
+            })
+        }
+    }
+
+    /// Work that succeeds right after an engine that is shutting down told
+    /// it to stop keeps its success: the result is the task's own, which the
+    /// engine marks succeeded (its row was asked nothing), so its
+    /// dependents go on and it is never run again. Said as a stop, it would
+    /// be handed to another engine and run twice.
+    #[tokio::test]
+    async fn work_that_succeeds_after_it_was_told_to_stop_keeps_its_success() {
+        let result =
+            dispatch_one(Arc::new(SucceedsWhenTold), false, Some(Duration::from_millis(100)))
+                .await;
+        assert_eq!(result.stopped, Stopped::No, "the task's own result, not a stop");
+        assert!(result.success && !result.timed_out && !result.backpressure);
+        assert_eq!(result.output.as_deref(), Some("deployed"));
+        assert!(result.retryable);
+    }
+
+    /// A task that timed out and whose process was not seen to go.
+    struct TimedOutUnseen;
+
+    #[async_trait]
+    impl Executor for TimedOutUnseen {
+        async fn execute(&self, _ctx: &ExecContext) -> Result<ExecOutput> {
+            Err(anyhow::Error::new(crate::executor::TimeoutError { secs: 1 })
+                .context(crate::executor::EndUnconfirmed("pid 7 still there".into())))
+        }
+    }
+
+    /// A timeout whose process was not seen to go is a timeout the engine
+    /// does not try again: its next attempt could run beside it.
+    #[tokio::test]
+    async fn a_timeout_whose_process_was_not_seen_to_go_is_not_to_be_tried_again() {
+        let result = dispatch_one(Arc::new(TimedOutUnseen), false, None).await;
+        assert!(result.timed_out && !result.success);
+        assert_eq!(result.stopped, Stopped::No);
+        assert!(!result.retryable, "not to be tried again");
+    }
+
+    /// A plain deadline kill.
+    struct TimesOut;
+
+    #[async_trait]
+    impl Executor for TimesOut {
+        async fn execute(&self, _ctx: &ExecContext) -> Result<ExecOutput> {
+            Err(anyhow::Error::new(crate::executor::TimeoutError { secs: 25 }))
+        }
+    }
+
+    /// A task on the default clock that is killed on it is told which clock
+    /// and what to set, and is still a timeout: what `retry_on_timeout` and
+    /// the fault classes read.
+    #[tokio::test]
+    async fn a_kill_on_the_default_clock_says_so_and_is_still_a_timeout() {
+        let result = dispatch_on_clock(Arc::new(TimesOut), false, None, None).await;
+        assert!(result.timed_out && !result.success);
+        let out = result.output.unwrap_or_default();
+        assert!(out.starts_with("command timed out after 25s"), "{out}");
+        assert!(out.contains("names no `timeout_secs`"), "{out}");
+
+        // A clock the task named is its own choice: said as before.
+        let named = dispatch_on_clock(Arc::new(TimesOut), false, None, Some(25)).await;
+        assert!(named.timed_out);
+        assert_eq!(named.output.as_deref(), Some("command timed out after 25s"));
+    }
+
+    /// Only a timeout on the default clock is told so.
+    #[test]
+    fn only_a_kill_on_the_default_clock_names_the_field() {
+        let said = |timed_out, default_clock| timed_out_on("x".into(), timed_out, default_clock);
+        assert!(said(true, true).contains("`timeout_secs`"));
+        assert_eq!(said(true, false), "x", "a clock the task named is its own choice");
+        assert_eq!(said(false, true), "x", "not a timeout");
+    }
+
+    /// Counts its renewals, and always renews.
+    #[derive(Default)]
+    struct Counting(AtomicUsize);
+
+    #[async_trait]
+    impl LeaseKeeper for Counting {
+        async fn renew(&self, _task_id: &str, _worker_id: &str, _fence: i64) -> Result<bool> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        }
+    }
+
+    /// The lease is renewed while the work stops, not only while it runs: a
+    /// stop can take longer than a lease, and a lease that lapsed meanwhile
+    /// would let another engine claim the task while its work is still here.
+    #[tokio::test]
+    async fn the_lease_is_renewed_while_the_work_stops() {
+        let _one = ONE_POOL.lock().await;
+        let executor = Arc::new(Running {
+            hears: true,
+            unseen: false,
+            teardown: Duration::from_millis(600),
+            stopped: AtomicBool::new(false),
+            dropped: Arc::default(),
+        });
+        let keeper = Arc::new(Counting::default());
+        let mut pool = WorkerPool::with_lease_keeper(
+            1,
+            executor.clone(),
+            Arc::new(Metrics::new()),
+            Some(keeper.clone()),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap();
+        let (result_tx, mut results) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = ExecContext::new(vec!["sleep".into(), "600".into()], Some(600), None);
+        let stop = ctx.stop.clone();
+        pool.dispatch(DispatchPayload {
+            task_id: "t-1".into(),
+            worker_id: "w-1".into(),
+            ctx,
+            attempt: 0,
+            max_attempts: 1,
+            retry_delay_secs: 0,
+            retry_max_delay_secs: None,
+            retry_on_timeout: true,
+            fence: 1,
+            spec: None,
+            teardown: false,
+            result_tx,
+            log_tx: None,
+        })
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stop.request();
+        let at_stop = keeper.0.load(Ordering::SeqCst);
+        let result = tokio::time::timeout(Duration::from_secs(30), results.recv())
+            .await
+            .expect("a result within 30 s")
+            .expect("a result");
+        let renewed_while_stopping = keeper.0.load(Ordering::SeqCst) - at_stop;
+        assert_eq!(result.stopped, Stopped::Gone);
+        assert!(executor.stopped.load(Ordering::SeqCst));
+        assert!(
+            renewed_while_stopping >= 5,
+            "renewed {renewed_while_stopping} times in a 600 ms stop, every 20 ms"
+        );
+        for worker in &pool.workers {
+            worker.stop(None);
+        }
+        for handle in std::mem::take(&mut pool._handles) {
+            let _ = handle.await;
+        }
     }
 
     /// How a task that wrote past its log's cap ends.

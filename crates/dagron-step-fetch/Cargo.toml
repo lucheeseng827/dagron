@@ -1,0 +1,39 @@
+[package]
+name = "dagron-step-fetch"
+version = "0.1.0"
+edition = "2021"
+# MSRV — see the root Cargo.toml for how 1.88 was measured.
+rust-version = "1.88"
+description = "dagron file-fetch step — copy a partner's file drop (SFTP, FTPS, HTTPS) into the landing location, byte for byte, each file whole."
+
+[[bin]]
+name = "dagron-step-fetch"
+path = "src/main.rs"
+
+[features]
+default = []
+object-store = ["dagron-files/object-store"]
+
+[dependencies]
+dagron-extract = { path = "../dagron-extract" }
+dagron-files = { path = "../dagron-files" }
+dagron-logging = { path = "../dagron-logging" }
+serde_json = "1"
+serde_yaml = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "stream"] }
+# FTPS: a blocking client on rustls with ring, as reqwest's TLS is here.
+suppaftp = { version = "13", default-features = false, features = ["rustls-ring"] }
+# FTPS's roots where `ca_cert` pins none: the system's, as reqwest's are.
+rustls-native-certs = "0.8"
+# The TLS configuration FTPS and a pinned HTTPS source share, named directly
+# rather than through suppaftp's re-export. It must be the rustls reqwest and
+# suppaftp build on (0.23): suppaftp's `RustlsConnector` takes this type, so a
+# split fails to compile; reqwest's `use_preconfigured_tls` checks it only at
+# run time, which the HTTPS `ca_cert` test catches.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# The runtime the client runs on (a request races the stop: `select!`).
+tokio = { version = "1", features = ["rt", "time", "macros"] }
+
+[target.'cfg(unix)'.dependencies]
+# The stop: SIGTERM recorded in an atomic, so the output is dropped, not left.
+libc = "0.2"

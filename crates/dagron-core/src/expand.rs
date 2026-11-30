@@ -57,6 +57,66 @@ pub fn max_tasks_per_run() -> usize {
         .unwrap_or(MAX_TASKS)
 }
 
+/// Where an expansion stopped because it passed the task rows it was given
+/// room for: what `MAX_INFLIGHT_TASKS` leaves of its cap once those in
+/// flight are counted (SCALE_ROADMAP 0.6). Not a fault in the spec: the same
+/// run may fit once some of those in flight have finished. Expansion stops
+/// as soon as it passes the room, so a run far larger than it is refused
+/// having built no more than the room's worth of tasks, where it was built
+/// whole first and refused after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PastTheRoom {
+    /// The task rows there was room for.
+    pub room: usize,
+}
+
+impl std::fmt::Display for PastTheRoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the run expands past the {} task rows there is room for", self.room)
+    }
+}
+
+impl std::error::Error for PastTheRoom {}
+
+/// What an expansion may still build: tasks under the per-run ceiling
+/// ([`max_tasks_per_run`]), and, where a room is given, task rows under it.
+/// A `gang:` task is one task and `size` rows, as [`crate::dag::DagGraph::task_row_count`]
+/// counts it.
+struct Budget {
+    tasks: usize,
+    rows: Option<usize>,
+    room: usize,
+}
+
+impl Budget {
+    fn new(room: Option<usize>) -> Budget {
+        Budget {
+            tasks: max_tasks_per_run(),
+            rows: room,
+            room: room.unwrap_or(0),
+        }
+    }
+
+    /// Take one leaf task from the budget, or say which bound it passes.
+    fn take(&mut self, task: &TaskSpec) -> Result<()> {
+        if self.tasks == 0 {
+            bail!(
+                "expansion exceeded {} tasks (fan-out × recursion blow-up?)",
+                max_tasks_per_run()
+            );
+        }
+        if let Some(rows) = &mut self.rows {
+            let these = task.gang.as_ref().map_or(1, |g| g.size as usize);
+            if *rows < these {
+                return Err(PastTheRoom { room: self.room }.into());
+            }
+            *rows -= these;
+        }
+        self.tasks -= 1;
+        Ok(())
+    }
+}
+
 /// Result of expanding one task (or a list of tasks): the produced leaf tasks
 /// plus the boundary node-name sets used to rewire dependencies.
 struct Expanded {
@@ -78,7 +138,13 @@ impl Expanded {
 }
 
 /// Expand all template calls in `spec` into a flat, leaf-only [`DagSpec`].
-pub fn expand(mut spec: DagSpec) -> Result<DagSpec> {
+pub fn expand(spec: DagSpec) -> Result<DagSpec> {
+    expand_within(spec, None)
+}
+
+/// [`expand`], stopping with [`PastTheRoom`] as soon as the run's task rows
+/// pass `room`, where one is given.
+pub fn expand_within(mut spec: DagSpec, room: Option<usize>) -> Result<DagSpec> {
     if !spec.uses.is_empty() {
         bail!(
             "`use: [{}]` was not resolved — template libraries are imported by dagron-api when a \
@@ -104,7 +170,7 @@ pub fn expand(mut spec: DagSpec) -> Result<DagSpec> {
         }
     }
 
-    let mut budget = max_tasks_per_run();
+    let mut budget = Budget::new(room);
     let mut e = expand_list(&spec.tasks, "", &spec.parameters, 0, &templates, &mut budget)?;
 
     wire_hooks(&mut e.tasks)?;
@@ -118,12 +184,14 @@ pub fn expand(mut spec: DagSpec) -> Result<DagSpec> {
         templates: vec![],
         uses: vec![],
         tags: spec.tags,
+        team: spec.team.as_deref().map(|t| substitute(t, &spec.parameters)),
         run_timeout_secs: spec.run_timeout_secs,
         max_active_runs: spec.max_active_runs,
         when_full: spec.when_full,
         concurrency_key: spec.concurrency_key.as_deref().map(|k| substitute(k, &spec.parameters)),
         // Carried through, not consumed here. The local `budget` above is the
-        // operator's global anti-blowup ceiling (DAGRON_MAX_TASKS_PER_RUN); this
+        // operator's global anti-blowup ceiling (DAGRON_MAX_TASKS_PER_RUN), and
+        // the in-flight room where one is given; this
         // is the *author's* declared ceiling for this workflow, and it is
         // checked against the expanded result in `DagGraph::from_spec`.
         budget: spec.budget,
@@ -172,7 +240,9 @@ fn apply_task_defaults(tasks: &mut [TaskSpec], d: &crate::dag::TaskDefaults) {
         if t.timeout_secs.is_none() {
             t.timeout_secs = d.timeout_secs;
         }
-        if t.docker_image.is_none() {
+        // Not onto a step task: the step names its own image, and a
+        // workflow's default image (python:3.12, say) is not one it runs in.
+        if t.docker_image.is_none() && t.step.is_none() {
             t.docker_image = d.docker_image.clone();
         }
         // Not onto a template call: a call hands its template its arguments
@@ -195,7 +265,7 @@ fn apply_task_defaults(tasks: &mut [TaskSpec], d: &crate::dag::TaskDefaults) {
         }
         if !d.env.is_empty() {
             let mut env = d.env.clone();
-            env.extend(t.env.drain(..));
+            env.append(&mut t.env);
             t.env = env;
         }
     }
@@ -262,7 +332,7 @@ fn expand_list(
     ctx: &BTreeMap<String, String>,
     depth: usize,
     templates: &BTreeMap<String, &TemplateSpec>,
-    budget: &mut usize,
+    budget: &mut Budget,
 ) -> Result<Expanded> {
     // Expand each task on its own first (deps wired in a second pass).
     let mut per: BTreeMap<String, Expanded> = BTreeMap::new();
@@ -330,6 +400,10 @@ fn expand_list(
                         from.task = row.clone();
                     }
                 }
+                // And the producer a fan-out counted at run time reads.
+                if let Some(row) = task.with_output_of.as_ref().and_then(|p| renamed.get(p)) {
+                    task.with_output_of = Some(row.clone());
+                }
             }
             out_tasks.push(task);
         }
@@ -353,13 +427,30 @@ fn expand_one(
     ctx: &BTreeMap<String, String>,
     depth: usize,
     templates: &BTreeMap<String, &TemplateSpec>,
-    budget: &mut usize,
+    budget: &mut Budget,
 ) -> Result<Expanded> {
     let is_call = task.template.is_some();
+    if task.with.is_some() && task.step.is_none() {
+        bail!("task '{}' sets `with:` but no `step:` — `with:` configures the step a task names", task.name);
+    }
+    // A step task (`step: csv-clean`) is a leaf whose command the step
+    // supplies, so it too is exempt from the command/template rule, and is
+    // nothing else at the same time.
+    if let Some(step) = &task.step {
+        if is_call || task.runs_no_command() {
+            bail!(
+                "task '{}' runs the step '{step}', so it cannot also be a `template` call or a \
+                 `type:` task",
+                task.name
+            );
+        }
+        if !task.command.is_empty() {
+            bail!("task '{}' cannot set a `command`: the step '{step}' supplies it", task.name);
+        }
+    } else if task.is_approval() {
     // An approval gate (#19) is a leaf that carries no command — it waits for a
     // human — so it is exempt from the "exactly one of command/template" rule
     // (but it still may not be a template call).
-    if task.is_approval() {
         if is_call {
             bail!("approval task '{}' cannot also be a `template` call", task.name);
         }
@@ -383,7 +474,16 @@ fn expand_one(
         if !task.command.is_empty() {
             bail!("wait task '{}' cannot set a `command` (it defers on a timer)", task.name);
         }
-    } else if is_call == !task.command.is_empty() {
+    } else if task.is_agent() {
+        // A message to an agent is a commandless leaf the engine sends and
+        // parks on.
+        if is_call {
+            bail!("agent task '{}' cannot also be a `template` call", task.name);
+        }
+        if !task.command.is_empty() {
+            bail!("agent task '{}' cannot set a `command` (it messages an agent)", task.name);
+        }
+    } else if is_call != task.command.is_empty() {
         bail!(
             "task '{}' must set exactly one of `command` (leaf) or `template` (call)",
             task.name
@@ -616,14 +716,12 @@ fn expand_one(
         let inst = if is_call {
             expand_call(task, &base, &inst_ctx, depth, templates, budget)?
         } else {
-            if *budget == 0 {
-                bail!(
-                    "expansion exceeded {} tasks (fan-out × recursion blow-up?)",
-                    max_tasks_per_run()
-                );
-            }
-            *budget -= 1;
-            let leaf = build_leaf(task, &base, &inst_ctx, runtime_when.clone());
+            budget.take(task)?;
+            let mut leaf = build_leaf(task, &base, &inst_ctx, runtime_when.clone());
+            // Checked here, with this instance's values filled in: a recipe
+            // passed into a template as an argument only exists now.
+            crate::steps::into_leaf(&mut leaf)
+                .map_err(|e| crate::steps::StepError(format!("task '{base}': {e}")))?;
             Expanded { roots: vec![base.clone()], exits: vec![base], tasks: vec![leaf] }
         };
         acc.roots.extend(inst.roots);
@@ -790,7 +888,7 @@ fn expand_call(
     inst_ctx: &BTreeMap<String, String>,
     depth: usize,
     templates: &BTreeMap<String, &TemplateSpec>,
-    budget: &mut usize,
+    budget: &mut Budget,
 ) -> Result<Expanded> {
     if depth + 1 > MAX_DEPTH {
         bail!(
@@ -843,6 +941,9 @@ fn build_leaf(
             url: w.url.as_ref().map(|u| substitute(u, ctx)),
             dataset: w.dataset.as_ref().map(|d| substitute(d, ctx)),
         }),
+        // A message to an agent templates as a wait sensor does: its key and
+        // every string of its message.
+        agent: task.agent.as_ref().map(|a| a.substituted(ctx)),
         approval_timeout_secs: task.approval_timeout_secs,
         approval_on_timeout: task.approval_on_timeout.clone(),
         approval_message: task.approval_message.as_ref().map(|m| substitute(m, ctx)),
@@ -991,6 +1092,10 @@ fn build_leaf(
         // Produced datasets template per instance (`{{ item }}` / `{{ params.* }}`),
         // so a fan-out can record per-shard dataset updates.
         produces: task.produces.iter().map(|u| substitute(u, ctx)).collect(),
+        // A step task's, filled in; [`crate::steps::into_leaf`] then makes the
+        // leaf ordinary.
+        step: task.step.clone(),
+        with: task.with.as_ref().map(|w| substitute_json(w, ctx)),
         // call-only fields never survive on a leaf; a runtime `when` (task
         // output refs) is the one gate that does — the engine consumes it.
         template: None,
@@ -1114,6 +1219,17 @@ fn plain(v: &Value) -> String {
         Value::Bool(b) => b.to_string(),
         Value::Null => String::new(),
         other => other.to_string(),
+    }
+}
+
+/// [`substitute`] in every string of a JSON value (keys are left as written).
+pub fn substitute_json(v: &serde_json::Value, ctx: &BTreeMap<String, String>) -> serde_json::Value {
+    use serde_json::Value;
+    match v {
+        Value::String(s) => Value::String(substitute(s, ctx)),
+        Value::Array(a) => Value::Array(a.iter().map(|x| substitute_json(x, ctx)).collect()),
+        Value::Object(o) => Value::Object(o.iter().map(|(k, x)| (k.clone(), substitute_json(x, ctx))).collect()),
+        other => other.clone(),
     }
 }
 
@@ -1327,10 +1443,8 @@ fn eval_membership(expr: &str) -> Option<bool> {
     let head = expr[..open].trim_end();
     let (lhs, negate) = if let Some(l) = head.strip_suffix(" not in") {
         (l, true)
-    } else if let Some(l) = head.strip_suffix(" in") {
-        (l, false)
     } else {
-        return None;
+        (head.strip_suffix(" in")?, false)
     };
     let lhs = lhs.trim();
     let body = &expr[open + 1..expr.len() - 1];
@@ -1419,6 +1533,30 @@ mod tests {
     }
     fn expanded(yaml: &str) -> DagSpec {
         expand(serde_yaml::from_str(yaml).unwrap()).unwrap()
+    }
+
+    /// Expanded within a room, a run stops as soon as its task rows pass it,
+    /// and is refused as past the room, not as a spec at fault; a gang is
+    /// its size in rows; one that fits is expanded as it is without a room.
+    #[test]
+    fn a_run_past_its_room_stops_there() {
+        let items: Vec<String> = (0..1000).map(|i| format!("\"i{i}\"")).collect();
+        let wide = format!(
+            "name: w\ntasks:\n  - name: t\n    command: [\"true\"]\n    with_items: [{}]\n",
+            items.join(", ")
+        );
+        let spec = |yaml: &str| serde_yaml::from_str::<DagSpec>(yaml).unwrap();
+        let past = expand_within(spec(&wide), Some(10)).unwrap_err();
+        assert_eq!(past.downcast_ref::<PastTheRoom>(), Some(&PastTheRoom { room: 10 }));
+        assert_eq!(expand_within(spec(&wide), Some(1000)).unwrap().tasks.len(), 1000);
+        assert_eq!(expand_within(spec(&wide), None).unwrap().tasks.len(), 1000);
+
+        let gangs = "name: g\ntasks:\n  - { name: a, command: [\"true\"], gang: { size: 4 } }\n  \
+                     - { name: b, command: [\"true\"], gang: { size: 4 } }\n  \
+                     - { name: c, command: [\"true\"], gang: { size: 4 } }\n";
+        let past = expand_within(spec(gangs), Some(11)).unwrap_err();
+        assert_eq!(past.downcast_ref::<PastTheRoom>(), Some(&PastTheRoom { room: 11 }));
+        assert_eq!(expand_within(spec(gangs), Some(12)).unwrap().tasks.len(), 3);
     }
 
     #[test]
