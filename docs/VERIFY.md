@@ -9,7 +9,9 @@ checksums file is all it has.
 
 ## How it is signed
 
-With [cosign](https://docs.sigstore.dev/), and with no key. A release
+With [cosign](https://docs.sigstore.dev/) v3, and with no key. Use cosign
+3.0 or later to check one: the release workflows sign with cosign 3, whose
+bundle format cosign 2 does not read (it reports `no signatures found`). A release
 workflow on GitHub is given a short-lived token that says which repository,
 workflow and ref it is running for. Sigstore issues a certificate for that
 identity, good for minutes, and the signature is made with it and recorded in

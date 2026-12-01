@@ -6,7 +6,27 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
-## [0.12.0] - 2026-12-03
+## [0.12.1] - 2026-12-01
+
+A documentation release. The code is 0.12.0's: nothing to migrate, and an
+image or binary pinned at 0.12.0 runs the same as 0.12.1.
+
+### Added
+- **`docs/AGENTS.md`: agents and conversations, as 0.12 has them.** A
+  conversation's inbox, state and step journal; the Python worker that serves
+  it and every `ctx` call, `ctx.llm` among them; the `type: agent` task; the
+  agent registry and an agent's isolation floor; the routes and settings; and
+  what 0.12 does not do. Its examples pass `dagron validate`.
+- **`docs/CONNECTORS.md` and `docs/ETL_ARCHITECTURE.md` are in the open
+  repository.** The steps' references link to them.
+
+### Changed
+- **Docker Hub overviews:** `dagron-step-fetch` has one, and the step-csv and
+  step-fetch repositories a short description.
+- **`docs/VERIFY.md` says to verify with cosign 3**, which reads the v3 bundles
+  every release since 0.11.0 carries. cosign 2 reports "no signatures found".
+
+## [0.12.0] - 2026-11-30
 
 ### Added
 - **dagron-state reads planner contract `planner-embed/7`.** The planner's effort
