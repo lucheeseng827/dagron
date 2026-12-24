@@ -36,10 +36,12 @@ Contents: [the pieces](#the-pieces) · [a conversation](#a-conversation) ·
 
 What needs what:
 
-- **Postgres.** A conversation is served by a worker over the runner protocol
-  (`/runner/v1`), which dagron-api serves on its Postgres build alone. On
-  SQLite, `/api/conversations` and `/api/agents` answer, but no worker can
-  take a conversation, and an engine fails a `type: agent` task, saying so.
+- **dagron-api, Postgres or one node.** A conversation is served by a worker
+  over the runner protocol (`/runner/v1`), which dagron-api serves on either
+  build. On one node (SQLite), a runner session serves agents alone (one
+  with no `agents` is refused: the engine runs every task there), and a
+  waiting claim looks for work each second rather than being woken
+  ([ONE_NODE.md](ONE_NODE.md#3-what-it-serves)).
 - **The Python SDK** for the worker (`pip install dagron-sdk`, standard
   library only). The TypeScript SDK has the client calls (`createConversation`,
   `sendEvent`, `conversationEvents`, `conversationJournal`,
@@ -112,7 +114,7 @@ to it by the join token an admin mints.
    each agent the worker will serve (signed in, not with an API token):
 
    ```bash
-   curl -s -X POST "$API/api/runners/join-tokens" -b cookies.txt \
+   curl -s -X POST "$API/api/runners/join-tokens" -b cookies.txt -H "Origin: $API" \
      -H 'content-type: application/json' \
      -d '{"labels":["agent-triage"],"max_uses":1,"ttl_secs":3600}'
    # -> {"token":"dgrj_…", …}   shown once
@@ -155,7 +157,8 @@ The worker opens a runner session that names its agents (`POST
 label for, or `400`) and long-polls the claim. A session that names agents is
 given their conversations with work as **activations**: the conversation, its
 unfinished events, and the journal of their turns. An event appended to a
-conversation wakes a waiting claim. A Python worker runs one conversation at
+conversation wakes a waiting claim on Postgres; on one node (SQLite) a waiting
+claim finds it at its next look (`DAGRON_RUNNER_CLAIM_RECHECK_MS`). A Python worker runs one conversation at
 a time; run more workers for more.
 
 An activation is a **claim on a lease with a fence**, as a task's is. The
@@ -310,12 +313,22 @@ succeeds with the handler's answer, a team's name, and `route` reads it as
 - Refused at validation: no `agent:` block, a `command`, `repeat:` (a message
   is answered once), being a hook, `gang`, a bad agent name or key, a message
   over its cap, and an `agent:` on a task of another type.
-- Failed at dispatch: a closed conversation, and an engine on SQLite.
-- A message sent while no worker is up waits in the inbox; the task waits
-  with it.
+- Failed at dispatch: a closed conversation.
+- The task waits until its deadline: its `timeout_secs`, or 15 minutes where
+  it names none, under `DAGRON_MAX_TASK_TIMEOUT_SECS`, counted from when the
+  message is sent. A message sent while no worker is up waits in the inbox;
+  the task waits with it, until its deadline.
+- Past its deadline the task fails `walltime-exceeded`, saying so. It is not
+  retried by itself, whatever its `max_attempts`: a retry or rerun from the UI
+  sends the message again, as a new attempt. The message stays in the
+  conversation, and an answer that comes later changes nothing. Give a task
+  whose agent thinks for longer a `timeout_secs`.
 
 The older shape, a conversation as a run (`type: workflow` with `repeat:
-until`, each turn a child run), is still there:
+until`, each turn a child run), is still there, and is a conversation too: the
+engine keeps each such loop as one of the agent `loop`'s, its turns `workflow`
+steps in the journal (`loop_conversation` on the task names it; [CONFIG.md,
+"Loops over sub-workflows"](CONFIG.md#loops-over-sub-workflows)):
 [`examples/ai/agent_loop.yaml`](../examples/ai/agent_loop.yaml) and
 [CONFIG.md, "Loops over sub-workflows"](CONFIG.md#loops-over-sub-workflows).
 
@@ -364,7 +377,10 @@ conversation's maker.
   for such runs (`DAGRON_UNTRUSTED_ISOLATION_FLOOR`), limits
   (`DAGRON_UNTRUSTED_LIMITS`) and image list (`DAGRON_UNTRUSTED_IMAGES`). An
   engine with no such floor runs none of its tasks, and each fails with the
-  reason. An environment admits it only where its policy's `allowed_trust`
+  reason. Where engines are up and none of them has such a floor, dagron-api
+  refuses the run at submit, `422` "Run refused", naming
+  `DAGRON_UNTRUSTED_ISOLATION_FLOOR`: the step is recorded failed (`run refused
+  (422)`) and `ctx.task` raises `StepFailed`. An environment admits it only where its policy's `allowed_trust`
   names `agent` ([HOWTO, "Who may use an
   environment"](HOWTO.md#who-may-use-an-environment)).
 
@@ -435,12 +451,13 @@ the conversation is no longer the caller's.
 
 | Setting | Read by | What it does here |
 |---|---|---|
-| `DATABASE_URL` (Postgres) | dagron-api, engine | The runner protocol, and so a worker, needs the Postgres build |
+| `DATABASE_URL` | dagron-api, engine | Postgres, or one SQLite file the two share: a worker is served on either |
 | `DAGRON_SESSION_LEASE_SECS` | dagron-api | How long a session holds its conversations, as its tasks, without a heartbeat (90 s) |
-| `DAGRON_RUNNER_CLAIM_RECHECK_MS` | dagron-api | How often a waiting claim looks for work it was not told of; an appended event wakes it at once |
+| `DAGRON_RUNNER_CLAIM_RECHECK_MS` | dagron-api | How often a waiting claim looks for work it was not told of; on Postgres an appended event wakes it at once, on one node (SQLite) nothing does, so this is how soon it is found |
 | `DAGRON_RUNNER_MIN_VERSION` | dagron-api | The oldest release a session is opened for: the Python worker sends the SDK's version |
 | `DAGRON_TASK_ISOLATION_FLOOR` | engine | The operator's floor, under an agent's |
 | `DAGRON_UNTRUSTED_ISOLATION_FLOOR` | engine | The floor for confined runs, `ctx.task`'s among them; unset, none of their tasks runs |
+| `DAGRON_MAX_TASK_TIMEOUT_SECS` | engine | The ceiling over a `type: agent` task's deadline, as over every task's clock |
 | `DAGRON_UNTRUSTED_LIMITS`, `DAGRON_UNTRUSTED_IMAGES` | engine | What a confined run may spend, and the images it may name |
 | `MAX_INFLIGHT_RUNS`, `MAX_INFLIGHT_TASKS` | engine, dagron-api | At a cap a conversation's run is `429`, and `ctx.workflow`/`ctx.task` ask again |
 | `DAGRON_API_URL`, `DAGRON_RUNNER_TOKEN` | the Python worker | Where it dials, and its runner credential |
@@ -457,7 +474,6 @@ in its [workflow YAML reference](CONFIG.md#workflow-yaml-per-task-knobs).
   and admits every conversation.
 - **A worker in TypeScript**, or a worker that runs more than one
   conversation at a time.
-- **Conversations on SQLite**: the routes answer, and nothing serves them.
 - **A handler's large outputs**: a journal entry's output, a state document
   and an answer over their caps are refused, not stored elsewhere. Keep
   large things in the artifact store and journal their names.

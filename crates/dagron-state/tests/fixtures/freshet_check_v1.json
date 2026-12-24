@@ -1,0 +1,91 @@
+{
+  "contract": "freshet-check/1",
+  "engine": "postgres",
+  "units": [
+    {
+      "model": "sales",
+      "partitions": {
+        "column": "day",
+        "partition_type": "date",
+        "keys": [
+          "2026-06-01",
+          "2026-06-02"
+        ],
+        "predicates": {
+          "2026-06-01": "day >= DATE '2026-06-01' AND day < DATE '2026-06-02'",
+          "2026-06-02": "day >= DATE '2026-06-02' AND day < DATE '2026-06-03'"
+        }
+      },
+      "volatile": [
+        "loaded_at"
+      ],
+      "computed": {
+        "schema": "analytics",
+        "table": "sales",
+        "relation": "(\nSELECT day, shop, amount, loaded_at FROM (\nselect day, shop, amount, now() as loaded_at from raw_sales\n) AS freshet_model\n)",
+        "predicate": "day >= DATE '2026-06-01' AND day < DATE '2026-06-03'"
+      },
+      "built": {
+        "schema": "analytics",
+        "table": "sales",
+        "relation": "analytics.sales",
+        "predicate": "day >= DATE '2026-06-01' AND day < DATE '2026-06-03'"
+      }
+    },
+    {
+      "model": "daily_sales",
+      "partitions": {
+        "column": "day",
+        "partition_type": "date",
+        "keys": [
+          "2026-06-01",
+          "2026-06-02"
+        ],
+        "predicates": {
+          "2026-06-01": "day >= DATE '2026-06-01' AND day < DATE '2026-06-02'",
+          "2026-06-02": "day >= DATE '2026-06-02' AND day < DATE '2026-06-03'"
+        }
+      },
+      "volatile": [],
+      "computed": {
+        "schema": "analytics",
+        "table": "daily_sales",
+        "relation": "(\nSELECT day, total FROM (\nselect day, sum(amount) as total -- a day with no sale has no row\nfrom sales\ngroup by day\n) AS freshet_model\n)",
+        "predicate": "day >= DATE '2026-06-01' AND day < DATE '2026-06-03'"
+      },
+      "built": {
+        "schema": "analytics",
+        "table": "daily_sales",
+        "relation": "analytics.daily_sales",
+        "predicate": "day >= DATE '2026-06-01' AND day < DATE '2026-06-03'"
+      }
+    },
+    {
+      "model": "shops",
+      "partitions": null,
+      "volatile": [],
+      "computed": {
+        "schema": "analytics",
+        "table": "shops",
+        "relation": "(\nSELECT shop, label, total FROM (\nselect shop, 'shop: ' || shop as label, sum(amount) as total from sales group by shop\n) AS freshet_model\n)",
+        "predicate": null
+      },
+      "built": {
+        "schema": "analytics",
+        "table": "shops",
+        "relation": "analytics.shops",
+        "predicate": null
+      }
+    }
+  ],
+  "not_checked": [
+    {
+      "model": "last_sale",
+      "reason": "it is rebuilt by merge, which keeps the rows an earlier run left, so the table can rightly hold rows that its SQL no longer gives"
+    },
+    {
+      "model": "v_sales",
+      "reason": "a view holds no rows of its own. Whether it has its new definition is not checked, and what reads it is computed through it as it is"
+    }
+  ]
+}

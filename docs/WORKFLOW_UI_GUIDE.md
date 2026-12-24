@@ -434,10 +434,11 @@ configured” error.
 name: <workflow-name>           # required
 run_timeout_secs: 3600          # optional: auto-terminate the whole run (wall clock)
 result_from: <task-name>        # optional: that task's output becomes the run result
-parameters: { stack: "", action: plan }   # optional defaults, overridable per run
+parameters: { stack: "", action: plan, shards: "4" }   # optional defaults, overridable per run
 param_schema:                   # optional: rules checked when a run is triggered (400 if broken)
   stack:  { required: true, pattern: "[a-z][a-z0-9-]+" }   # pattern must match the whole value
   action: { enum: [plan, apply], description: "shown to whoever triggers it" }
+  shards: { type: int, min: 1, max: 64 }   # type: string (default) | int (whole number; min/max) | bool (true/false)
 max_active_runs: 1              # optional: cap on concurrently running runs of this workflow
 concurrency_key: "{{ stack }}"  # optional: make that cap per key (one run per stack); needs max_active_runs
 when_full: queue                # optional: a run over the cap waits its turn (queue), or takes the place
@@ -472,6 +473,211 @@ tasks:
     approvers: ["group:release"]                # who may decide (email or group:<name>); omit = anyone signed in
     not_triggerer: true                         # whoever started the run may not approve it
 ```
+
+### 8.1 Action workflows (`action:`)
+
+An **action workflow** is a typed runbook for a change to a Kubernetes cluster
+that an agent may propose and dagron runs safely ("dagron actions", a working
+name). It has no `tasks:` of its own. Its `action:` block is checked when the
+workflow is saved (`400` with the reason, and `dagron validate` offline), and
+dagron compiles it into two ordinary workflows. It is never run as written:
+`POST /api/runs` or a workflow's **Run** refuses it, and it takes no schedule
+(a schedule of one is refused, and a workflow that has schedules is not made
+into one until they are deleted). A workflow with both `action:` and `tasks:`
+is refused too: dagron before action workflows ignored the key and ran the
+tasks. Saving one needs dagron-api's Postgres build: its apply run's gate is
+bound to the plan (`binds`), which a one-node (SQLite) install cannot check.
+
+> **Not executed yet.** This release validates action workflows and compiles
+> them; it does not run them. The `dagron-step-kube` binary and image that the
+> compiled tasks name, and the intent flow that proposes an action and starts
+> its plan and apply runs, are not shipped yet. What follows under **What it
+> compiles to** describes the runs the compiler emits, not something you can
+> start today.
+
+```yaml
+name: k8s-scale                 # required
+version: 3                      # optional, ignored: the registry keeps every version
+tags: [kubernetes]              # optional; the compiled runs also carry `action` and the class
+team: platform                  # optional, as on any workflow
+action:
+  class: k8s.scale              # k8s.restart | k8s.scale | k8s.rollback | k8s.cordon-drain
+  inputs:                       # typed; each becomes a parameter with its rule (param_schema)
+    namespace: { type: string, pattern: "[a-z0-9-]{1,63}" }   # a string must say its pattern
+    kind:      { type: enum, values: [Deployment, StatefulSet] }
+    name:      { type: string, pattern: "[a-z0-9.-]{1,63}", description: "shown to the caller" }
+    replicas:  { type: int, min: 0, max: 200 }               # int: min/max; bool: true/false
+    # default: <value> makes an input optional; without one it is required.
+    # Given, a value may not be empty.
+  target: "k8s:{{ namespace }}/{{ kind }}/{{ name }}"   # the lock key, from the inputs
+  preconditions: [object_exists, not_paused, hpa_absent_or_within]   # object_exists required
+  blast_radius:                 # declared; the plan computes the actual numbers
+    scope: workload             # workload | namespace | node | cluster, no narrower than the class
+    reversible: true            # required: said, not assumed
+    data_loss: false            # required
+    limits: { max_delta_ratio: 0.5, min_replicas: 1 }   # k8s.scale needs one of its three
+  verify:
+    timeout: 5m                 # at most 1h
+    checks: [rollout_complete, ready_replicas_eq_target]
+  rollback: restore_snapshot    # restore_snapshot | none
+  service_account: dagron-action-k8s-scale   # must be in DAGRON_TASK_ALLOWED_SERVICE_ACCOUNTS
+  approval:                     # required: who decides an apply that needs a human
+    approvers: ["group:sre-oncall"]          # at least one; only these answer the gate
+    timeout: 15m                # default 15m, at most 24h; unanswered, the gate rejects
+```
+
+What each class takes. An input, precondition, check or limit a class does not
+list is refused, as is any key the block does not have. Every class also takes
+an optional `cluster` input, which the target must then name. The ones in
+**bold** are required: a class is not safe without them, so an empty list does
+not drop them.
+
+| Class | Inputs (required, *optional*) | Preconditions | Checks | Limits | Rollback |
+|---|---|---|---|---|---|
+| `k8s.restart` | `namespace`, `kind` (enum of Deployment, StatefulSet, DaemonSet), `name` | **`object_exists`**, `not_paused`, `pdb_headroom` | `rollout_complete`, `ready_replicas_eq_desired` | `max_pods` | `none` or `restore_snapshot` |
+| `k8s.scale` | `namespace`, `kind` (Deployment, StatefulSet), `name`, `replicas` (int, with `min` ≥ 0 and `max`) | **`object_exists`**, `not_paused`, `hpa_absent_or_within` | `rollout_complete`, `ready_replicas_eq_target` | at least one of `max_delta_ratio`, `min_replicas`, `max_replicas` | `restore_snapshot` |
+| `k8s.rollback` | `namespace`, `name`, *`kind`* (Deployment), *`revision`* (int, with `min` ≥ 1) | **`object_exists`**, `not_paused`, **`revision_exists`** | `rollout_complete`, `on_target_revision` | `max_pods` | `restore_snapshot` |
+| `k8s.cordon-drain` | `node`, *`allow_local_storage`* (bool: evict a pod with an `emptyDir` or a generic ephemeral volume, whose data is lost; refused unless `true`) | `object_exists`, **`pdbs_allow_eviction`**, **`not_last_ready_node`** | `node_unschedulable`, `no_evictable_pods` | **`max_pods`** | `restore_snapshot` |
+
+The target is the apply run's lock key (`concurrency_key`), except for
+`k8s.cordon-drain`, whose lock key is the class itself, so one drain runs at
+a time in a dagron, from any workflow and whatever the node (each judges the
+pool of other ready nodes); a drain's target is still checked as below. It must name every
+input that identifies the object (`namespace`, `kind`, `name`, `node`,
+`cluster`, where declared) and no other input: a key that also held what is
+done (`replicas`) would let two applies on one object run at once. It is
+checked against the inputs' rules when the workflow is saved, so that every
+value a run may be given renders one key for one object:
+
+- two inputs have `/` or `:` between them, and no input it names can hold
+  either (its pattern, or an enum's values), so no two objects share a key;
+- rendered with the longest value each input allows, it fits 200 bytes
+  (`concurrency_key`'s limit). A pattern with `+` or `*` has no longest value
+  and is refused there: bound it (`{1,63}`). A name of 253 characters does not
+  fit beside a namespace; the example takes 63.
+
+`blast_radius.reversible: true` needs a rollback.
+
+**What it compiles to** (what the compiler emits; nothing runs it yet). Every
+task but the gate is a `step: kube-action`
+task, which runs the `dagron-step-kube` image (`DAGRON_STEP_KUBE_IMAGE`
+overrides it) as the class's ServiceAccount, with `artifact_api: true` and
+`isolation.network: allow:dagron-action`. The operator makes that allowlist
+(`DAGRON_TASK_NETWORK_ALLOWLISTS`); it should reach the Kubernetes API server
+and dagron-api and nothing else. Until it exists, no action runs. Its gate
+asks the namespace's network sentinel (`engine.taskNetworkSentinel`), which
+the list must not take in (the step's README, "Network").
+
+- The **plan** run, `action-plan`: `snapshot → preconditions → plan`. It reads
+  the target, checks the preconditions in order, and does a server-side dry
+  run, writing `plan/plan.json` and its sha256. Nothing reaches the target but
+  reads and the dry run.
+- The **apply** run, `action-apply`: `plan → approve → drift_check → apply →
+  verify`, then `rollback` if apply or verify failed, and `record` once every
+  other task has ended. `plan` brings in the plan run's `plan/plan.json` and
+  refuses it unless its sha256 is the digest the intent recorded (that
+  cross-run read needs A4's route, and is not served yet). `approve`
+  is a `type: approval` gate that `binds: [plan/plan.json]`, with
+  `not_triggerer: true`, the block's approvers and timeout, and
+  `approval_on_timeout: reject`; it is left out when the policy allows the plan
+  without a human. `drift_check` reads the target again and refuses if it
+  moved since the plan. A refused gate or a drifted target starts no rollback,
+  as nothing was applied: `rollback` is on `[apply, verify]` with
+  `trigger_rule: one_failed`, and where nothing was applied both are skipped,
+  which is no failure. A failed or cancelled apply, or a failed verify, starts
+  it. A whole run cancelled, or past its deadline, stops `rollback` and
+  `record` too; what then becomes of a change already written is the intent's
+  to recover (not built yet). The run has `max_active_runs: 1`,
+  `concurrency_key: <target>` and `when_full: refuse`, under one name for
+  every class, so a target has one apply at a time whatever class asks. The
+  engine counts `max_active_runs` by workflow name and key, and that name
+  (`action-apply`) is every action workflow's, so the lock holds across
+  workflows. A drain's key is its class (`k8s.cordon-drain`), so one drain
+  runs at a time in a dagron, from any workflow and whatever the node: each
+  judges the pool of other ready nodes. The last-ready-node check is no
+  guard across independent drain writers (a second dagron on the cluster,
+  a person running `kubectl drain`, an autoscaler): each can pass it at the
+  same moment. Serialise them yourself.
+
+**What the step does** (`dagron-step-kube`, its reference in
+[`crates/dagron-step-kube/README.md`](../crates/dagron-step-kube/README.md)).
+Each operation leaves a document for the next: `snapshot/snapshot.json`,
+`preconditions/checks.json`, `plan/plan.json` (with `limits` and `exceeds`),
+`drift_check/drift.json`, `apply/touched.json`, `verify/verdict.json`,
+`rollback/rollback.json` and `record/action.json`. Every write to the target
+object is a merge patch of the class's fields alone and carries the
+resourceVersion it was read at. A drain's evictions are no patch: each goes
+through the Eviction API, bound to the uid of the pod it judged, and only
+for the pods the approved plan named: the approval covers exactly those
+pods, by uid. Another pod found on the node is listed and left, for verify
+to judge, and so is a pod made again under a planned pod's name (a new uid),
+which apply lists as made again and does not evict. Every write,
+patch or eviction, is logged in `touched.json` before it is sent.
+`drift_check` refuses a plan that exceeds one of its limits where the run has
+no gate (a `k8s.scale` from 4 to 9 replicas under `max_delta_ratio: 0.5` is a
+change of 1.25, which exceeds it, so is refused without a gate), an approval
+that does not cover the plan's bytes, and a target whose spec or class fields
+moved (a status change alone is not drift); `apply` checks the plan's bytes
+and the approval again itself. A rollback restores the snapshot only over the
+state apply left, and refuses, saying the target is to be quarantined, over
+any other. The chart makes each class's ServiceAccount and Role
+(`actions.rbac`), which is off by default; `k8s.cordon-drain` is granted
+cluster-wide (a ClusterRole over nodes, pods and evictions), so it is in
+`actions.classes` only where it is added. A class's ServiceAccount is
+refused to any task but a `kube-action` step task in the step's own image,
+and to any such task but one of a run an action intent made (its plan run or
+its apply run, as the run's provenance mark says): a task a workflow writes
+by hand that names one fails at dispatch. The chart renders
+`k8s.cordon-drain`, `k8s.restart` or `k8s.rollback` only with
+`actions.admissionPolicy.enabled: true` (Kubernetes 1.30+). What each
+policy holds: the drain account may change a node's `spec.unschedulable`
+and nothing else of it, and evicts no pod in `excludedNamespaces`; the
+restart account may change the pod template's `restartedAt` annotation and
+nothing else of the workload (its replicas, strategy, volumeClaimTemplates
+and every other spec field are held, for a Deployment, a StatefulSet and a
+DaemonSet alike); the
+rollback account may change only the code the pods run and how: of each
+container of a name the template already had, its image, pull policy,
+command, args, working directory, env literal values, resource limits
+and requests, ports without a `hostPort`, probes, lifecycle hooks,
+`resizePolicy`, `restartPolicy`, terminal settings and termination
+message; of the template, its `activeDeadlineSeconds`, `restartPolicy`,
+`terminationGracePeriodSeconds` and `restartedAt` annotation. Everything
+else is held as it was: the Deployment's own spec (`replicas`, `paused`,
+`strategy`, `selector` and the rest), the template's labels and other
+annotations, every other PodSpec field (its identity, placement, DNS,
+volumes, image pull secrets, resource claims and the rest), and of a
+container its `securityContext`, mounts, devices, `envFrom`, env sourced
+by `valueFrom` and `resources.claims`. CONFIG.md lists each field, and a
+test puts every field Kubernetes defines on one side. A rollback to a
+revision that differs in a held
+field (its template annotations, say) is denied: the action ends in
+`admission_denied`. Neither account may change the workload's
+labels, annotations, owners or finalizers. No policy narrows reads.
+
+A drain's apply run holds the one drain lock (its `concurrency_key` is the
+class) from its start, its approval gate included: **an unanswered drain
+approval refuses every other drain** (`when_full: refuse`) until its run
+is answered or times out (`run_timeout_secs`). The refusal names the run
+that holds it (`; held by run <id>`), whichever action workflow's it is, so
+its approval can be found and answered. The compiled runs' names
+(`action-plan`, `action-apply`) are reserved: no workflow of tasks so named
+is saved or run, so nothing else can hold the lock. And no action workflow
+may be named `intents` (in any case): an action is proposed at
+`/api/actions/{name}/propose`, and `/api/actions/intents/…` is where its
+intents are read.
+
+The compiled runs take the inputs as parameters, plus `intent_id`, and the
+apply run `plan_run` and `plan_digest` (64 hex characters). A value outside
+an input's rule is refused before any task exists, as is an empty one; an
+input left out takes its default. An `int` is written in plain decimal: `+5`
+and `05` are refused, so a task is given one text for one number (and an
+`int` parameter's `enum` choice written `05` is refused when the workflow is
+saved, as no value could choose it).
+
+The example is [`examples/actions/k8s_scale.yaml`](../examples/actions/k8s_scale.yaml).
+
+### 8.2 The example gallery
 
 The example gallery opens by itself on **New workflow** while the workspace
 has no saved workflows; after that the **Examples** button opens it. A

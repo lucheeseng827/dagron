@@ -23,7 +23,34 @@ fullnameOverride: ""
 #   false - never: each pod runs as its image's user, as on any other cluster
 global:
   imageRegistry: ""
+  # The tag for an image this chart publishes (the engine, dagron-api,
+  # dagron-ci, the operator, gitops) named above without one. Empty: the
+  # chart's appVersion. An image given a tag or a digest keeps it, and any
+  # other image (postgres, a task image) is used as given. A chart that
+  # vendors this one sets it once for every such image.
+  imageTag: ""
   openshift: auto
+  # The signed licence token that builds with the `enterprise` feature read
+  # (dagron-api's licence page, dagron-ci's), given once for every component
+  # that reads it. It reaches them as DAGRON_CLOUD_LICENSE, checked against
+  # DAGRON_CLOUD_LICENSE_PUBLIC_KEY. An open build reads none of it. Empty
+  # (the default): nothing is set, and a component's extraEnv can still give
+  # those variables itself; give them here or there, not both.
+  licence:
+    # A Secret you made, holding the token under `key` (read only with
+    # secretName; the chart's own Secret keeps it under `token`):
+    #   kubectl create secret generic dagron-licence --from-literal=token=<token>
+    secretName: ""
+    key: token
+    # Or the token itself: the chart keeps it in a Secret of its own,
+    # <release>-licence. Not with secretName.
+    token: ""
+    # The key the token is checked against. Needed with a licence.
+    publicKey: ""
+    # No licence is then a failed render, not a start without one, and
+    # DAGRON_CLOUD_LICENSE_REQUIRED=1 goes to the components that read it
+    # (here dagron-api, whose licence page reports it).
+    required: false
 
 # imagePullSecrets applied to every pod (e.g. an ECR pull secret).
 # imagePullSecrets:
@@ -45,7 +72,7 @@ orgId: ""
 # `kubernetes` cargo features. The module Dockerfile defaults to a sqlite-only
 # build — see terraform/README.md §"Building the images".
 engine:
-  image: mancube/dagron-engine:0.12.0
+  image: mancube/dagron-engine:0.13.0
   imagePullPolicy: IfNotPresent
   replicas: 1
   port: 8080
@@ -172,14 +199,17 @@ engine:
   #             - {protocol: UDP, port: 53}
   #             - {protocol: TCP, port: 53}
   #
-  # The rules are NetworkPolicy egress rules, as you would write them. Two
-  # things are refused: a rule with no `to`, which is every address; and an
-  # allowlist that lets a pod reach the cluster's API server, which is how a
-  # pod is seen to be held. The first is refused at render and by the
-  # engine. The second cannot be read from a rule, and shows as tasks under
-  # that allowlist failing unstarted, saying so. A CNI may judge that
-  # connection by the Service's address or by the API server's own, so an
-  # allowlist of private ranges should leave out both.
+  # The rules are NetworkPolicy egress rules, as you would write them, and
+  # may allow the cluster's API server and the name servers. Two things are
+  # refused: a rule with no `to`, which is every address; and an allowlist
+  # that takes in the network sentinel (taskNetworkSentinel below), which is
+  # how a pod is seen to be held. The first is refused at render and by the
+  # engine; the second by the engine, which reads the rules against the
+  # sentinel's labels, addresses and port as it starts and before each task,
+  # and takes in what it cannot tell (a named port, a namespaceSelector that
+  # does not rule out this namespace by kubernetes.io/metadata.name). A rule
+  # of `podSelector: {}` with no ports, or an ipBlock of the pod or service
+  # ranges, takes it in.
   #
   # A task with a `checkout:` may name an allowlist. Its checkout is fetched
   # in the same pod, so the list has to allow the forge.
@@ -200,8 +230,197 @@ engine:
   #           ports:
   #             - {protocol: TCP, port: 3128}
   taskNetworkAllowlists: {}
+  # The network sentinel, made where taskNetworkAllowlists names any: the
+  # Service dagron-task-network-sentinel, in front of pods that run
+  # `dagron-ci-exec sentinel <port>` and take every connection. A task held
+  # to an allowlist starts once its pod is seen to be held, which is once
+  # this address (and each of its pods' own), which its allowlist does not
+  # admit, no longer answers it. The engine reads the sentinel before each
+  # such task and refuses the task where a NetworkPolicy keeps pods out of
+  # it or the allowlist takes it in. Where no pod of it is up (none ready by
+  # its TCP probe), the task is handed back to wait, no attempt spent, until
+  # the sentinel has been so for DAGRON_KUBE_SENTINEL_WAIT_SECS (600 s by
+  # default), and only then refused; DAGRON_QUOTA_WAIT_MAX_SECS bounds that
+  # wait too, as it bounds a wait on namespace quota, and the engine's lines
+  # name the sentinel there. It reads the sentinel again once the
+  # task's gate has let its pod through, and where it moved in between (a
+  # pod rolled, restarted, gone or new, the Service made again, a policy
+  # changed) deletes the pod and hands the task back, unstarted. Its name is
+  # the engine's.
+  taskNetworkSentinel:
+    # false: the chart does not make it; whoever applies the namespace's
+    # objects does, under that name, and the engine reads it all the same.
+    create: true
+    # The image; by default DAGRON_CI_EXEC_IMAGE's value in extraEnv. Where
+    # that is set with valueFrom, set this: it is not read at render.
+    image: ""
+    imagePullPolicy: IfNotPresent
+    port: 8080
+    # It ends at once on SIGTERM and holds nothing to put away.
+    terminationGracePeriodSeconds: 5
+    # Two, on different nodes where there are, so that one node going does
+    # not leave none up (tasks would wait, and past
+    # DAGRON_KUBE_SENTINEL_WAIT_SECS be refused).
+    replicas: 2
+    # Empty: a preferred podAntiAffinity across nodes (kubernetes.io/
+    # hostname). Anything here replaces it.
+    affinity: {}
+    # Added as given, e.g. a spread across zones.
+    topologySpreadConstraints: []
+    # Keeps one up through a drain. With replicas: 1 it blocks the drain
+    # of that pod's node: set enabled: false, or run two.
+    podDisruptionBudget:
+      enabled: true
+      minAvailable: 1
+    resources:
+      requests: {cpu: 5m, memory: 8Mi}
+      limits: {cpu: 50m, memory: 32Mi}
   service:
     type: ClusterIP
+
+# ── Actions ─────────────────────────────────────────────────────────────────
+# Action workflows (`action:`, docs/WORKFLOW_UI_GUIDE.md §8.1) run their tasks
+# as one ServiceAccount per class, with only the verbs that class's
+# `dagron-step-kube` operations use (files/action-rbac.yaml). With `rbac` on,
+# the chart makes, for each class in `classes`:
+#   - a ServiceAccount `dagron-action-<class>` in the release's namespace, where
+#     task pods run (k8s.scale: dagron-action-k8s-scale);
+#   - for k8s.restart, k8s.scale and k8s.rollback, a Role and a RoleBinding in
+#     each namespace of `namespaces`, the only ones an action may act in;
+#   - for k8s.cordon-drain, a ClusterRole and a ClusterRoleBinding (a node and
+#     its pods are in no one namespace);
+# and lists the accounts in the engine's DAGRON_TASK_ALLOWED_SERVICE_ACCOUNTS.
+# If engine.extraEnv sets that variable, the chart renders no list of its own: list these there.
+#
+# k8s.cordon-drain is cluster-wide, so it is not in `classes` unless you add it.
+# The Roles, ClusterRoles and bindings are named <namespace>:<release>:<account>.
+#
+# dagron gives a class's account only to a `kube-action` step task in the
+# step's own image (it refuses any other task that names one, when the
+# workflow is saved and at the pod), and only in a run an action intent made,
+# its plan run or its apply run: the engine's dispatch and the pod check ask
+# the run's provenance mark, which only the intent path writes
+# (docs/AGENT-ACTUATOR.md §8.4, A4.2). A task a workflow writes by hand that
+# names one fails at dispatch. The verbs are still wide: with
+# k8s.cordon-drain in `classes`, reading every pod in the cluster (its
+# ClusterRole lists pods to drain a node): pod specs, and the literal env
+# values written in them, in every namespace. With k8s.restart or
+# k8s.rollback, `patch` on the workloads' pod templates in `namespaces`:
+# image, command, serviceAccountName, so running any code as any
+# ServiceAccount there (`admissionPolicy` below holds what the Roles cannot).
+#
+# `admissionPolicy.enabled` (off by default) adds ValidatingAdmissionPolicies
+# (admissionregistration.k8s.io/v1, Kubernetes 1.30+), each for one class's
+# account alone, that hold what its Role cannot say. None narrows reads, and
+# the server's own metadata (resourceVersion, managedFields, generation, the
+# timestamps) is not held.
+#   - k8s.cordon-drain: a node update may not change the node's labels,
+#     annotations, ownerReferences or finalizers, or any field of its spec but
+#     unschedulable (taints, podCIDR, podCIDRs, providerID, configSource,
+#     externalID); no eviction in `excludedNamespaces`.
+#   - k8s.restart: a workload update may not change its labels, annotations,
+#     owners or finalizers, nor anything of its pod template but the
+#     restartedAt annotation, nor any other field of its spec (replicas,
+#     strategy or updateStrategy, paused, selector, volumeClaimTemplates and
+#     the rest, for each of Deployment, StatefulSet and DaemonSet). The one
+#     annotation the API server writes itself on a DaemonSet's template
+#     change (deprecated.daemonset.template.generation) is let through.
+#   - k8s.rollback: a Deployment update may change only these, the code its
+#     pods run and how: of each container (and init container) of a name
+#     the template already had, its image, imagePullPolicy, command, args,
+#     workingDir, env literal values, resources' limits and requests, ports
+#     without a hostPort, probes, lifecycle hooks, resizePolicy,
+#     restartPolicy, stdin/stdinOnce/tty and terminationMessage*; of the
+#     pod template, its activeDeadlineSeconds, restartPolicy,
+#     terminationGracePeriodSeconds and the restartedAt annotation; and
+#     a container may be taken away. Everything else is held as it was: the
+#     Deployment's labels, annotations, owners, finalizers, replicas, paused,
+#     strategy, revisionHistoryLimit, minReadySeconds,
+#     progressDeadlineSeconds and selector; the template's labels and
+#     annotations (Vault's, kube2iam's, AppArmor's and Istio's grant
+#     identity or loosen confinement); every other PodSpec field
+#     (serviceAccountName, securityContext, nodeName, nodeSelector, dnsPolicy,
+#     hostname, volumes, imagePullSecrets, resourceClaims and the rest); and
+#     of a container, its securityContext, volumeMounts, volumeDevices,
+#     envFrom, an env entry sourced by valueFrom and resources.claims.
+#     Each field of k8s-openapi's DeploymentSpec, PodSpec and Container is
+#     on one side or the other by a test (dagron-step-kube's rbac.rs), so a
+#     new field is decided, not let through. A rollback to a revision that
+#     differs in a held field is denied (`admission_denied`).
+#   - k8s.scale needs none: its Role patches the scale subresource alone.
+# Each policy and its binding is rendered twice, with the same spec (the
+# API server ANDs policies, so the two hold what one does):
+#   - `ns.<release>.dagron-action-<class>`, a resource of the release, which
+#     an upgrade or a rollback patches in place and uninstall deletes;
+#   - the same name with `.hook`, a pre-install, pre-upgrade and
+#     pre-rollback hook (the policy before its binding): on install it is
+#     there before any grant, and an upgrade or rollback makes it afresh
+#     while the first copy stands. It is kept on uninstall, and when a class
+#     is taken out of `classes`.
+# So the grants are never without enforcement: not on install, nor during
+# an upgrade or rollback, nor at uninstall: `tests/action-policies-k3s.sh`
+# beside this file checks it on k3s 1.31, a denied patch tried throughout
+# each step, and checks each policy's denials. Delete the `.hook` copies by hand
+# after an uninstall, once their grants are gone, never before. That holds
+# for releases that succeed, or that `--atomic` rolls back; see `rbac`
+# above for a failed release left as it stopped.
+# With `rbac` on, the chart refuses to render with k8s.cordon-drain,
+# k8s.restart or k8s.rollback in `classes` and `admissionPolicy.enabled`
+# false: without its policy the drain account may patch any node field
+# cluster-wide, and the restart and rollback accounts may rewrite any pod
+# template in `namespaces`. So on a cluster older than 1.30, list
+# k8s.scale alone.
+#
+# The accounts are made in the release's namespace, where task pods run; an
+# engine.extraEnv K8S_NAMESPACE that moves them elsewhere fails the render
+# (a literal value of another namespace, or a valueFrom other than the pod's
+# own namespace, fieldRef metadata.namespace).
+#
+# An action's tasks are also held to the network allowlist `dagron-action`
+# (engine.taskNetworkAllowlists), which must reach the API server and
+# dagron-api. Its gate asks the task namespace's network sentinel
+# (engine.taskNetworkSentinel), which the list must not take in.
+actions:
+  # One release per namespace makes the action accounts: their names are
+  # fixed (`dagron-action-<class>`, which workflows name), and a second
+  # release with `rbac` on in the same namespace fails, naming the release
+  # that made them.
+  # Turned on with the default `classes`, this also needs
+  # `admissionPolicy.enabled: true` (Kubernetes 1.30+), or set
+  # `classes: [k8s.scale]`: the render fails otherwise.
+  # With `rbac` on, install and upgrade with `--atomic`: a failed release
+  # that Helm does not roll back can leave a class's grant with no policy
+  # binding (an install that stopped before the policies, then an upgrade
+  # whose hook copy could not be made again). After any failed install or
+  # upgrade, check before running an action task that each class with a
+  # policy (k8s.cordon-drain, k8s.restart, k8s.rollback) has a binding
+  # `ns.<release>.dagron-action-*` whose policy is there too: Kubernetes
+  # ignores a binding whose policy is missing. This prints each binding
+  # whose policy is not there:
+  #   kubectl get validatingadmissionpolicybinding -o \
+  #     jsonpath='{range .items[*]}{.metadata.name} {.spec.policyName}{"\n"}{end}' \
+  #     | grep dagron-action | while read b p; do kubectl get \
+  #     validatingadmissionpolicy "$p" >/dev/null 2>&1 || echo "$b: no policy $p"; done
+  # Until every such class has both, or its grant is removed (`helm
+  # uninstall`, or the release applied again), run no action task.
+  # With `rbac` on, the render fails unless engine.image is 0.13.0 or later
+  # (an engine from before runs any kube-action task that names a class's
+  # account, intent or none). Upgrade every engine first, then turn `rbac`
+  # on.
+  rbac: false
+  # Your word that every engine dispatching task pods is 0.13.0 or later,
+  # where engine.image's tag cannot say (a digest, `latest`, a sha). A
+  # version tag before 0.13.0 fails whatever this says.
+  provenanceCapableImages: false
+  classes: [k8s.restart, k8s.scale, k8s.rollback]
+  namespaces: []
+  admissionPolicy:
+    enabled: false
+    # The drain account evicts no pod here. The step itself always leaves
+    # kube-system's pods (skipped, as DaemonSet pods are, and reported as
+    # `excluded_namespace`); a pod to drain in any other namespace listed
+    # here is denied by the policy, and the plan ends in `admission_denied`.
+    excludedNamespaces: [kube-system]
 
 # ── Operator ────────────────────────────────────────────────────────────────
 # The Workflow/CronWorkflow reconciler renders only when an `operator:` block is
@@ -312,7 +531,7 @@ gitops:
   enabled: false
   # First published in 0.5.0. Release packaging rewrites this tag to the release
   # version (docker.yml), so the pin here only matters to a repo checkout.
-  image: mancube/dagron-gitops:0.12.0
+  image: mancube/dagron-gitops:0.13.0
   imagePullPolicy: IfNotPresent
   # Seconds between auto-sync reconciles per repo. A manual Sync is immediate.
   pollSecs: 60
@@ -344,7 +563,7 @@ gitops:
 
 dagronApi:
   enabled: true
-  image: mancube/dagron-api:0.12.0
+  image: mancube/dagron-api:0.13.0
   imagePullPolicy: IfNotPresent
   replicas: 1
   port: 8080
@@ -464,7 +683,7 @@ ci:
   # First published with 0.11.0. Release packaging rewrites
   # this tag to the release version (docker.yml), so the pin here only matters
   # to a repo checkout.
-  image: mancube/dagron-ci:0.12.0
+  image: mancube/dagron-ci:0.13.0
   imagePullPolicy: IfNotPresent
   # For a Deployment of its own (placement: deployment); in the engine's pod
   # it has engine.replicas. Replicas share the queue: each event is leased by

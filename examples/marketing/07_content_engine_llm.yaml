@@ -12,7 +12,7 @@
 # `result_from: publish` makes the whole thing callable as a function, so the
 # editorial calendar tool can request a piece and get the published URL back.
 #
-#   curl -sS -b cookies.txt -X POST http://localhost:8080/api/runs \
+#   curl -sS -b cookies.txt -H 'Origin: http://localhost:8080' -X POST http://localhost:8080/api/runs \
 #     -H 'content-type: application/json' \
 #     -d "$(jq -Rn --arg y "$(cat 07_content_engine_llm.yaml)" \
 #            '{yaml:$y, parameters:{topic:"warehouse-native attribution", persona:"VP Demand Gen"}}')"

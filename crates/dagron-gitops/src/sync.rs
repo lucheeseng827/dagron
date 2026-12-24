@@ -552,7 +552,8 @@ fn bundle_required_from(value: Option<&str>) -> bool {
 /// What a YAML file under the scanned path is, as far as this worker is concerned.
 enum Shape {
     /// A mapping carrying a `tasks:` key. `tasks:` is the one field every workflow has and
-    /// no unrelated YAML does, so it is the cheapest honest discriminator.
+    /// no unrelated YAML does, so it is the cheapest honest discriminator. Or an action
+    /// workflow, which has no `tasks:` and a mapping under `action:` instead.
     Spec,
     /// Parsed cleanly and carries no `tasks:` — someone else's YAML (a compose file, an
     /// ApplicationSet), ignored rather than reported. See [`Reconcile::skipped`].
@@ -570,6 +571,7 @@ fn spec_shape(yaml: &str) -> Shape {
     match serde_yaml::from_str::<serde_yaml::Value>(yaml) {
         Err(e) => Shape::Unparseable(e.to_string()),
         Ok(v) if v.get("tasks").is_some() => Shape::Spec,
+        Ok(v) if v.get("action").is_some_and(serde_yaml::Value::is_mapping) => Shape::Spec,
         Ok(_) => Shape::Foreign,
     }
 }
@@ -582,8 +584,26 @@ fn spec_shape(yaml: &str) -> Shape {
 /// the engine such a task looks like a leaf with no command. They are given a
 /// placeholder command for validation only — the stored YAML is untouched.
 ///
+/// An action workflow (`action:`) is checked as dagron-api checks one on
+/// save (`dagron_core::action::check_yaml`: the class's rules, and that the
+/// plan and apply workflows it compiles to build), with the ServiceAccount
+/// allowlist where this worker's environment has
+/// `DAGRON_TASK_ALLOWED_SERVICE_ACCOUNTS`. It is never run as written, and
+/// [`put_managed`] does not make a workflow that has schedules into one.
+///
 /// `pub(crate)` so the bundle path validates through exactly the same gate.
 pub(crate) fn validate(yaml: &str) -> Result<String, String> {
+    let allowed = dagron_core::action::allowed_service_accounts_from_env();
+    match dagron_core::action::check_yaml(yaml, allowed.as_deref()) {
+        // Its name is no compiled run's (theirs are reserved: a workflow of
+        // tasks so named is refused by `DagGraph::from_yaml` below).
+        Ok(Some(action)) => {
+            dagron_core::action::refuse_reserved_name(&action.name).map_err(|e| format!("{e}"))?;
+            return Ok(action.name);
+        }
+        Ok(None) => {}
+        Err(e) => return Err(format!("{e:#}")),
+    }
     let mut doc: serde_yaml::Value =
         serde_yaml::from_str(yaml).map_err(|e| format!("invalid YAML: {e}"))?;
     if let Some(tasks) = doc.get_mut("tasks").and_then(serde_yaml::Value::as_sequence_mut) {
@@ -671,6 +691,31 @@ async fn put_managed(
     .fetch_optional(&mut *tx)
     .await
     .map_err(|e| format!("{name}: locking the workflow row: {e}"))?;
+    // An action workflow runs only for an intent, never on a schedule. As
+    // dagron-api's edit and bundle paths do, under the row's lock: a
+    // workflow that has schedules is not made into one (the whole sync or
+    // bundle is refused, as its transaction is), and dagron-api's
+    // `POST /api/schedules` takes the same lock before it inserts one.
+    if let Some((id, ..)) = &existing {
+        if dagron_core::action::declares_action(yaml) {
+            let schedules: Vec<String> = sqlx::query_scalar(
+                "SELECT id FROM schedules WHERE workflow_id = $1 ORDER BY created_at",
+            )
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| format!("{name}: reading the workflow's schedules: {e}"))?;
+            if !schedules.is_empty() {
+                return Err(format!(
+                    "{name}: the spec is an action workflow, which runs only for an intent and \
+                     never on a schedule, and the workflow has {} schedule(s): {}. Delete them \
+                     first",
+                    schedules.len(),
+                    schedules.join(", ")
+                ));
+            }
+        }
+    }
     let Some((id, head_md5, current, version)) = existing else {
         let id = Uuid::new_v4().to_string();
         sqlx::query(
@@ -1256,6 +1301,42 @@ tasks:
         assert_eq!(name, "ok");
         // A spec the engine would reject never reaches the workflows table.
         assert!(validate("name: bad\ntasks:\n  - name: a\n").is_err());
+        // Nor one named as a compiled action run: its runs would hold the
+        // compiled runs' keys (the drain lock among them).
+        let held = "name: action-apply\nmax_active_runs: 1\nconcurrency_key: k8s.cordon-drain\n\
+                    tasks:\n  - name: a\n    command: [\"true\"]\n";
+        let e = validate(held).unwrap_err();
+        assert!(e.contains("is reserved for the runs dagron compiles"), "{e}");
+        let e = validate(&held.replace("action-apply", "action-plan")).unwrap_err();
+        assert!(e.contains("is reserved"), "{e}");
+    }
+
+    /// An action workflow syncs as dagron-api saves one: checked by its
+    /// class's rules, not refused as a workflow that cannot be run as written.
+    #[test]
+    fn an_action_workflow_is_admitted_as_the_api_admits_it() {
+        let action = include_str!("../../../examples/actions/k8s_scale.yaml");
+        assert!(
+            matches!(spec_shape(action), Shape::Spec),
+            "an action workflow is a spec"
+        );
+        assert_eq!(validate(action).unwrap(), "k8s-scale");
+        // A bad one is refused with the class's reason.
+        let err =
+            validate(&action.replace("rollback: restore_snapshot", "rollback: none")).unwrap_err();
+        assert!(err.contains("needs `rollback: restore_snapshot`"), "{err}");
+        // Both keys, and a block that does not read, are refused too.
+        let both = format!("{action}tasks:\n  - name: a\n    command: [\"true\"]\n");
+        assert!(validate(&both)
+            .unwrap_err()
+            .contains("has both `action:` and `tasks:`"));
+        let twice = "name: x\naction:\n  class: a\n  class: b\ntasks:\n  - name: t\n    command: [\"true\"]\n";
+        assert!(validate(twice).is_err());
+        // Someone else's YAML with a scalar `action:` is still someone else's.
+        assert!(matches!(
+            spec_shape("on: push\naction: deploy\n"),
+            Shape::Foreign
+        ));
     }
 
     /// Parity with `dagron_api::routes::control::validate_graph`: a task that
@@ -1943,6 +2024,94 @@ tasks:
             .unwrap();
     }
 
+    /// Live (`TEST_DATABASE_URL`): a sync does not make a workflow that has
+    /// schedules into an action workflow, and nothing of the batch is
+    /// applied; without schedules it does.
+    #[tokio::test]
+    async fn a_scheduled_workflow_is_not_made_an_action_by_a_sync() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let tag = Uuid::new_v4();
+        let repo = format!("repo-{tag}");
+        let (sched, free, other) = (
+            format!("act-s-{tag}"),
+            format!("act-f-{tag}"),
+            format!("act-o-{tag}"),
+        );
+        let tasks = "name: w\ntasks: []\n".to_string();
+        let specs = vec![
+            (sched.clone(), tasks.clone()),
+            (free.clone(), tasks.clone()),
+        ];
+        apply_specs(&pool, &repo, &specs, "bundle:t@1#aaaaaaaaaaaa")
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO schedules (id, workflow_id, cron_expr, created_at, updated_at)
+             SELECT $1, id, '0 * * * * *', 't', 't' FROM workflows WHERE name = $2",
+        )
+        .bind(format!("s-{tag}"))
+        .bind(&sched)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let action = include_str!("../../../examples/actions/k8s_scale.yaml").to_string();
+        let specs = vec![
+            (other.clone(), tasks.clone()),
+            (sched.clone(), action.clone()),
+        ];
+        let err = apply_specs(&pool, &repo, &specs, "bundle:t@2#bbbbbbbbbbbb")
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("has 1 schedule(s)") && err.contains(&sched),
+            "{err}"
+        );
+        let spec_of = |name: String| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, String>("SELECT spec FROM workflows WHERE name = $1")
+                    .bind(name)
+                    .fetch_optional(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(
+            spec_of(sched.clone()).await.as_deref(),
+            Some(tasks.as_str())
+        );
+        assert_eq!(
+            spec_of(other.clone()).await,
+            None,
+            "nothing of the batch is applied"
+        );
+        // A workflow with no schedules becomes one.
+        apply_specs(
+            &pool,
+            &repo,
+            &[(free.clone(), action.clone())],
+            "bundle:t@3#cccccccccccc",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            spec_of(free.clone()).await.as_deref(),
+            Some(action.as_str())
+        );
+        sqlx::query("DELETE FROM schedules WHERE id = $1")
+            .bind(format!("s-{tag}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM workflows WHERE name LIKE $1")
+            .bind(format!("act-%-{tag}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
 
     /// Disposable Postgres from `TEST_DATABASE_URL` (skipped when unset), with the tables shaped like
     /// dagron's migrations give them. DDL runs under one advisory lock: the tests below share the
@@ -1967,6 +2136,14 @@ tasks:
                 workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
                 version BIGINT NOT NULL, name TEXT NOT NULL, spec TEXT NOT NULL,
                 created_at TEXT NOT NULL, created_by TEXT, UNIQUE (workflow_id, version))",
+            // What `put_managed` reads before it makes a workflow an action
+            // workflow: as migrations_pg/006 makes it, as the later ones expect.
+            "CREATE TABLE IF NOT EXISTS schedules (
+                id TEXT PRIMARY KEY NOT NULL,
+                workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+                cron_expr TEXT NOT NULL, enabled BIGINT NOT NULL DEFAULT 1,
+                next_fire_at TEXT, last_fired_at TEXT,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
         ] {
             sqlx::query(ddl).execute(&mut *tx).await.unwrap();
         }

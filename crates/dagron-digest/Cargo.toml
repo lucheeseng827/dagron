@@ -1,0 +1,20 @@
+[package]
+name = "dagron-digest"
+version = "0.1.0"
+edition = "2021"
+# MSRV — see the root Cargo.toml for how 1.88 was measured.
+rust-version = "1.88"
+license = "Apache-2.0"
+description = "The row-digest spec the parity check compares by: one canonical text and one digest per row, the same on every store."
+
+[features]
+default = []
+# The digest computed in Rust, for rows a program already holds. The parity
+# check only renders SQL for a store to run. dagron-receipt turns it on: it holds
+# a receipt to the ranges its keys lie in.
+native = ["dep:md-5"]
+
+[dependencies]
+# Optional, and already in the lock through sqlx. Not used for security: MD5 is
+# the one hash every store has built in.
+md-5 = { version = "0.10", optional = true }

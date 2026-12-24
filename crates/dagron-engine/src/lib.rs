@@ -120,6 +120,10 @@ mod schedule_time;
 // because no live scheduler serves it (runner segmentation).
 #[cfg(feature = "ops")]
 mod stale_ready;
+// Unserved-class failure (R4): fails the ready tasks of a runner class no
+// engine or runner has served for DAGRON_UNSERVED_SECS.
+#[cfg(feature = "ops")]
+mod unserved;
 // Cloud archive URL → object_store dispatch (s3/gs/az), shared by the GC sink
 // and the Parquet compactor.
 #[cfg(feature = "archive-cloud")]
@@ -763,6 +767,34 @@ async fn task_finished_as(metrics: &Metrics, seams: &Seams, end: &hooks::TaskEnd
     seams.meter.on_task_completed(end).await;
 }
 
+/// What an engine with no RUNNER_CLASSES says at start where registered
+/// runners serve classes: it claims tasks of those classes too. `agent-*`
+/// labels serve conversations, not task classes, and are left out.
+fn runner_classes_warning(labels: &[String]) -> Option<String> {
+    let classes: Vec<&str> = labels
+        .iter()
+        .map(String::as_str)
+        .filter(|l| !l.starts_with(dagron_core::runner::AGENT_LABEL_PREFIX))
+        .collect();
+    if classes.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "RUNNER_CLASSES is unset, so this engine claims tasks of every class, those of the classes \
+         registered runners serve among them: {}. Such a task may run here rather than on a runner; \
+         set RUNNER_CLASSES to the classes this engine serves",
+        classes.join(", ")
+    ))
+}
+
+/// A `type: agent` task the `agent_deadlines` sweep failed, under its fault
+/// class, as an attempt's classified failure is counted. Its end itself is
+/// counted by the `finishes` sweep. (Apart, so the result loop's one fault
+/// count stays the only `inc_fault` call written on `metrics` in this file.)
+fn count_agent_deadline_fault(faults: &Metrics) {
+    faults.inc_fault(dagron_core::fault::FaultClass::WalltimeExceeded);
+}
+
 /// Count up to a batch of the tasks that ended outside an engine's own
 /// completion: claimed for `taker` ([`db::claim_finishes`]), each told as
 /// [`task_finished`] tells the tasks an engine marks itself, under its queue
@@ -818,8 +850,51 @@ async fn run_lineage_datasets(pool: &db::Pool, run_id: &str) -> dagron_lineage::
 /// worker's reason.
 fn unconfirmed_stop_note(reason: Option<&str>) -> String {
     match reason.map(str::trim).filter(|r| !r.is_empty()) {
-        Some(reason) => format!("stop not confirmed: {reason}"),
-        None => "stop not confirmed".to_string(),
+        Some(reason) => format!("{}: {reason}", dagron_core::models::UNCONFIRMED_STOP_NOTE),
+        None => dagron_core::models::UNCONFIRMED_STOP_NOTE.to_string(),
+    }
+}
+
+/// What a failed attempt says, as its output: as it is, or for one whose
+/// process was not seen to go (`end_unconfirmed`: its executor's
+/// `EndUnconfirmed`, or a runner's word of it), [`unconfirmed_stop_note`] of
+/// it, so a reader that waits for a task's work to be gone (an action's
+/// recovery) tells it from one that ended. Any other failure, tried again or
+/// not, is said as it is.
+fn failure_output(end_unconfirmed: bool, output: Option<String>) -> Option<String> {
+    if end_unconfirmed {
+        Some(unconfirmed_stop_note(output.as_deref()))
+    } else {
+        output
+    }
+}
+
+#[cfg(test)]
+mod failure_output_tests {
+    /// A failure whose process was not seen to go says so, as a stop not
+    /// confirmed does; any other is said as it is.
+    #[test]
+    fn a_failure_whose_process_was_not_seen_to_go_says_so() {
+        let out = super::failure_output(
+            true,
+            Some("timed out after 30s: its process was not seen to stop".into()),
+        );
+        assert_eq!(
+            out.as_deref(),
+            Some("stop not confirmed: timed out after 30s: its process was not seen to stop")
+        );
+        assert!(out.unwrap().starts_with(dagron_core::models::UNCONFIRMED_STOP_NOTE));
+        assert_eq!(
+            super::failure_output(true, None).as_deref(),
+            Some("stop not confirmed")
+        );
+        // An ordinary failure, tried again or not (a permanent one is not):
+        // said as it is.
+        assert_eq!(
+            super::failure_output(false, Some("exit 1".into())).as_deref(),
+            Some("exit 1")
+        );
+        assert_eq!(super::failure_output(false, None), None);
     }
 }
 
@@ -949,6 +1024,14 @@ const SHUTDOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(
     executor::MAX_STOP_GRACE_SECS + executor::STOP_CONFIRM_SECS + 30,
 );
 
+/// The longest a stopping engine spends writing the logs that wait
+/// ([`log_batch::LogBatch::write_all`]).
+const LAST_LOG_WRITE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The longest a stopping engine spends on the end-of-run work its runs still
+/// owe ([`run_end::Workers::finish`]).
+const LAST_END_OF_RUN_WORK: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// The signals that ask the engine to stop: SIGTERM and SIGINT, each heard
 /// from the moment this is made, however long the loop is busy between
 /// waits.
@@ -1063,6 +1146,106 @@ fn forget_prefetched(run_id: &str) {
     if seen.0.remove(run_id) {
         seen.1.retain(|r| r != run_id);
     }
+}
+
+/// How long a task whose run's action-intent mark could not be read waits
+/// before it is claimed again (the datastore's error, not a refusal).
+const ACTION_MARK_RETRY_SECS: u64 = 5;
+
+/// How many times running a task is handed back for its mark not reading
+/// before it is failed instead: twelve, about a minute at
+/// [`ACTION_MARK_RETRY_SECS`].
+const MARK_HAND_BACKS_MAX: u32 = 12;
+
+/// The hand-backs counted for each task whose run's action-intent mark
+/// could not be read, one after another, in this engine: in memory, as the
+/// claim carries no counter of its own that a hand-back does not also
+/// reset (`hand_back_unstarted` gives the attempt back), and a new column
+/// would be a migration for a count that only has to bound a loop. An
+/// engine that restarts, or another engine that claims the task, counts
+/// afresh, so the bound is per engine and per process: a task is failed
+/// after at most [`MARK_HAND_BACKS_MAX`] hand-backs by any one engine. A
+/// read that succeeds forgets the task's count. A task this engine does
+/// not see again (cancelled, purged, claimed by another engine) is
+/// forgotten [`MARK_HAND_BACKS_FORGET`] after its last hand-back, and the
+/// map holds at most [`MARK_HAND_BACKS_HELD`] tasks (the stalest let go
+/// first), so it does not grow for ever.
+#[derive(Default)]
+struct MarkHandBacks(std::collections::HashMap<String, (u32, std::time::Instant)>);
+
+/// How long a task's hand-back count is kept after its last hand-back: far
+/// past the bound's minute, so a count still running is never cut short.
+const MARK_HAND_BACKS_FORGET: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The most tasks [`MarkHandBacks`] holds at once.
+const MARK_HAND_BACKS_HELD: usize = 10_000;
+
+impl MarkHandBacks {
+    /// The mark of `task` read: its count forgotten.
+    fn read(&mut self, task: &str) {
+        self.0.remove(task);
+    }
+
+    /// The mark of `task` not read once more: `true` where that makes
+    /// [`MARK_HAND_BACKS_MAX`] in a row (the count forgotten, and the task
+    /// is to be failed), `false` where it is to be handed back again.
+    fn failed(&mut self, task: &str) -> bool {
+        self.failed_at(task, std::time::Instant::now())
+    }
+
+    /// [`Self::failed`] at `now`.
+    fn failed_at(&mut self, task: &str, now: std::time::Instant) -> bool {
+        // Forget the tasks not seen for a while, then, past the cap, the
+        // stalest of the rest.
+        self.0
+            .retain(|_, (_, last)| now.saturating_duration_since(*last) < MARK_HAND_BACKS_FORGET);
+        if self.0.len() >= MARK_HAND_BACKS_HELD && !self.0.contains_key(task) {
+            if let Some(stalest) = self
+                .0
+                .iter()
+                .min_by_key(|(_, (_, last))| *last)
+                .map(|(id, _)| id.clone())
+            {
+                self.0.remove(&stalest);
+            }
+        }
+        let entry = self.0.entry(task.to_string()).or_insert((0, now));
+        entry.0 += 1;
+        entry.1 = now;
+        if entry.0 >= MARK_HAND_BACKS_MAX {
+            self.0.remove(task);
+            return true;
+        }
+        false
+    }
+}
+
+/// For a task of run `run_id` that names `service_account`: `Ok(None)` where
+/// that is no action class's account (`dagron-action-*`); `Ok(Some(intent))`
+/// where it is one and the run's provenance mark holds
+/// (`db::action_run_intent`: a compiled action run that its intent made, as
+/// its plan or its apply run); `Err(why)` for such an account anywhere
+/// else, which the task is failed for. A SQLite datastore makes no action
+/// run, so there every such task is refused.
+async fn action_account_intent(
+    pool: &db::Pool,
+    run_id: &str,
+    service_account: Option<&str>,
+) -> Result<std::result::Result<Option<String>, String>> {
+    let Some(sa) = service_account
+        .map(str::trim)
+        .filter(|sa| sa.starts_with(dagron_core::steps::ACTION_ACCOUNT_PREFIX))
+    else {
+        return Ok(Ok(None));
+    };
+    Ok(match db::action_run_intent(pool, run_id).await? {
+        Some(intent) => Ok(Some(intent)),
+        None => Err(format!(
+            "task requests serviceAccount '{sa}', an action class's account, in run {run_id}, \
+             which no action intent made: such an account runs an intent's plan or apply run \
+             alone (POST /api/actions/{{name}}/propose, then …/execute)"
+        )),
+    })
 }
 
 /// Start fetching the images of `run_id`'s tasks, and their services', in
@@ -1601,21 +1784,6 @@ impl AgentFloors {
     }
 }
 
-/// Why this engine cannot send a `type: agent` task's message, where it
-/// cannot: a conversation is served by a worker over the runner protocol,
-/// which dagron-api serves on Postgres alone, so on SQLite nothing would ever
-/// answer and the task would wait forever.
-fn agent_refusal() -> Option<&'static str> {
-    if cfg!(feature = "sqlite") {
-        Some(
-            "type: agent needs the Postgres build: a conversation is served by a worker over \
-             the runner protocol, which a SQLite installation does not have",
-        )
-    } else {
-        None
-    }
-}
-
 /// Resolve a spec's `notify.git` block into the target to post to. `None` when
 /// there is no block (the common case) or when the SHA did not resolve.
 ///
@@ -1868,6 +2036,23 @@ pub async fn run(seams: Seams) -> Result<()> {
             .map_err(|e| anyhow::anyhow!("invalid RUNNER_CLASSES entry: {e}"))?;
     }
 
+    // How long a runner class may have nothing serving it before its ready
+    // tasks are failed (`DAGRON_UNSERVED_SECS`, 0 = off). Read and checked in
+    // every build and mode, so a value that is not a number stops the start
+    // wherever it is set; the check itself runs on the leader of a resident
+    // daemon (below).
+    let unserved_secs = dagron_core::unserved::parse_secs(
+        std::env::var(dagron_core::unserved::ENV).ok().as_deref(),
+    )
+    .map_err(|e| anyhow::anyhow!("invalid {}: {e}", dagron_core::unserved::ENV))?;
+    if unserved_secs > 0 && unserved_secs < 300 {
+        warn!(
+            unserved_secs,
+            "DAGRON_UNSERVED_SECS is shorter than a rolling restart or a dagron-api failover \
+             may take: a class whose only pool is restarting can be failed; 900 or more is advised"
+        );
+    }
+
     // Trust envelope (family 3): which envelope fields this scheduler's executor
     // can actually deliver. The same `executor_kind` the dispatch path uses, so
     // what is validated is always what will run.
@@ -1979,6 +2164,18 @@ pub async fn run(seams: Seams) -> Result<()> {
             })
         }
         _ => None,
+    };
+
+    // What this engine says of itself in `engine_presence` (Postgres), every
+    // `presence::HEARTBEAT` while it runs: dagron-api reads it to refuse, at
+    // submit, a run that is not trusted where engines are up and none of them
+    // runs such work.
+    let presence_advert = dagron_core::presence::Advert {
+        holder: worker_id.clone(),
+        executor: executor_kind.label().to_string(),
+        confines: confining.is_some(),
+        runner_classes: runner_classes.clone(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
     };
 
     // A Docker daemon beside a task that asks for one
@@ -2257,6 +2454,18 @@ pub async fn run(seams: Seams) -> Result<()> {
 
 
     let pool = db::init_pool(&db_target).await?;
+    // With no RUNNER_CLASSES this engine claims every class, those registered
+    // runners serve among them: said once, where there are any (Postgres).
+    if runner_classes.is_empty() {
+        match db::runner_labels(&pool).await {
+            Ok(labels) => {
+                if let Some(line) = runner_classes_warning(&labels) {
+                    warn!("{line}");
+                }
+            }
+            Err(e) => warn!(error = %e, "could not read the registered runners' labels"),
+        }
+    }
     // History read from a read replica where `DATABASE_REPLICA_URL` names
     // one (SCALE_ROADMAP 1.2): what the API serves of it, never what the
     // scheduler reads, so a build without the API opens none. Its lag is
@@ -2367,8 +2576,51 @@ pub async fn run(seams: Seams) -> Result<()> {
     // default window keeps today's exact 10 s cadence (30/3). Ceiling division
     // would break that: lease 5 → 2 s beats, putting the post-miss renewal at
     // t+6 against an expiry of t+5.
-    let heartbeat_every =
-        std::time::Duration::from_secs((db::lease_secs() / 3).max(1) as u64);
+    //
+    // Self-fencing (DAGRON_ENGINE_SELF_FENCE, off by default): a task whose
+    // lease goes half its length without a renewal that came back is
+    // stopped, within a budget that has it gone before the lease can lapse
+    // and another engine claim it, and its result is not recorded
+    // (dagron_executor::fence). It renews every sixth of the lease, so that
+    // a few retries fit before the fence. Off by default because at the
+    // default 30 s lease it tolerates only some 6-8 s without the database:
+    // a Postgres failover would stop every running task. It needs the
+    // heartbeat; without one there is nothing to fence. The switch is read
+    // either way, so that a value it does not know stops the start whether
+    // or not the heartbeat is on.
+    let lease = std::time::Duration::from_secs(db::lease_secs().max(1) as u64);
+    let self_fence_asked = dagron_executor::fence::engine_enabled(
+        std::env::var(dagron_executor::fence::ENV_ENGINE_SELF_FENCE).ok().as_deref(),
+    )?;
+    if self_fence_asked && !heartbeat_on {
+        tracing::warn!(
+            "DAGRON_ENGINE_SELF_FENCE is on but TASK_LEASE_HEARTBEAT is off: with no lease renewed \
+             there is nothing to fence, and self-fencing stays off"
+        );
+    }
+    let self_fence = heartbeat_on && self_fence_asked;
+    let heartbeat_every = dagron_executor::fence::beat_every(
+        lease,
+        Some(std::time::Duration::from_secs((db::lease_secs() / 3).max(1) as u64)),
+        self_fence,
+    );
+    if self_fence {
+        info!(
+            lease_secs = lease.as_secs(),
+            heartbeat_secs = heartbeat_every.as_secs(),
+            fence_secs = dagron_executor::fence::window(lease).as_secs_f64(),
+            "self-fencing on (DAGRON_ENGINE_SELF_FENCE): a task whose lease is not renewed for half its length is stopped"
+        );
+        if lease < std::time::Duration::from_secs(20) {
+            tracing::warn!(
+                lease_secs = lease.as_secs(),
+                "DAGRON_ENGINE_SELF_FENCE with LEASE_SECS under 20: fenced work is killed at once, with no \
+                 grace. A stop its executor takes longer over (Docker and Kubernetes take up to about 5 s \
+                 past the kill) may outlast the lease, so that the work runs beside the task's next \
+                 attempt; 60 or more is recommended"
+            );
+        }
+    }
     // Cloned rather than moved: the fleet sweep calls the same executor from
     // the reconcile loop, and it must be the SAME one — a second connection
     // would be a second client to keep healthy for no gain.
@@ -2387,6 +2639,7 @@ pub async fn run(seams: Seams) -> Result<()> {
         lease_keeper,
         heartbeat_every,
         checkout_tokens.map(|t| Arc::new(t) as Arc<dyn dagron_executor::checkout::CheckoutTokens>),
+        self_fence.then_some(lease),
     )
     .await?;
     info!(size = workers.size(), "worker pool ready");
@@ -2562,7 +2815,35 @@ pub async fn run(seams: Seams) -> Result<()> {
                     stale_ready::run(p, ready_alert_secs, check_interval, l).await
                 });
             }
+
+            // Unserved-class failure (R4): off unless DAGRON_UNSERVED_SECS
+            // is set. The holder is this engine's presence holder, so it
+            // finds its own row among the live ones.
+            if unserved_secs > 0 {
+                let cfg = unserved::Config {
+                    bound_secs: unserved_secs,
+                    holder: worker_id.clone(),
+                    own_classes: runner_classes.clone(),
+                };
+                let (p, l, m) = (pool.clone(), Arc::clone(&is_leader), Arc::clone(&metrics));
+                tokio::spawn(async move { unserved::run(p, cfg, l, m).await });
+            }
+        } else if unserved_secs > 0 {
+            warn!(
+                unserved_secs,
+                "DAGRON_UNSERVED_SECS is set, and this engine is a one-shot run: the check \
+                 runs only on the leader of a resident daemon"
+            );
         }
+    }
+    // A build without `ops` has no leader, so nothing would fail.
+    #[cfg(not(feature = "ops"))]
+    if unserved_secs > 0 {
+        warn!(
+            unserved_secs,
+            "DAGRON_UNSERVED_SECS is set, and this engine is built without `ops`: the check \
+             runs only on the leader of a resident daemon, which this build has not"
+        );
     }
 
     // Reconcile-loop waker. On Postgres this is a LISTEN/NOTIFY listener that
@@ -2776,6 +3057,9 @@ pub async fn run(seams: Seams) -> Result<()> {
 
     // Simple counter: how many tasks are currently in-flight inside the worker pool.
     let mut in_flight: usize = 0;
+    // How many times running each task has been handed back because its
+    // run's action-intent mark could not be read (`MarkHandBacks`).
+    let mut mark_hand_backs = MarkHandBacks::default();
 
     // The executions this engine has out, by task: each claim's fence, and the
     // signal that stops its work. A cancel is a row another process may have
@@ -2830,7 +3114,7 @@ pub async fn run(seams: Seams) -> Result<()> {
     let end_parts = run_end::parts(Arc::clone(&seams.run_sink), lineage, forge.clone(), attester);
     run_end::register(&pool, &end_parts).await?;
     let run_ended = Arc::new(tokio::sync::Notify::new());
-    run_end::spawn(pool.clone(), end_parts.clone(), Arc::clone(&run_ended));
+    let end_workers = run_end::spawn(pool.clone(), end_parts.clone(), Arc::clone(&run_ended));
 
     // Optional artifact store for passing files between tasks. When
     // DAGRON_ARTIFACT_DIR is set, each dispatched task gets a per-run shared dir
@@ -3132,2480 +3416,1972 @@ pub async fn run(seams: Seams) -> Result<()> {
     // process leads a process group of its own, so it no longer hears the
     // terminal's Ctrl-C itself: the engine is what stops it. The rows are
     // left as they are: another engine takes the tasks up once their leases
-    // lapse, as after any engine that went. A second signal exits at once.
+    // lapse, as after any engine that went. A second signal stops the wait
+    // for the work at once. However the loop ends, what waits of the logs is
+    // still written before the engine goes, within `LAST_LOG_WRITE`, and a
+    // further signal does not cut that write short.
     let mut shutdown = Shutdown::listen();
     let mut shutting_down: Option<tokio::time::Instant> = None;
+    // This engine's `engine_presence` row: written at the first tick and every
+    // HEARTBEAT after, live for longer than a tick can take; lapsed as it stops.
+    let presence_lifetime = dagron_core::presence::lifetime_secs(poll_interval);
+    let mut presence_due = tokio::time::Instant::now();
 
-    loop {
-        // Tick timer — the recover→advance→dispatch→collect→reap span. A tick
-        // pegging the CPU (a load-test finding) shows up as this histogram's
-        // upper buckets filling. Excludes the wait below (idle, not work).
-        let tick_start = std::time::Instant::now();
+    // The loop, in a block of its own: an error that ends it (each `?` in it)
+    // still reaches the end below, so that what waits of the logs is written
+    // however the engine stops short of a crash. It is returned after,
+    // without the rest of the teardown.
+    let ended: Result<()> = async {
+        loop {
+            // Tick timer — the recover→advance→dispatch→collect→reap span. A tick
+            // pegging the CPU (a load-test finding) shows up as this histogram's
+            // upper buckets filling. Excludes the wait below (idle, not work).
+            let tick_start = std::time::Instant::now();
 
-        // Set when this tick lands a fenced terminal mark (a drained result's
-        // success/terminal failure, or a memoization hit) — not for a failure
-        // that was merely rescheduled for a future retry, which unblocks
-        // nothing now. A terminal mark decremented dependents, so
-        // re-enter the tick immediately instead of sleeping — on SQLite there
-        // is no NOTIFY to wake us, and on Postgres this skips a listener round
-        // trip for work we already know exists. Also set for other work this
-        // tick made ready: a sub-workflow trigger resolved or re-armed as its
-        // child ended (Step 5a), and a child run it started.
-        let mut newly_terminal = false;
+            // Set when this tick lands a fenced terminal mark (a drained result's
+            // success/terminal failure, or a memoization hit) — not for a failure
+            // that was merely rescheduled for a future retry, which unblocks
+            // nothing now. A terminal mark decremented dependents, so
+            // re-enter the tick immediately instead of sleeping — on SQLite there
+            // is no NOTIFY to wake us, and on Postgres this skips a listener round
+            // trip for work we already know exists. Also set for other work this
+            // tick made ready: a sub-workflow trigger resolved or re-armed as its
+            // child ended (Step 5a), and a child run it started.
+            let mut newly_terminal = false;
 
-        // ── Maintenance sweeps (docs/LOW_LATENCY.md A-4) ────────────────────
-        // Crash recovery, run deadlines, SLA alerts, approval expiry, and the
-        // sub-workflow / wait-sensor / dataset reconciliations are time-based,
-        // idempotent sweeps — none of them needed to run at the moment a
-        // dependency finished. Each runs at its own interval (`SWEEP_INTERVALS`
-        // over `SWEEP_INTERVAL_MS`) so a completion- or NOTIFY-woken tick goes
-        // straight to advance → claim. The installation's are run by one engine
-        // a window: the tick asks for the slots of those due, in one statement,
-        // and runs those it took and its own; the rest wait a whole interval,
-        // timed from when the claim came back.
-        let sweeps_due = {
-            let (pool, worker_id) = (&pool, &worker_id);
-            sweep_clock
-                .take(
-                    std::time::Instant::now(),
-                    |wanted| async move { db::claim_sweep_slots(pool, worker_id, &wanted).await },
-                    |s| metrics.sweep_elsewhere(s),
-                )
-                .await?
-        };
-        if sweeps_due.any() {
-            // ── Step 0: leftover workloads from schedulers that died ────────────
-            //
-            // The per-dispatch reap cannot see these. It runs when a task is
-            // dispatched and looks only at THAT task's predecessors, so a
-            // workload whose task never runs again — the run was cancelled, the
-            // task failed terminally, retention collected the row — is
-            // invisible to it forever. Those are the ones that keep costing.
-            //
-            // Ordered list-then-query on purpose. A workload observed in the
-            // listing already existed when the liveness question was asked, and
-            // a task row is always written before its workload is created, so
-            // "listed but not live" cannot mean "its row had not been written
-            // yet". `min_age` covers the clock skew and the replication lag
-            // that ordering alone does not.
-            if let Some(inst) = installation.as_deref() {
-                if sweeps_due.runs(Sweep::Orphans) {
+            // Say this engine is up (`engine_presence`), while it is not stopping.
+            // A failed write never fails the tick: at worst dagron-api does not
+            // see this engine for a while.
+            if shutting_down.is_none() && tokio::time::Instant::now() >= presence_due {
+                presence_due = tokio::time::Instant::now() + dagron_core::presence::HEARTBEAT;
+                if let Err(e) = db::heartbeat_engine_presence(&pool, &presence_advert, presence_lifetime).await {
+                    warn!(error = %e, "could not say this engine is up (engine_presence): dagron-api may not see it");
+                }
+            }
+
+            // ── Maintenance sweeps (docs/LOW_LATENCY.md A-4) ────────────────────
+            // Crash recovery, run deadlines, SLA alerts, approval expiry, and the
+            // sub-workflow / wait-sensor / dataset reconciliations are time-based,
+            // idempotent sweeps — none of them needed to run at the moment a
+            // dependency finished. Each runs at its own interval (`SWEEP_INTERVALS`
+            // over `SWEEP_INTERVAL_MS`) so a completion- or NOTIFY-woken tick goes
+            // straight to advance → claim. The installation's are run by one engine
+            // a window: the tick asks for the slots of those due, in one statement,
+            // and runs those it took and its own; the rest wait a whole interval,
+            // timed from when the claim came back.
+            let sweeps_due = {
+                let (pool, worker_id) = (&pool, &worker_id);
+                sweep_clock
+                    .take(
+                        std::time::Instant::now(),
+                        |wanted| async move { db::claim_sweep_slots(pool, worker_id, &wanted).await },
+                        |s| metrics.sweep_elsewhere(s),
+                    )
+                    .await?
+            };
+            if sweeps_due.any() {
+                // ── Step 0: leftover workloads from schedulers that died ────────────
+                //
+                // The per-dispatch reap cannot see these. It runs when a task is
+                // dispatched and looks only at THAT task's predecessors, so a
+                // workload whose task never runs again — the run was cancelled, the
+                // task failed terminally, retention collected the row — is
+                // invisible to it forever. Those are the ones that keep costing.
+                //
+                // Ordered list-then-query on purpose. A workload observed in the
+                // listing already existed when the liveness question was asked, and
+                // a task row is always written before its workload is created, so
+                // "listed but not live" cannot mean "its row had not been written
+                // yet". `min_age` covers the clock skew and the replication lag
+                // that ordering alone does not.
+                if let Some(inst) = installation.as_deref() {
+                    if sweeps_due.runs(Sweep::Orphans) {
+                        let pass = std::time::Instant::now();
+                        let mut reaped = 0;
+                        let scope = dagron_executor::executor::OrphanScope {
+                            installation: inst,
+                            min_age: orphan_min_age,
+                        };
+                        match sweeper.list_orphan_candidates(&scope).await {
+                            Ok(found) => {
+                                // Every candidate is asked about, and the DELETES are
+                                // what is capped. Capping the candidate list instead
+                                // starves: an apiserver lists in a stable order, so a
+                                // namespace whose first N workloads are long-running
+                                // and live would be re-examined identically every
+                                // sweep and never reach the leftovers behind them.
+                                //
+                                // The liveness question is chunked rather than
+                                // truncated, so the `IN` stays bounded while the
+                                // coverage does not.
+                                //
+                                // A datastore failure here skips the pass, it does
+                                // not fail the tick. This sweep is best-effort
+                                // cleanup — its listing and its deletes already say
+                                // so — and `?` here would have made the opt-in
+                                // cleanup feature a NEW way for a transient
+                                // database blip to terminate the scheduler daemon:
+                                // `main` returns `run()`'s error straight out.
+                                //
+                                // The break is not tidiness. A PARTIAL live set is
+                                // worse than none: a task whose chunk never ran
+                                // looks dead, and the whole sweep acts on absence.
+                                // So one failed chunk abandons the deletes
+                                // entirely, and the sweep is already stamped as
+                                // run, so the next attempt waits the normal
+                                // cadence rather than hot-looping.
+                                let mut live = std::collections::HashSet::new();
+                                let mut liveness_complete = true;
+                                for chunk in found.chunks(ORPHAN_QUERY_CHUNK) {
+                                    let ids: Vec<String> =
+                                        chunk.iter().map(|w| w.task_id.clone()).collect();
+                                    match db::live_task_ids(&pool, &ids).await {
+                                        Ok(ids) => live.extend(ids),
+                                        Err(e) => {
+                                            warn!(
+                                                error = %e,
+                                                "fleet sweep could not ask which tasks are live — \
+                                                 skipping this pass's deletes rather than acting on \
+                                                 a partial answer"
+                                            );
+                                            liveness_complete = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                for w in found
+                                    .iter()
+                                    .filter(|_| liveness_complete)
+                                    .filter(|w| !live.contains(&w.task_id))
+                                    .take(ORPHAN_DELETE_BATCH)
+                                {
+                                    match sweeper.delete_workload(w).await {
+                                        Ok(()) => {
+                                            metrics.inc_orphan_workloads_reaped();
+                                            reaped += 1;
+                                            warn!(
+                                                handle = %w.handle,
+                                                task_id = %w.task_id,
+                                                run_id = w.run_id.as_deref().unwrap_or("<none>"),
+                                                attempt = w.attempt.as_deref().unwrap_or("<none>"),
+                                                "reaped a leftover workload — its task is no \
+                                                 longer live, so whatever created this never \
+                                                 finished cleaning up"
+                                            );
+                                        }
+                                        // One undeletable leftover must not stop
+                                        // the rest: the next sweep sees it again.
+                                        Err(e) => warn!(
+                                            handle = %w.handle, task_id = %w.task_id, error = %e,
+                                            "could not delete a leftover workload — will retry \
+                                             on the next fleet sweep"
+                                        ),
+                                    }
+                                }
+                            }
+                            // Listing is the whole sweep's input, so a failure here
+                            // skips this pass rather than failing the tick. The
+                            // apiserver being briefly unreachable is not a reason to
+                            // stop scheduling.
+                            Err(e) => warn!(error = %e, "fleet sweep could not list workloads — skipping this pass"),
+                        }
+                        metrics.sweep_ran(Sweep::Orphans, pass.elapsed(), reaped);
+                    }
+                }
+
+                // ── Step 1: crash recovery ──────────────────────────────────────────
+                if sweeps_due.runs(Sweep::Leases) {
                     let pass = std::time::Instant::now();
-                    let mut reaped = 0;
-                    let scope = dagron_executor::executor::OrphanScope {
-                        installation: inst,
-                        min_age: orphan_min_age,
-                    };
-                    match sweeper.list_orphan_candidates(&scope).await {
-                        Ok(found) => {
-                            // Every candidate is asked about, and the DELETES are
-                            // what is capped. Capping the candidate list instead
-                            // starves: an apiserver lists in a stable order, so a
-                            // namespace whose first N workloads are long-running
-                            // and live would be re-examined identically every
-                            // sweep and never reach the leftovers behind them.
-                            //
-                            // The liveness question is chunked rather than
-                            // truncated, so the `IN` stays bounded while the
-                            // coverage does not.
-                            //
-                            // A datastore failure here skips the pass, it does
-                            // not fail the tick. This sweep is best-effort
-                            // cleanup — its listing and its deletes already say
-                            // so — and `?` here would have made the opt-in
-                            // cleanup feature a NEW way for a transient
-                            // database blip to terminate the scheduler daemon:
-                            // `main` returns `run()`'s error straight out.
-                            //
-                            // The break is not tidiness. A PARTIAL live set is
-                            // worse than none: a task whose chunk never ran
-                            // looks dead, and the whole sweep acts on absence.
-                            // So one failed chunk abandons the deletes
-                            // entirely, and the sweep is already stamped as
-                            // run, so the next attempt waits the normal
-                            // cadence rather than hot-looping.
-                            let mut live = std::collections::HashSet::new();
-                            let mut liveness_complete = true;
-                            for chunk in found.chunks(ORPHAN_QUERY_CHUNK) {
-                                let ids: Vec<String> =
-                                    chunk.iter().map(|w| w.task_id.clone()).collect();
-                                match db::live_task_ids(&pool, &ids).await {
-                                    Ok(ids) => live.extend(ids),
-                                    Err(e) => {
-                                        warn!(
-                                            error = %e,
-                                            "fleet sweep could not ask which tasks are live — \
-                                             skipping this pass's deletes rather than acting on \
-                                             a partial answer"
-                                        );
-                                        liveness_complete = false;
-                                        break;
-                                    }
-                                }
-                            }
-                            for w in found
-                                .iter()
-                                .filter(|_| liveness_complete)
-                                .filter(|w| !live.contains(&w.task_id))
-                                .take(ORPHAN_DELETE_BATCH)
-                            {
-                                match sweeper.delete_workload(w).await {
-                                    Ok(()) => {
-                                        metrics.inc_orphan_workloads_reaped();
-                                        reaped += 1;
-                                        warn!(
-                                            handle = %w.handle,
-                                            task_id = %w.task_id,
-                                            run_id = w.run_id.as_deref().unwrap_or("<none>"),
-                                            attempt = w.attempt.as_deref().unwrap_or("<none>"),
-                                            "reaped a leftover workload — its task is no \
-                                             longer live, so whatever created this never \
-                                             finished cleaning up"
-                                        );
-                                    }
-                                    // One undeletable leftover must not stop
-                                    // the rest: the next sweep sees it again.
-                                    Err(e) => warn!(
-                                        handle = %w.handle, task_id = %w.task_id, error = %e,
-                                        "could not delete a leftover workload — will retry \
-                                         on the next fleet sweep"
-                                    ),
-                                }
+                    let recovered = db::recover_expired_leases(&pool).await?;
+                    if recovered > 0 {
+                        info!(recovered, "reclaimed expired leases");
+                    }
+                    metrics.sweep_ran(Sweep::Leases, pass.elapsed(), recovered as usize);
+                }
+                // The tasks of remote runners' sessions whose lease has lapsed: a
+                // session's tasks keep no lease of their own.
+                if sweeps_due.runs(Sweep::Sessions) {
+                    let pass = std::time::Instant::now();
+                    let recovered = db::recover_expired_sessions(&pool).await?;
+                    if recovered > 0 {
+                        info!(recovered, "took back the tasks of expired runner sessions");
+                    }
+                    metrics.sweep_ran(Sweep::Sessions, pass.elapsed(), recovered as usize);
+                }
+
+                // ── Step 1 (stops): the work whose task was asked to stop ───────────
+                // A run cancelled or past its deadline, a gang sibling that failed,
+                // a claim another scheduler took: each is a change to a row, and
+                // the work goes on until its executor is told. Its worker's next
+                // lease renewal used to be what told it, a third of LEASE_SECS
+                // later, and nothing did with the heartbeat off.
+                if sweeps_due.runs(Sweep::Stops) && !held.is_empty() {
+                    let pass = std::time::Instant::now();
+                    let asked: Vec<(String, i64)> =
+                        held.iter().map(|(id, (fence, _))| (id.clone(), *fence)).collect();
+                    let to_stop = db::tasks_to_stop(&pool, &worker_id, &asked).await?;
+                    for task_id in &to_stop {
+                        if let Some((fence, stop)) = held.get(task_id) {
+                            if !stop.is_requested() {
+                                info!(
+                                    %task_id, fence,
+                                    "the task was asked to stop, or its claim is gone: stopping its work"
+                                );
+                                stop.request();
                             }
                         }
-                        // Listing is the whole sweep's input, so a failure here
-                        // skips this pass rather than failing the tick. The
-                        // apiserver being briefly unreachable is not a reason to
-                        // stop scheduling.
-                        Err(e) => warn!(error = %e, "fleet sweep could not list workloads — skipping this pass"),
                     }
-                    metrics.sweep_ran(Sweep::Orphans, pass.elapsed(), reaped);
+                    metrics.sweep_ran(Sweep::Stops, pass.elapsed(), to_stop.len());
                 }
-            }
+                // Nothing held here, so nothing to ask of: the window ran all the
+                // same, and an idle engine's sweep is not one that has stopped.
+                if sweeps_due.runs(Sweep::Stops) && held.is_empty() {
+                    metrics.sweep_ran(Sweep::Stops, std::time::Duration::ZERO, 0);
+                }
 
-            // ── Step 1: crash recovery ──────────────────────────────────────────
-            if sweeps_due.runs(Sweep::Leases) {
-                let pass = std::time::Instant::now();
-                let recovered = db::recover_expired_leases(&pool).await?;
-                if recovered > 0 {
-                    info!(recovered, "reclaimed expired leases");
+                // ── Step 1a: quota-wait summary ─────────────────────────────────────
+                // A task waiting on a namespace quota logs its own refusals ever
+                // more rarely, so this is the line that says, once a minute, that
+                // the wait is still going on and how old it is. Silent when nothing
+                // waits, and never fails the tick. Off where quota waits are off.
+                if sweeps_due.runs(Sweep::QuotaSummary) {
+                    let pass = std::time::Instant::now();
+                    quota_wait::log_summary(&pool).await;
+                    metrics.sweep_ran(Sweep::QuotaSummary, pass.elapsed(), 0);
                 }
-                metrics.sweep_ran(Sweep::Leases, pass.elapsed(), recovered as usize);
-            }
-            // The tasks of remote runners' sessions whose lease has lapsed: a
-            // session's tasks keep no lease of their own.
-            if sweeps_due.runs(Sweep::Sessions) {
-                let pass = std::time::Instant::now();
-                let recovered = db::recover_expired_sessions(&pool).await?;
-                if recovered > 0 {
-                    info!(recovered, "took back the tasks of expired runner sessions");
-                }
-                metrics.sweep_ran(Sweep::Sessions, pass.elapsed(), recovered as usize);
-            }
 
-            // ── Step 1 (stops): the work whose task was asked to stop ───────────
-            // A run cancelled or past its deadline, a gang sibling that failed,
-            // a claim another scheduler took: each is a change to a row, and
-            // the work goes on until its executor is told. Its worker's next
-            // lease renewal used to be what told it, a third of LEASE_SECS
-            // later, and nothing did with the heartbeat off.
-            if sweeps_due.runs(Sweep::Stops) && !held.is_empty() {
-                let pass = std::time::Instant::now();
-                let asked: Vec<(String, i64)> =
-                    held.iter().map(|(id, (fence, _))| (id.clone(), *fence)).collect();
-                let to_stop = db::tasks_to_stop(&pool, &worker_id, &asked).await?;
-                for task_id in &to_stop {
-                    if let Some((fence, stop)) = held.get(task_id) {
-                        if !stop.is_requested() {
-                            info!(
-                                %task_id, fence,
-                                "the task was asked to stop, or its claim is gone: stopping its work"
-                            );
-                            stop.request();
+                // ── Step 1b: run-level deadlines ────────────────────────────────────
+                // Fail any run past its `run_timeout_secs` budget and cancel its
+                // remaining tasks. Idempotent, so every scheduler may sweep; an executor
+                // finishing after the sweep is rejected by the fence guard.
+                if sweeps_due.runs(Sweep::Deadlines) {
+                    let pass = std::time::Instant::now();
+                    let overdue = db::cancel_overdue_runs(&pool).await?;
+                    let now = chrono::Utc::now();
+                    for (run_id, deadline_at) in &overdue {
+                        if let Some(late) = lateness_secs(deadline_at, now) {
+                            metrics.observe_sweep_lateness(Sweep::Deadlines, late);
+                        }
+                        tracing::warn!(%run_id, "run deadline exceeded (run_timeout_secs) — run failing; its tasks are cancelled, or asked to stop");
+                        metrics.inc_runs_deadline_exceeded();
+                        #[cfg(feature = "ops")]
+                        run_finished(&pool, &metrics, run_id, false).await;
+                    }
+                    metrics.sweep_ran(Sweep::Deadlines, pass.elapsed(), overdue.len());
+                }
+
+                // ── Step 1b (ends): runs left with nothing stopping ─────────────────
+                // A run that was asked to stop ends in the statement that settles
+                // its last task. An engine from before the stop request settles
+                // nothing: it finishes the task as it always did. This ends what
+                // such an engine leaves, while both versions share a datastore.
+                if sweeps_due.runs(Sweep::StoppedRuns) {
+                    let pass = std::time::Instant::now();
+                    let ended = db::end_stopped_runs(&pool).await?;
+                    if ended > 0 {
+                        warn!(
+                            ended,
+                            "ended runs that were asked to stop and left with nothing stopping \
+                             (an engine from before the stop request finished their tasks)"
+                        );
+                    }
+                    metrics.sweep_ran(Sweep::StoppedRuns, pass.elapsed(), ended as usize);
+                }
+
+                // ── Step 1b (admits): runs that wait for their workflow's cap ───────
+                // A run made while its workflow's `max_active_runs` was full
+                // (`when_full: queue`, or `supersede`) has its tasks held, and is
+                // let in here once a run before it has ended: oldest first, as
+                // many as the cap has room for. Every scheduler may sweep: a key
+                // is taken under its admission lock, and a run is let in once.
+                if sweeps_due.runs(Sweep::Admissions) {
+                    let pass = std::time::Instant::now();
+                    let admitted = db::admit_waiting_runs(&pool).await?;
+                    for run_id in &admitted {
+                        info!(%run_id, "a run that waited for its workflow's max_active_runs is let in");
+                        metrics.inc_runs_admitted();
+                    }
+                    metrics.sweep_ran(Sweep::Admissions, pass.elapsed(), admitted.len());
+                }
+
+                // ── Step 1c: soft SLA deadline alerts ───────────────────────────────
+                // Emit a `run.deadline_exceeded` outbox event (once) for a run past its
+                // `deadline` — the run keeps running. Fire-once + winner-take-all in SQL.
+                if sweeps_due.runs(Sweep::Alerts) {
+                    let pass = std::time::Instant::now();
+                    let fired = db::fire_deadline_alerts(&pool).await?;
+                    let (rows, now) = (fired.len(), chrono::Utc::now());
+                    for (run_id, alert_deadline_at) in fired {
+                        if let Some(late) = lateness_secs(&alert_deadline_at, now) {
+                            metrics.observe_sweep_lateness(Sweep::Alerts, late);
+                        }
+                        tracing::warn!(%run_id, "run exceeded its soft deadline — SLA alert emitted");
+                        metrics.inc_deadline_alerts();
+                        // Push the SLA breach to any notify.webhook / notify.slack targets
+                        // (fire-once is guaranteed by fire_deadline_alerts above). Spawned
+                        // so a slow target can't stall the reconcile tick.
+                        {
+                            let pool = pool.clone();
+                            tokio::spawn(async move {
+                                notify::notify_run_event(&pool, &run_id, "deadline_exceeded").await;
+                            });
                         }
                     }
+                    metrics.sweep_ran(Sweep::Alerts, pass.elapsed(), rows);
                 }
-                metrics.sweep_ran(Sweep::Stops, pass.elapsed(), to_stop.len());
-            }
-            // Nothing held here, so nothing to ask of: the window ran all the
-            // same, and an idle engine's sweep is not one that has stopped.
-            if sweeps_due.runs(Sweep::Stops) && held.is_empty() {
-                metrics.sweep_ran(Sweep::Stops, std::time::Duration::ZERO, 0);
-            }
 
-            // ── Step 1a: quota-wait summary ─────────────────────────────────────
-            // A task waiting on a namespace quota logs its own refusals ever
-            // more rarely, so this is the line that says, once a minute, that
-            // the wait is still going on and how old it is. Silent when nothing
-            // waits, and never fails the tick. Off where quota waits are off.
-            if sweeps_due.runs(Sweep::QuotaSummary) {
-                let pass = std::time::Instant::now();
-                quota_wait::log_summary(&pool).await;
-                metrics.sweep_ran(Sweep::QuotaSummary, pass.elapsed(), 0);
-            }
-
-            // ── Step 1b: run-level deadlines ────────────────────────────────────
-            // Fail any run past its `run_timeout_secs` budget and cancel its
-            // remaining tasks. Idempotent, so every scheduler may sweep; an executor
-            // finishing after the sweep is rejected by the fence guard.
-            if sweeps_due.runs(Sweep::Deadlines) {
-                let pass = std::time::Instant::now();
-                let overdue = db::cancel_overdue_runs(&pool).await?;
-                let now = chrono::Utc::now();
-                for (run_id, deadline_at) in &overdue {
-                    if let Some(late) = lateness_secs(deadline_at, now) {
-                        metrics.observe_sweep_lateness(Sweep::Deadlines, late);
+                // ── Step 1d: expire human approval gates (#19) ──────────────────────
+                // Auto-resolve any `awaiting_approval` task past its `approval_timeout_secs`
+                // per its `approval_on_timeout` default. Idempotent (guarded resolve), so
+                // every scheduler may sweep.
+                if sweeps_due.runs(Sweep::Approvals) {
+                    let pass = std::time::Instant::now();
+                    let expired = db::resolve_expired_approvals(&pool).await?;
+                    let (rows, now) = (expired.len(), chrono::Utc::now());
+                    for (task_id, approved, deadline) in expired {
+                        if let Some(late) = lateness_secs(&deadline, now) {
+                            metrics.observe_sweep_lateness(Sweep::Approvals, late);
+                        }
+                        tracing::info!(%task_id, approved, "approval gate timed out — auto-resolved");
+                        // Both arms are terminal: `resolve_approval` writes `succeeded`
+                        // on approve and `failed` on reject, and queues the end to be
+                        // counted, as it does for a person's decision: the `finishes`
+                        // sweep counts it, once.
                     }
-                    tracing::warn!(%run_id, "run deadline exceeded (run_timeout_secs) — run failing; its tasks are cancelled, or asked to stop");
-                    metrics.inc_runs_deadline_exceeded();
-                    #[cfg(feature = "ops")]
-                    run_finished(&pool, &metrics, run_id, false).await;
+                    metrics.sweep_ran(Sweep::Approvals, pass.elapsed(), rows);
                 }
-                metrics.sweep_ran(Sweep::Deadlines, pass.elapsed(), overdue.len());
-            }
 
-            // ── Step 1b (ends): runs left with nothing stopping ─────────────────
-            // A run that was asked to stop ends in the statement that settles
-            // its last task. An engine from before the stop request settles
-            // nothing: it finishes the task as it always did. This ends what
-            // such an engine leaves, while both versions share a datastore.
-            if sweeps_due.runs(Sweep::StoppedRuns) {
-                let pass = std::time::Instant::now();
-                let ended = db::end_stopped_runs(&pool).await?;
-                if ended > 0 {
-                    warn!(
-                        ended,
-                        "ended runs that were asked to stop and left with nothing stopping \
-                         (an engine from before the stop request finished their tasks)"
-                    );
-                }
-                metrics.sweep_ran(Sweep::StoppedRuns, pass.elapsed(), ended as usize);
-            }
-
-            // ── Step 1b (admits): runs that wait for their workflow's cap ───────
-            // A run made while its workflow's `max_active_runs` was full
-            // (`when_full: queue`, or `supersede`) has its tasks held, and is
-            // let in here once a run before it has ended: oldest first, as
-            // many as the cap has room for. Every scheduler may sweep: a key
-            // is taken under its admission lock, and a run is let in once.
-            if sweeps_due.runs(Sweep::Admissions) {
-                let pass = std::time::Instant::now();
-                let admitted = db::admit_waiting_runs(&pool).await?;
-                for run_id in &admitted {
-                    info!(%run_id, "a run that waited for its workflow's max_active_runs is let in");
-                    metrics.inc_runs_admitted();
-                }
-                metrics.sweep_ran(Sweep::Admissions, pass.elapsed(), admitted.len());
-            }
-
-            // ── Step 1c: soft SLA deadline alerts ───────────────────────────────
-            // Emit a `run.deadline_exceeded` outbox event (once) for a run past its
-            // `deadline` — the run keeps running. Fire-once + winner-take-all in SQL.
-            if sweeps_due.runs(Sweep::Alerts) {
-                let pass = std::time::Instant::now();
-                let fired = db::fire_deadline_alerts(&pool).await?;
-                let (rows, now) = (fired.len(), chrono::Utc::now());
-                for (run_id, alert_deadline_at) in fired {
-                    if let Some(late) = lateness_secs(&alert_deadline_at, now) {
-                        metrics.observe_sweep_lateness(Sweep::Alerts, late);
+                // Fail any `type: agent` task whose answer has not come by its
+                // deadline (`timeout_secs`, or 15 minutes): its end is queued and
+                // counted by the `finishes` sweep below, once. Not retried. Guarded,
+                // so an answer that lands first wins and every scheduler may sweep.
+                if sweeps_due.runs(Sweep::AgentDeadlines) {
+                    let pass = std::time::Instant::now();
+                    let failed = db::fail_overdue_agent_tasks(&pool).await?;
+                    let (rows, now) = (failed.done.len(), chrono::Utc::now());
+                    for (task_id, deadline_at) in failed.done {
+                        if let Some(late) = lateness_secs(&deadline_at, now) {
+                            metrics.observe_sweep_lateness(Sweep::AgentDeadlines, late);
+                        }
+                        warn!(%task_id, %deadline_at, "a type: agent task's answer did not come by its deadline — failed (not retried)");
+                        count_agent_deadline_fault(&metrics);
                     }
-                    tracing::warn!(%run_id, "run exceeded its soft deadline — SLA alert emitted");
-                    metrics.inc_deadline_alerts();
-                    // Push the SLA breach to any notify.webhook / notify.slack targets
-                    // (fire-once is guaranteed by fire_deadline_alerts above). Spawned
-                    // so a slow target can't stall the reconcile tick.
-                    {
-                        let pool = pool.clone();
-                        tokio::spawn(async move {
-                            notify::notify_run_event(&pool, &run_id, "deadline_exceeded").await;
+                    if failed.full {
+                        full_batch(&pool, &mut sweep_clock, &sweeps_due, Sweep::AgentDeadlines).await?;
+                    }
+                    metrics.sweep_ran(Sweep::AgentDeadlines, pass.elapsed(), rows);
+                }
+
+                // Count the tasks that ended outside an engine's own completion
+                // (`db::queue_finish`): an approval resolved, an agent's answer, a
+                // job dagron-api refused a remote runner. Each is taken once,
+                // whichever engine takes it, so every scheduler may sweep.
+                if sweeps_due.runs(Sweep::Finishes) {
+                    let pass = std::time::Instant::now();
+                    let rows = count_finishes(&pool, &metrics, &seams, &worker_id).await?;
+                    if rows as i64 >= db::SWEEP_BATCH {
+                        full_batch(&pool, &mut sweep_clock, &sweeps_due, Sweep::Finishes).await?;
+                    }
+                    metrics.sweep_ran(Sweep::Finishes, pass.elapsed(), rows);
+                }
+
+                // Resolve any `type: workflow` trigger whose child run has finished (#23):
+                // the parent succeeds/fails with the child and its dependents advance.
+                // Idempotent (guarded resolve), so every scheduler may sweep.
+                // Also where a `repeat:` on a trigger is evaluated: an iteration that
+                // continues re-arms the task and is *not* reported here, so a quiet tick
+                // during a long conversation is the loop working, not the loop stalled.
+                // A batch at a time: a full one is taken again on the next tick.
+                if sweeps_due.runs(Sweep::Subworkflows) {
+                    let pass = std::time::Instant::now();
+                    let resolved = db::reconcile_subworkflows(&pool).await?;
+                    let rows = resolved.done.len();
+                    for (task_id, succeeded) in resolved.done {
+                        tracing::info!(%task_id, succeeded, "sub-workflow finished — resolved trigger task");
+                        // A `repeat:` iteration that re-arms is not in this vec (the
+                        // sweep `continue`s past it), so a conversation is metered once
+                        // when it ends, not once per turn.
+                        task_finished(&metrics, &seams, &task_id, succeeded).await;
+                    }
+                    if resolved.full {
+                        full_batch(&pool, &mut sweep_clock, &sweeps_due, Sweep::Subworkflows).await?;
+                    }
+                    metrics.sweep_ran(Sweep::Subworkflows, pass.elapsed(), rows);
+                }
+
+                // Resolve any parked runtime fan-out (`with_output_of:`): read the
+                // producer's output, insert one task row per element, and — once
+                // those are all terminal — resolve the barrier they hang from.
+                // Idempotent (CAS on expand, parked-shape guard on resolve), so
+                // every scheduler may sweep.
+                //
+                // This is the one sweep that makes a run *bigger*. Everything else
+                // here resolves rows that already exist; an expansion is N tasks
+                // appearing after admission decided how many there would be, which
+                // is why it is logged at info with its count and why the sweep
+                // re-checks the run's task ceiling before inserting.
+                //
+                // A barrier whose instances of its generation still run is not
+                // read at all: it has nothing to do until they have ended.
+                if sweeps_due.runs(Sweep::Fanouts) {
+                    let pass = std::time::Instant::now();
+                    let resolved = db::reconcile_fanouts(&pool).await?;
+                    let rows = resolved.done.len();
+                    for (task_id, outcome) in resolved.done {
+                        match outcome {
+                            dagron_core::models::FanoutOutcome::Expanded { instances } => {
+                                tracing::info!(%task_id, instances, "runtime fan-out expanded");
+                            }
+                            dagron_core::models::FanoutOutcome::Joined {
+                                succeeded,
+                                instances,
+                            } => {
+                                tracing::info!(%task_id, succeeded, instances, "runtime fan-out joined");
+                                task_finished(&metrics, &seams, &task_id, succeeded).await;
+                            }
+                            dagron_core::models::FanoutOutcome::Failed { reason } => {
+                                tracing::warn!(%task_id, %reason, "runtime fan-out could not be resolved");
+                                task_finished(&metrics, &seams, &task_id, false).await;
+                            }
+                        }
+                    }
+                    if resolved.full {
+                        full_batch(&pool, &mut sweep_clock, &sweeps_due, Sweep::Fanouts).await?;
+                    }
+                    metrics.sweep_ran(Sweep::Fanouts, pass.elapsed(), rows);
+                }
+
+                // Resolve any deferred `type: wait` sensor whose deadline has passed (#27):
+                // the task succeeds and its dependents advance. Idempotent, HA-safe. The
+                // longest due first, a batch at a time.
+                if sweeps_due.runs(Sweep::Waits) {
+                    let pass = std::time::Instant::now();
+                    let resolved = db::reconcile_waits(&pool).await?;
+                    let (rows, now) = (resolved.done.len(), chrono::Utc::now());
+                    for (task_id, wake_at) in resolved.done {
+                        if let Some(late) = lateness_secs(&wake_at, now) {
+                            metrics.observe_sweep_lateness(Sweep::Waits, late);
+                        }
+                        tracing::info!(%task_id, "wait sensor elapsed — resolved");
+                        task_finished(&metrics, &seams, &task_id, true).await;
+                    }
+                    if resolved.full {
+                        full_batch(&pool, &mut sweep_clock, &sweeps_due, Sweep::Waits).await?;
+                    }
+                    metrics.sweep_ran(Sweep::Waits, pass.elapsed(), rows);
+                }
+
+                // Poll any parked `wait.url` HTTP sensor (#27 follow-on) that is due: a 2xx
+                // resolves the task (dependents advance); anything else re-parks it for the
+                // next WAIT_POLL_SECS window. The parked-shape guards keep this idempotent
+                // and HA-safe. A hung endpoint is bounded by the client's request timeout.
+                // Probe the due batch CONCURRENTLY. Polled serially, N parked sensors
+                // pointed at a black-holed endpoint would hold the tick for N × the
+                // request timeout — the per-request timeout bounds one poll, not the
+                // tick — stalling claim, dispatch, log drain, and run reaping behind
+                // them. `WAIT_URL_BATCH` additionally caps the batch in SQL, so the work
+                // one tick can take on is bounded from both ends; anything not polled
+                // this tick is simply picked up by the next.
+                //
+                // Claimed, as the external polls below are: every engine
+                // sweeps, and a sensor that was only read was polled by each of them,
+                // which a vendor's endpoint sees as that many times the rate. The
+                // claim outlasts the GET's timeout, and is the crash bound too.
+                let url_waits = sweeps_due.runs(Sweep::UrlWaits);
+                let url_pass = std::time::Instant::now();
+                let due = if url_waits {
+                    let claim_secs = wait_poll_secs.max(WAIT_URL_CLAIM_SECS);
+                    db::claim_due_url_waits(&pool, WAIT_URL_BATCH, claim_secs).await?
+                } else {
+                    Vec::new()
+                };
+                let (url_rows, now) = (due.len(), chrono::Utc::now());
+                for (_, _, due_at) in &due {
+                    if let Some(late) = lateness_secs(due_at, now) {
+                        metrics.observe_sweep_lateness(Sweep::UrlWaits, late);
+                    }
+                }
+                if !due.is_empty() {
+                    let mut probes = tokio::task::JoinSet::new();
+                    for (task_id, url, _) in due {
+                        let client = wait_http.clone(); // Client is an Arc handle — cheap
+                        let deny_private = wait_url_deny_private;
+                        probes.spawn(async move {
+                            // An IP-literal host never reaches the resolver, so the
+                            // deny-private policy has to be applied here as well. This
+                            // reads as "not ready" and re-parks rather than failing the
+                            // task: the warning is the signal, and relaxing the policy
+                            // resolves the parked sensor in place. (Editing the spec
+                            // would not — `wait_url` was materialized onto this row when
+                            // the task was created, so a spec fix lands on the next run.)
+                            if deny_private && wait_url::literal_host_blocked(&url) {
+                                tracing::warn!(
+                                    %task_id, %url,
+                                    "wait.url names a non-global address — refusing to poll (WAIT_URL_DENY_PRIVATE)"
+                                );
+                                return (task_id, url, false);
+                            }
+                            let ready = match client.get(&url).send().await {
+                                Ok(resp) => resp.status().is_success(),
+                                Err(e) => {
+                                    tracing::debug!(%task_id, %url, error = %e, "http wait sensor poll errored");
+                                    false
+                                }
+                            };
+                            (task_id, url, ready)
                         });
                     }
-                }
-                metrics.sweep_ran(Sweep::Alerts, pass.elapsed(), rows);
-            }
-
-            // ── Step 1d: expire human approval gates (#19) ──────────────────────
-            // Auto-resolve any `awaiting_approval` task past its `approval_timeout_secs`
-            // per its `approval_on_timeout` default. Idempotent (guarded resolve), so
-            // every scheduler may sweep.
-            if sweeps_due.runs(Sweep::Approvals) {
-                let pass = std::time::Instant::now();
-                let expired = db::resolve_expired_approvals(&pool).await?;
-                let (rows, now) = (expired.len(), chrono::Utc::now());
-                for (task_id, approved, deadline) in expired {
-                    if let Some(late) = lateness_secs(&deadline, now) {
-                        metrics.observe_sweep_lateness(Sweep::Approvals, late);
-                    }
-                    tracing::info!(%task_id, approved, "approval gate timed out — auto-resolved");
-                    // Both arms are terminal: `resolve_approval` writes `succeeded`
-                    // on approve and `failed` on reject, and queues the end to be
-                    // counted, as it does for a person's decision: the `finishes`
-                    // sweep counts it, once.
-                }
-                metrics.sweep_ran(Sweep::Approvals, pass.elapsed(), rows);
-            }
-
-            // Count the tasks that ended outside an engine's own completion
-            // (`db::queue_finish`): an approval resolved, an agent's answer, a
-            // job dagron-api refused a remote runner. Each is taken once,
-            // whichever engine takes it, so every scheduler may sweep.
-            if sweeps_due.runs(Sweep::Finishes) {
-                let pass = std::time::Instant::now();
-                let rows = count_finishes(&pool, &metrics, &seams, &worker_id).await?;
-                if rows as i64 >= db::SWEEP_BATCH {
-                    full_batch(&pool, &mut sweep_clock, &sweeps_due, Sweep::Finishes).await?;
-                }
-                metrics.sweep_ran(Sweep::Finishes, pass.elapsed(), rows);
-            }
-
-            // Resolve any `type: workflow` trigger whose child run has finished (#23):
-            // the parent succeeds/fails with the child and its dependents advance.
-            // Idempotent (guarded resolve), so every scheduler may sweep.
-            // Also where a `repeat:` on a trigger is evaluated: an iteration that
-            // continues re-arms the task and is *not* reported here, so a quiet tick
-            // during a long conversation is the loop working, not the loop stalled.
-            // A batch at a time: a full one is taken again on the next tick.
-            if sweeps_due.runs(Sweep::Subworkflows) {
-                let pass = std::time::Instant::now();
-                let resolved = db::reconcile_subworkflows(&pool).await?;
-                let rows = resolved.done.len();
-                for (task_id, succeeded) in resolved.done {
-                    tracing::info!(%task_id, succeeded, "sub-workflow finished — resolved trigger task");
-                    // A `repeat:` iteration that re-arms is not in this vec (the
-                    // sweep `continue`s past it), so a conversation is metered once
-                    // when it ends, not once per turn.
-                    task_finished(&metrics, &seams, &task_id, succeeded).await;
-                }
-                if resolved.full {
-                    full_batch(&pool, &mut sweep_clock, &sweeps_due, Sweep::Subworkflows).await?;
-                }
-                metrics.sweep_ran(Sweep::Subworkflows, pass.elapsed(), rows);
-            }
-
-            // Resolve any parked runtime fan-out (`with_output_of:`): read the
-            // producer's output, insert one task row per element, and — once
-            // those are all terminal — resolve the barrier they hang from.
-            // Idempotent (CAS on expand, parked-shape guard on resolve), so
-            // every scheduler may sweep.
-            //
-            // This is the one sweep that makes a run *bigger*. Everything else
-            // here resolves rows that already exist; an expansion is N tasks
-            // appearing after admission decided how many there would be, which
-            // is why it is logged at info with its count and why the sweep
-            // re-checks the run's task ceiling before inserting.
-            //
-            // A barrier whose instances of its generation still run is not
-            // read at all: it has nothing to do until they have ended.
-            if sweeps_due.runs(Sweep::Fanouts) {
-                let pass = std::time::Instant::now();
-                let resolved = db::reconcile_fanouts(&pool).await?;
-                let rows = resolved.done.len();
-                for (task_id, outcome) in resolved.done {
-                    match outcome {
-                        dagron_core::models::FanoutOutcome::Expanded { instances } => {
-                            tracing::info!(%task_id, instances, "runtime fan-out expanded");
-                        }
-                        dagron_core::models::FanoutOutcome::Joined {
-                            succeeded,
-                            instances,
-                        } => {
-                            tracing::info!(%task_id, succeeded, instances, "runtime fan-out joined");
-                            task_finished(&metrics, &seams, &task_id, succeeded).await;
-                        }
-                        dagron_core::models::FanoutOutcome::Failed { reason } => {
-                            tracing::warn!(%task_id, %reason, "runtime fan-out could not be resolved");
-                            task_finished(&metrics, &seams, &task_id, false).await;
-                        }
-                    }
-                }
-                if resolved.full {
-                    full_batch(&pool, &mut sweep_clock, &sweeps_due, Sweep::Fanouts).await?;
-                }
-                metrics.sweep_ran(Sweep::Fanouts, pass.elapsed(), rows);
-            }
-
-            // Resolve any deferred `type: wait` sensor whose deadline has passed (#27):
-            // the task succeeds and its dependents advance. Idempotent, HA-safe. The
-            // longest due first, a batch at a time.
-            if sweeps_due.runs(Sweep::Waits) {
-                let pass = std::time::Instant::now();
-                let resolved = db::reconcile_waits(&pool).await?;
-                let (rows, now) = (resolved.done.len(), chrono::Utc::now());
-                for (task_id, wake_at) in resolved.done {
-                    if let Some(late) = lateness_secs(&wake_at, now) {
-                        metrics.observe_sweep_lateness(Sweep::Waits, late);
-                    }
-                    tracing::info!(%task_id, "wait sensor elapsed — resolved");
-                    task_finished(&metrics, &seams, &task_id, true).await;
-                }
-                if resolved.full {
-                    full_batch(&pool, &mut sweep_clock, &sweeps_due, Sweep::Waits).await?;
-                }
-                metrics.sweep_ran(Sweep::Waits, pass.elapsed(), rows);
-            }
-
-            // Poll any parked `wait.url` HTTP sensor (#27 follow-on) that is due: a 2xx
-            // resolves the task (dependents advance); anything else re-parks it for the
-            // next WAIT_POLL_SECS window. The parked-shape guards keep this idempotent
-            // and HA-safe. A hung endpoint is bounded by the client's request timeout.
-            // Probe the due batch CONCURRENTLY. Polled serially, N parked sensors
-            // pointed at a black-holed endpoint would hold the tick for N × the
-            // request timeout — the per-request timeout bounds one poll, not the
-            // tick — stalling claim, dispatch, log drain, and run reaping behind
-            // them. `WAIT_URL_BATCH` additionally caps the batch in SQL, so the work
-            // one tick can take on is bounded from both ends; anything not polled
-            // this tick is simply picked up by the next.
-            //
-            // Claimed, as the external polls below are: every engine
-            // sweeps, and a sensor that was only read was polled by each of them,
-            // which a vendor's endpoint sees as that many times the rate. The
-            // claim outlasts the GET's timeout, and is the crash bound too.
-            let url_waits = sweeps_due.runs(Sweep::UrlWaits);
-            let url_pass = std::time::Instant::now();
-            let due = if url_waits {
-                let claim_secs = wait_poll_secs.max(WAIT_URL_CLAIM_SECS);
-                db::claim_due_url_waits(&pool, WAIT_URL_BATCH, claim_secs).await?
-            } else {
-                Vec::new()
-            };
-            let (url_rows, now) = (due.len(), chrono::Utc::now());
-            for (_, _, due_at) in &due {
-                if let Some(late) = lateness_secs(due_at, now) {
-                    metrics.observe_sweep_lateness(Sweep::UrlWaits, late);
-                }
-            }
-            if !due.is_empty() {
-                let mut probes = tokio::task::JoinSet::new();
-                for (task_id, url, _) in due {
-                    let client = wait_http.clone(); // Client is an Arc handle — cheap
-                    let deny_private = wait_url_deny_private;
-                    probes.spawn(async move {
-                        // An IP-literal host never reaches the resolver, so the
-                        // deny-private policy has to be applied here as well. This
-                        // reads as "not ready" and re-parks rather than failing the
-                        // task: the warning is the signal, and relaxing the policy
-                        // resolves the parked sensor in place. (Editing the spec
-                        // would not — `wait_url` was materialized onto this row when
-                        // the task was created, so a spec fix lands on the next run.)
-                        if deny_private && wait_url::literal_host_blocked(&url) {
-                            tracing::warn!(
-                                %task_id, %url,
-                                "wait.url names a non-global address — refusing to poll (WAIT_URL_DENY_PRIVATE)"
-                            );
-                            return (task_id, url, false);
-                        }
-                        let ready = match client.get(&url).send().await {
-                            Ok(resp) => resp.status().is_success(),
-                            Err(e) => {
-                                tracing::debug!(%task_id, %url, error = %e, "http wait sensor poll errored");
-                                false
+                    while let Some(joined) = probes.join_next().await {
+                        let Ok((task_id, url, ready)) = joined else { continue }; // task panicked
+                        if ready {
+                            if db::resolve_url_wait(&pool, &task_id).await? {
+                                tracing::info!(%task_id, %url, "http wait sensor endpoint ready (2xx) — resolved");
+                                task_finished(&metrics, &seams, &task_id, true).await;
                             }
-                        };
-                        (task_id, url, ready)
-                    });
-                }
-                while let Some(joined) = probes.join_next().await {
-                    let Ok((task_id, url, ready)) = joined else { continue }; // task panicked
-                    if ready {
-                        if db::resolve_url_wait(&pool, &task_id).await? {
-                            tracing::info!(%task_id, %url, "http wait sensor endpoint ready (2xx) — resolved");
-                            task_finished(&metrics, &seams, &task_id, true).await;
-                        }
-                    } else {
-                        let next_poll = (chrono::Utc::now()
-                            + chrono::TimeDelta::seconds(wait_poll_secs as i64))
-                        .to_rfc3339();
-                        db::repark_url_wait(&pool, &task_id, &next_poll).await?;
-                    }
-                }
-            }
-            if url_waits {
-                metrics.sweep_ran(Sweep::UrlWaits, url_pass.elapsed(), url_rows);
-            }
-
-            // Poll any parked `defer:` external job that is due. This is the
-            // sweep that makes the park worth having: the row is the whole
-            // contract, so whichever scheduler survives resolves a job that any
-            // other scheduler submitted.
-            //
-            // Concurrent, for the reason the url-sensor batch above is: polled
-            // serially, N parked jobs against a black-holed vendor would hold
-            // the tick for N × the request timeout, stalling claim, dispatch and
-            // run reaping behind them. `EXTERNAL_POLL_BATCH` caps it in SQL too,
-            // so the work one tick takes on is bounded from both ends; anything
-            // not polled this tick is picked up by the next.
-            //
-            // A poller that is absent leaves its rows parked rather than failing
-            // them — an engine rebuilt without the backend that owns a running
-            // job should not tear that job's task down on the next tick.
-            //
-            // Claimed, not listed: every scheduler sweeps, so an unclaimed read
-            // would have all of them call the vendor for the same job. The claim
-            // advances next_poll_at, which doubles as the crash bound — a
-            // scheduler that dies mid-request leaves the row due again then.
-            let external_polls = sweeps_due.runs(Sweep::ExternalPolls);
-            let external_pass = std::time::Instant::now();
-            let due_external = if external_polls {
-                db::claim_due_external_polls(&pool, EXTERNAL_POLL_BATCH, external_poll_secs)
-                    .await?
-            } else {
-                Vec::new()
-            };
-            let external_rows = due_external.len();
-            if !due_external.is_empty() {
-                // Secrets resolved for defer.http headers, cached for THIS sweep
-                // only. Resolution is two DB queries plus an AES-GCM decrypt, and
-                // a batch of parked jobs against one workspace shares one
-                // credential; per-sweep rather than process-wide so a rotated
-                // secret is picked up on the next tick rather than at the next
-                // restart.
-                let mut secrets: std::collections::HashMap<HeaderCacheKey, Vec<dag::EnvVar>> =
-                    std::collections::HashMap::new();
-                let now_rfc = chrono::Utc::now().to_rfc3339();
-
-                // ── Pass 1: the ceiling, and the datastore work ─────────────
-                //
-                // Serial on purpose, and both halves have to be. An elapsed
-                // `defer.max_wait_secs` is a failure regardless of what the
-                // remote system would say, so it is decided before anything is
-                // polled — a vendor we cannot reach must not keep a task parked
-                // past its budget. And header resolution is the one step that
-                // touches the pool and the shared cache, so doing it here keeps
-                // that cache a plain `&mut HashMap` rather than a mutex every
-                // in-flight poll contends on.
-                let mut plans: Vec<(dagron_core::models::ExternalPark, PollPlan)> =
-                    Vec::with_capacity(due_external.len());
-                for park in due_external {
-                    if park.external_deadline_at.as_deref().is_some_and(|d| d <= now_rfc.as_str()) {
-                        // With either cancel transport the row keeps its handle, so
-                        // the teardown sweep below stops the job; with neither nothing
-                        // here can, and the message says so.
-                        let via =
-                            cancel_transport(park.input.as_deref(), seams.external_poller.is_some());
-                        let outcome = match via {
-                            Some(t) => format!("cancelling it ({t})"),
-                            None => "the job was NOT cancelled by this engine".to_string(),
-                        };
-                        let reason = format!(
-                            "defer.max_wait_secs elapsed while remote job '{}' ({}) was still \
-                             running; {outcome}",
-                            park.external_handle, park.external_kind,
-                        );
-                        let failed = if via.is_some() {
-                            db::fail_external_keep_handle(&pool, &park.id, &park.external_handle, &reason)
-                                .await?
                         } else {
-                            db::fail_external(&pool, &park.id, &park.external_handle, &reason).await?
-                        };
-                        if failed {
-                            warn!(
-                                task_id = %park.id, handle = %park.external_handle,
-                                kind = %park.external_kind, cancellable = via.is_some(),
-                                "deferred job exceeded defer.max_wait_secs — failed; the remote \
-                                 job is torn down only if a cancel transport is configured (a \
-                                 registered poller, or defer.http.cancel), else it may still be \
-                                 running"
+                            let next_poll = (chrono::Utc::now()
+                                + chrono::TimeDelta::seconds(wait_poll_secs as i64))
+                            .to_rfc3339();
+                            db::repark_url_wait(&pool, &task_id, &next_poll).await?;
+                        }
+                    }
+                }
+                if url_waits {
+                    metrics.sweep_ran(Sweep::UrlWaits, url_pass.elapsed(), url_rows);
+                }
+
+                // Poll any parked `defer:` external job that is due. This is the
+                // sweep that makes the park worth having: the row is the whole
+                // contract, so whichever scheduler survives resolves a job that any
+                // other scheduler submitted.
+                //
+                // Concurrent, for the reason the url-sensor batch above is: polled
+                // serially, N parked jobs against a black-holed vendor would hold
+                // the tick for N × the request timeout, stalling claim, dispatch and
+                // run reaping behind them. `EXTERNAL_POLL_BATCH` caps it in SQL too,
+                // so the work one tick takes on is bounded from both ends; anything
+                // not polled this tick is picked up by the next.
+                //
+                // A poller that is absent leaves its rows parked rather than failing
+                // them — an engine rebuilt without the backend that owns a running
+                // job should not tear that job's task down on the next tick.
+                //
+                // Claimed, not listed: every scheduler sweeps, so an unclaimed read
+                // would have all of them call the vendor for the same job. The claim
+                // advances next_poll_at, which doubles as the crash bound — a
+                // scheduler that dies mid-request leaves the row due again then.
+                let external_polls = sweeps_due.runs(Sweep::ExternalPolls);
+                let external_pass = std::time::Instant::now();
+                let due_external = if external_polls {
+                    db::claim_due_external_polls(&pool, EXTERNAL_POLL_BATCH, external_poll_secs)
+                        .await?
+                } else {
+                    Vec::new()
+                };
+                let external_rows = due_external.len();
+                if !due_external.is_empty() {
+                    // Secrets resolved for defer.http headers, cached for THIS sweep
+                    // only. Resolution is two DB queries plus an AES-GCM decrypt, and
+                    // a batch of parked jobs against one workspace shares one
+                    // credential; per-sweep rather than process-wide so a rotated
+                    // secret is picked up on the next tick rather than at the next
+                    // restart.
+                    let mut secrets: std::collections::HashMap<HeaderCacheKey, Vec<dag::EnvVar>> =
+                        std::collections::HashMap::new();
+                    let now_rfc = chrono::Utc::now().to_rfc3339();
+
+                    // ── Pass 1: the ceiling, and the datastore work ─────────────
+                    //
+                    // Serial on purpose, and both halves have to be. An elapsed
+                    // `defer.max_wait_secs` is a failure regardless of what the
+                    // remote system would say, so it is decided before anything is
+                    // polled — a vendor we cannot reach must not keep a task parked
+                    // past its budget. And header resolution is the one step that
+                    // touches the pool and the shared cache, so doing it here keeps
+                    // that cache a plain `&mut HashMap` rather than a mutex every
+                    // in-flight poll contends on.
+                    let mut plans: Vec<(dagron_core::models::ExternalPark, PollPlan)> =
+                        Vec::with_capacity(due_external.len());
+                    for park in due_external {
+                        if park.external_deadline_at.as_deref().is_some_and(|d| d <= now_rfc.as_str()) {
+                            // With either cancel transport the row keeps its handle, so
+                            // the teardown sweep below stops the job; with neither nothing
+                            // here can, and the message says so.
+                            let via =
+                                cancel_transport(park.input.as_deref(), seams.external_poller.is_some());
+                            let outcome = match via {
+                                Some(t) => format!("cancelling it ({t})"),
+                                None => "the job was NOT cancelled by this engine".to_string(),
+                            };
+                            let reason = format!(
+                                "defer.max_wait_secs elapsed while remote job '{}' ({}) was still \
+                                 running; {outcome}",
+                                park.external_handle, park.external_kind,
                             );
-                            task_finished(&metrics, &seams, &park.id, false).await;
-                            newly_terminal = true;
-                        }
-                        continue;
-                    }
-
-                    // What the concurrent half will need, resolved now. The
-                    // registered poller is tried first at poll time (it is the
-                    // more specific thing), so a row carrying a `defer.http:`
-                    // block has its headers resolved even where a poller may
-                    // claim it — bounded by the cache, which performs exactly
-                    // one resolution per (run, header block) per sweep.
-                    let http = park
-                        .input
-                        .as_deref()
-                        .and_then(|j| serde_json::from_str::<dag::TaskSpec>(j).ok())
-                        .and_then(|t| t.defer)
-                        .and_then(|d| d.http);
-                    let plan = match http {
-                        Some(spec) => {
-                            let environment = task_environment(park.input.as_deref());
-                            match resolve_defer_headers(&pool, &park.run_id, environment.as_deref(), &spec, &mut secrets).await {
-                                Ok(headers) => {
-                                    PollPlan { spec: Some((spec, headers)), http_unresolved: false }
-                                }
-                                // A credential we cannot resolve is not a verdict
-                                // either: the row is still POLLED, because a
-                                // registered poller may own this kind and needs
-                                // no header of ours, and only the built-in
-                                // fallback is unavailable. Dropping the row here
-                                // would silently stop resolving jobs a poller was
-                                // handling perfectly well.
-                                Err(e) => {
-                                    warn!(
-                                        task_id = %park.id, handle = %park.external_handle,
-                                        error = %e,
-                                        "could not resolve defer.http headers — re-parking \
-                                         (not a verdict about the job)"
-                                    );
-                                    PollPlan { spec: None, http_unresolved: true }
-                                }
-                            }
-                        }
-                        // No http block. Still a plan: a registered poller may
-                        // own this kind, and only calling it can tell us.
-                        None => PollPlan { spec: None, http_unresolved: false },
-                    };
-                    plans.push((park, plan));
-                }
-
-                // ── Pass 2: the network, concurrently ───────────────────────
-                //
-                // The reason this is not a `for` loop with an `.await` in it:
-                // polled serially, a batch against a black-holed vendor holds
-                // the tick for `EXTERNAL_POLL_BATCH` × the request timeout —
-                // 32 × 15 s of nothing happening — stalling claim, dispatch,
-                // log drain and run reaping behind it. The per-request timeout
-                // bounds one poll, never the tick. `EXTERNAL_POLL_BATCH` caps
-                // the batch in SQL, so the fan-out is bounded by the same
-                // constant that bounds the work, exactly as the `wait.url`
-                // probes above are.
-                let mut polls = tokio::task::JoinSet::new();
-                for (park, plan) in plans {
-                    let poller = seams.external_poller.clone();
-                    let client = defer_client.clone(); // Client is an Arc handle — cheap
-                    polls.spawn(async move {
-                        let (verdict, unresolvable) =
-                            poll_one(&poller, &client, &park, &plan).await;
-                        (park, verdict, unresolvable)
-                    });
-                }
-
-                // ── Pass 3: apply, serially ─────────────────────────────────
-                //
-                // Every datastore transition and every meter bump happens back
-                // here, one at a time, so the accounting is single-threaded and
-                // `newly_terminal` means what it says. The concurrency bought
-                // wall-clock on the network, and paid for none of it in the
-                // state machine.
-                while let Some(joined) = polls.join_next().await {
-                    let Ok((park, verdict, unresolvable)) = joined else { continue }; // task panicked
-                    // Nothing in this build can resolve this row. Leave it
-                    // PARKED rather than failing it — an engine rebuilt without
-                    // the backend that owns a running job should not tear that
-                    // job's task down on the next tick — and say so once per
-                    // kind, because repeating it twice a second is how a warning
-                    // stops being read.
-                    if unresolvable && warned_defer_kinds.insert(park.external_kind.clone()) {
-                        warn!(
-                            kind = %park.external_kind, task_id = %park.id,
-                            handle = %park.external_handle,
-                            "nothing in this build resolves this defer.kind: no registered \
-                             ExternalPoller claims it and the task declares no `defer.http:` \
-                             block, so the row stays parked. Any status endpoint that answers \
-                             with JSON runs on the built-in `defer.http` path today — a \
-                             Databricks, EMR Serverless, Dataproc, Livy, Kyuubi or YARN job \
-                             included, with the token in `value_from: {{ secret: NAME }}` \
-                             (docs/EXTERNAL_JOBS.md). Additional backends register through the \
-                             ExternalPoller seam (dagron_engine::Seams). Cancel the run to \
-                             release this task."
-                        );
-                    }
-
-                    // Apply it. One place, so every resolver produces the same
-                    // accounting — and `Running` / `None` both simply leave the
-                    // claim's next_poll_at standing.
-                    match verdict {
-                        Some(hooks::Verdict::Succeeded { output }) => {
-                            if db::resolve_external(
-                                &pool, &park.id, &park.external_handle, Some(&output),
-                            )
-                            .await?
-                            {
-                                info!(
+                            let failed = if via.is_some() {
+                                db::fail_external_keep_handle(&pool, &park.id, &park.external_handle, &reason)
+                                    .await?
+                            } else {
+                                db::fail_external(&pool, &park.id, &park.external_handle, &reason).await?
+                            };
+                            if failed {
+                                warn!(
                                     task_id = %park.id, handle = %park.external_handle,
-                                    "deferred job succeeded — resolved"
-                                );
-                                task_finished(&metrics, &seams, &park.id, true).await;
-                                newly_terminal = true;
-
-                                // The third path that can succeed a producer
-                                // task, after the worker result and the cache
-                                // hit. `produces:` is a postcondition — "after
-                                // this task succeeds, the dataset is current" —
-                                // and a deferred task succeeds HERE, in the
-                                // sweep, not on the worker result path. Without
-                                // this, `defer:` + `produces:` would validate,
-                                // run, and record nothing, leaving every
-                                // downstream sensor and `on_datasets:` consumer
-                                // parked forever.
-                                //
-                                // Guarded on the resolve having actually landed,
-                                // matching the `if marked` discipline on the
-                                // worker path: a re-sweep that lost the race
-                                // must not fabricate a second lineage row.
-                                let produces = park
-                                    .input
-                                    .as_deref()
-                                    .and_then(|j| serde_json::from_str::<dag::TaskSpec>(j).ok())
-                                    .map(|t| t.produces)
-                                    .unwrap_or_default();
-                                if !produces.is_empty() {
-                                    let wf = db::workflow_name_for_task(&pool, &park.id)
-                                        .await
-                                        .ok()
-                                        .flatten()
-                                        .unwrap_or_default();
-                                    record_produces(
-                                        &pool, &metrics, &wf, &park.id, &park.name, &produces,
-                                    )
-                                    .await;
-                                }
-                            }
-                        }
-                        Some(hooks::Verdict::Failed { reason }) => {
-                            if db::fail_external(&pool, &park.id, &park.external_handle, &reason)
-                                .await?
-                            {
-                                info!(
-                                    task_id = %park.id, handle = %park.external_handle,
-                                    "deferred job failed — resolved"
+                                    kind = %park.external_kind, cancellable = via.is_some(),
+                                    "deferred job exceeded defer.max_wait_secs — failed; the remote \
+                                     job is torn down only if a cancel transport is configured (a \
+                                     registered poller, or defer.http.cancel), else it may still be \
+                                     running"
                                 );
                                 task_finished(&metrics, &seams, &park.id, false).await;
                                 newly_terminal = true;
                             }
+                            continue;
                         }
-                        Some(hooks::Verdict::Running) | None => {}
-                    }
-                }
-            }
-            if external_polls {
-                metrics.sweep_ran(Sweep::ExternalPolls, external_pass.elapsed(), external_rows);
-            }
 
-            // Tear down the remote jobs that terminated tasks left running.
-            //
-            // Cancelling a run is pure SQL — it flips rows terminal and clears
-            // leases — so before this sweep "we cancelled your run" meant "we
-            // stopped watching your cluster bill". The debt is row state rather
-            // than something the cancel stamps, and deliberately: the product's
-            // primary cancel path is inlined SQL in dagron-api, a binary that by
-            // design holds no Seams, so a teardown the cancel *performed* would
-            // be one the SDK and MCP server never triggered. A cancel that
-            // merely leaves evidence is one every caller performs for free.
-            let external_cancels = sweeps_due.runs(Sweep::ExternalCancels);
-            let cancels_pass = std::time::Instant::now();
-            let owing = if external_cancels {
-                db::claim_due_external_cancels(
-                    &pool,
-                    EXTERNAL_CANCEL_BATCH,
-                    external_poll_secs.max(30),
-                )
-                .await?
-            } else {
-                Vec::new()
-            };
-            let cancel_rows = owing.len();
-            if !owing.is_empty() {
-                let now = chrono::Utc::now();
-                // Header secrets resolved here, serially, for the same reason the
-                // poll's are: the cache is a plain `&mut HashMap`, not a mutex.
-                let mut cancel_secrets: std::collections::HashMap<HeaderCacheKey, Vec<dag::EnvVar>> =
-                    std::collections::HashMap::new();
-                // Concurrently, bounded by the batch: a vendor that is timing
-                // out must not hold the reconcile tick, the same reason the
-                // wait.url probes are spawned.
-                let mut jobs = tokio::task::JoinSet::new();
-                for row in owing {
-                    // Give up on wall clock as well as attempts. Without this a
-                    // fleet where nothing owns the kind sweeps the row forever,
-                    // because the no-poller path deliberately does not consume
-                    // an attempt.
-                    let stale = row
-                        .finished_at
-                        .as_deref()
-                        .and_then(|f| chrono::DateTime::parse_from_rfc3339(f).ok())
-                        .is_some_and(|f| {
-                            (now - f.with_timezone(&chrono::Utc)).num_seconds()
-                                > EXTERNAL_CANCEL_GIVEUP_SECS
-                        });
-                    if stale {
-                        orphan(&pool, &metrics, &row, "teardown was owed for too long").await?;
-                        continue;
-                    }
-                    // The generic transport: a `defer.http.cancel` on the spec, tried
-                    // only when no registered poller claims the kind. Unresolvable
-                    // headers are a failed attempt, not a skipped one — the row is
-                    // given up on and logged by handle after three, rather than
-                    // sweeping forever on a credential that will not resolve.
-                    let http_cancel = match http_with_cancel(row.input.as_deref()) {
-                        Some(spec) => Some(
-                            resolve_defer_headers(
-                                &pool,
-                                &row.run_id,
-                                task_environment(row.input.as_deref()).as_deref(),
-                                &spec,
-                                &mut cancel_secrets,
-                            )
-                            .await
-                            .map(|headers| (spec, headers)),
-                        ),
-                        None => None,
-                    };
-                    let poller = seams.external_poller.clone();
-                    let client = defer_client.clone();
-                    let pool = pool.clone();
-                    let metrics = Arc::clone(&metrics);
-                    jobs.spawn(async move {
-                        let ctx = hooks::PollCtx {
-                            kind: &row.external_kind,
-                            handle: &row.external_handle,
-                            endpoint: row.external_endpoint.as_deref(),
-                            run_id: &row.run_id,
-                            task_id: &row.id,
-                            epoch: row.external_epoch,
-                        };
-                        let mut outcome = match &poller {
-                            Some(p) => p.cancel(&ctx).await,
-                            None => Ok(None),
-                        };
-                        if matches!(outcome, Ok(None)) {
-                            if let Some(plan) = http_cancel {
-                                outcome = match plan {
-                                    Ok((spec, headers)) => {
-                                        let cancel = spec.cancel.as_ref().expect("filtered on it");
-                                        defer_http::send_cancel(
-                                            &client, cancel, &row.external_handle, &headers,
-                                        )
-                                        .await
-                                        .map(Some)
+                        // What the concurrent half will need, resolved now. The
+                        // registered poller is tried first at poll time (it is the
+                        // more specific thing), so a row carrying a `defer.http:`
+                        // block has its headers resolved even where a poller may
+                        // claim it — bounded by the cache, which performs exactly
+                        // one resolution per (run, header block) per sweep.
+                        let http = park
+                            .input
+                            .as_deref()
+                            .and_then(|j| serde_json::from_str::<dag::TaskSpec>(j).ok())
+                            .and_then(|t| t.defer)
+                            .and_then(|d| d.http);
+                        let plan = match http {
+                            Some(spec) => {
+                                let environment = task_environment(park.input.as_deref());
+                                match resolve_defer_headers(&pool, &park.run_id, environment.as_deref(), &spec, &mut secrets).await {
+                                    Ok(headers) => {
+                                        PollPlan { spec: Some((spec, headers)), http_unresolved: false }
                                     }
-                                    Err(e) => Err(e),
-                                };
+                                    // A credential we cannot resolve is not a verdict
+                                    // either: the row is still POLLED, because a
+                                    // registered poller may own this kind and needs
+                                    // no header of ours, and only the built-in
+                                    // fallback is unavailable. Dropping the row here
+                                    // would silently stop resolving jobs a poller was
+                                    // handling perfectly well.
+                                    Err(e) => {
+                                        warn!(
+                                            task_id = %park.id, handle = %park.external_handle,
+                                            error = %e,
+                                            "could not resolve defer.http headers — re-parking \
+                                             (not a verdict about the job)"
+                                        );
+                                        PollPlan { spec: None, http_unresolved: true }
+                                    }
+                                }
                             }
+                            // No http block. Still a plan: a registered poller may
+                            // own this kind, and only calling it can tell us.
+                            None => PollPlan { spec: None, http_unresolved: false },
+                        };
+                        plans.push((park, plan));
+                    }
+
+                    // ── Pass 2: the network, concurrently ───────────────────────
+                    //
+                    // The reason this is not a `for` loop with an `.await` in it:
+                    // polled serially, a batch against a black-holed vendor holds
+                    // the tick for `EXTERNAL_POLL_BATCH` × the request timeout —
+                    // 32 × 15 s of nothing happening — stalling claim, dispatch,
+                    // log drain and run reaping behind it. The per-request timeout
+                    // bounds one poll, never the tick. `EXTERNAL_POLL_BATCH` caps
+                    // the batch in SQL, so the fan-out is bounded by the same
+                    // constant that bounds the work, exactly as the `wait.url`
+                    // probes above are.
+                    let mut polls = tokio::task::JoinSet::new();
+                    for (park, plan) in plans {
+                        let poller = seams.external_poller.clone();
+                        let client = defer_client.clone(); // Client is an Arc handle — cheap
+                        polls.spawn(async move {
+                            let (verdict, unresolvable) =
+                                poll_one(&poller, &client, &park, &plan).await;
+                            (park, verdict, unresolvable)
+                        });
+                    }
+
+                    // ── Pass 3: apply, serially ─────────────────────────────────
+                    //
+                    // Every datastore transition and every meter bump happens back
+                    // here, one at a time, so the accounting is single-threaded and
+                    // `newly_terminal` means what it says. The concurrency bought
+                    // wall-clock on the network, and paid for none of it in the
+                    // state machine.
+                    while let Some(joined) = polls.join_next().await {
+                        let Ok((park, verdict, unresolvable)) = joined else { continue }; // task panicked
+                        // Nothing in this build can resolve this row. Leave it
+                        // PARKED rather than failing it — an engine rebuilt without
+                        // the backend that owns a running job should not tear that
+                        // job's task down on the next tick — and say so once per
+                        // kind, because repeating it twice a second is how a warning
+                        // stops being read.
+                        if unresolvable && warned_defer_kinds.insert(park.external_kind.clone()) {
+                            warn!(
+                                kind = %park.external_kind, task_id = %park.id,
+                                handle = %park.external_handle,
+                                "nothing in this build resolves this defer.kind: no registered \
+                                 ExternalPoller claims it and the task declares no `defer.http:` \
+                                 block, so the row stays parked. Any status endpoint that answers \
+                                 with JSON runs on the built-in `defer.http` path today — a \
+                                 Databricks, EMR Serverless, Dataproc, Livy, Kyuubi or YARN job \
+                                 included, with the token in `value_from: {{ secret: NAME }}` \
+                                 (docs/EXTERNAL_JOBS.md). Additional backends register through the \
+                                 ExternalPoller seam (dagron_engine::Seams). Cancel the run to \
+                                 release this task."
+                            );
                         }
-                        let next = dag::delayed_retry_at(60);
-                        match outcome {
-                            // Torn down. The debt is settled.
-                            Ok(Some(())) => {
-                                if db::clear_external_handle(&pool, &row.id, &row.external_handle)
-                                    .await
-                                    .unwrap_or(false)
+
+                        // Apply it. One place, so every resolver produces the same
+                        // accounting — and `Running` / `None` both simply leave the
+                        // claim's next_poll_at standing.
+                        match verdict {
+                            Some(hooks::Verdict::Succeeded { output }) => {
+                                if db::resolve_external(
+                                    &pool, &park.id, &park.external_handle, Some(&output),
+                                )
+                                .await?
                                 {
                                     info!(
-                                        task_id = %row.id, handle = %row.external_handle,
-                                        kind = %row.external_kind,
-                                        "remote job torn down after cancellation"
+                                        task_id = %park.id, handle = %park.external_handle,
+                                        "deferred job succeeded — resolved"
                                     );
+                                    task_finished(&metrics, &seams, &park.id, true).await;
+                                    newly_terminal = true;
+
+                                    // The third path that can succeed a producer
+                                    // task, after the worker result and the cache
+                                    // hit. `produces:` is a postcondition — "after
+                                    // this task succeeds, the dataset is current" —
+                                    // and a deferred task succeeds HERE, in the
+                                    // sweep, not on the worker result path. Without
+                                    // this, `defer:` + `produces:` would validate,
+                                    // run, and record nothing, leaving every
+                                    // downstream sensor and `on_datasets:` consumer
+                                    // parked forever.
+                                    //
+                                    // Guarded on the resolve having actually landed,
+                                    // matching the `if marked` discipline on the
+                                    // worker path: a re-sweep that lost the race
+                                    // must not fabricate a second lineage row.
+                                    let produces = park
+                                        .input
+                                        .as_deref()
+                                        .and_then(|j| serde_json::from_str::<dag::TaskSpec>(j).ok())
+                                        .map(|t| t.produces)
+                                        .unwrap_or_default();
+                                    if !produces.is_empty() {
+                                        let wf = db::workflow_name_for_task(&pool, &park.id)
+                                            .await
+                                            .ok()
+                                            .flatten()
+                                            .unwrap_or_default();
+                                        record_produces(
+                                            &pool, &metrics, &wf, &park.id, &park.name, &produces,
+                                        )
+                                        .await;
+                                    }
                                 }
                             }
-                            // Nothing here owns this kind. Hand the row back
-                            // WITHOUT consuming an attempt: a RUNNER_CLASSES
-                            // pool runs the same binary with different seams, so
-                            // the replica that can do this work must not have
-                            // its budget spent by the ones that cannot.
-                            Ok(None) => {
-                                let _ = db::release_external_cancel_claim(
-                                    &pool, &row.id, &row.external_handle, &next,
-                                )
-                                .await;
-                            }
-                            // Tried and failed. This one is on the budget.
-                            Err(e) => {
-                                let attempts = db::record_external_cancel_failure(
-                                    &pool, &row.id, &row.external_handle, &next,
-                                )
-                                .await
-                                .unwrap_or(EXTERNAL_CANCEL_ATTEMPTS);
-                                warn!(
-                                    task_id = %row.id, handle = %row.external_handle,
-                                    kind = %row.external_kind, attempts, error = %e,
-                                    "could not tear down the remote job — will retry"
-                                );
-                                if attempts >= EXTERNAL_CANCEL_ATTEMPTS {
-                                    let _ = orphan(
-                                        &pool, &metrics, &row,
-                                        "the remote system could not be reached",
-                                    )
-                                    .await;
+                            Some(hooks::Verdict::Failed { reason }) => {
+                                if db::fail_external(&pool, &park.id, &park.external_handle, &reason)
+                                    .await?
+                                {
+                                    info!(
+                                        task_id = %park.id, handle = %park.external_handle,
+                                        "deferred job failed — resolved"
+                                    );
+                                    task_finished(&metrics, &seams, &park.id, false).await;
+                                    newly_terminal = true;
                                 }
                             }
-                        }
-                    });
-                }
-                while jobs.join_next().await.is_some() {}
-            }
-            if external_cancels {
-                metrics.sweep_ran(Sweep::ExternalCancels, cancels_pass.elapsed(), cancel_rows);
-            }
-
-
-            // Resolve any parked `wait.dataset` sensor whose dataset recorded an
-            // update after the park: the task succeeds and its dependents advance.
-            // Idempotent, HA-safe (guarded UPDATE). A batch at a time.
-            if sweeps_due.runs(Sweep::DatasetWaits) {
-                let pass = std::time::Instant::now();
-                let resolved = db::reconcile_dataset_waits(&pool).await?;
-                let rows = resolved.done.len();
-                for (task_id, uri) in resolved.done {
-                    tracing::info!(%task_id, dataset = %uri, "dataset sensor saw a new update — resolved");
-                    task_finished(&metrics, &seams, &task_id, true).await;
-                }
-                if resolved.full {
-                    full_batch(&pool, &mut sweep_clock, &sweeps_due, Sweep::DatasetWaits).await?;
-                }
-                metrics.sweep_ran(Sweep::DatasetWaits, pass.elapsed(), rows);
-            }
-
-            // Dataset-triggered scheduling: sync `on_datasets:` subscriptions from
-            // the workflow registry, then claim-and-fire triggers whose datasets
-            // recorded new updates. HA-safe with no leadership — claiming is a CAS
-            // cursor advance, so exactly one scheduler creates each run; every
-            // scheduler may sweep. At its own interval (5 s): registry parsing
-            // every tick would be wasted work at a 500 ms cadence. Off on an
-            // engine with DATASET_TRIGGERS=0.
-            if sweeps_due.runs(Sweep::DatasetTriggers) {
-                let pass = std::time::Instant::now();
-                let mut fired = 0;
-
-                // 1. Sync subscriptions for workflows that declare any. Every
-                //    subscription syncs, whatever its arity or mode:
-                //    multi-dataset and all-of composition are open, and
-                //    `claim_due_dataset_triggers` has handled `mode="all"` on
-                //    both backends all along. The rows of every workflow whose
-                //    spec declares none are cleared in one statement by the
-                //    table's key, so a workflow that *drops* its `on_datasets:`
-                //    is cleared by any engine, whenever it dropped it; one that
-                //    never declared any has no rows to clear. A spec this engine
-                //    cannot read is neither synced nor cleared (see
-                //    `DatasetTriggerWork`). The orphan prune below is the
-                //    backstop for deregistered workflows.
-                let mut unread = std::collections::HashMap::new();
-                // With no listing, which specs this engine cannot read is not
-                // known: no fire is claimed this pass, or one of them would be
-                // consumed here and skipped.
-                let mut listed = false;
-                match db::list_registered_workflows(&pool).await {
-                    Ok(wfs) => {
-                        listed = true;
-                        let work = DatasetTriggerWork::of(wfs);
-                        unread.clone_from(&work.unread);
-                        for (name, uris, mode) in &work.sync {
-                            if let Err(e) = db::sync_dataset_triggers(&pool, name, uris, mode).await
-                            {
-                                tracing::warn!(workflow = %name, error = %e, "dataset trigger sync failed");
-                            }
-                        }
-                        if let Err(e) = db::clear_dataset_triggers(&pool, &work.clear).await {
-                            tracing::warn!(error = %e, "dataset trigger clear failed");
+                            Some(hooks::Verdict::Running) | None => {}
                         }
                     }
-                    Err(e) => tracing::warn!(error = %e, "dataset trigger sweep: workflow listing failed"),
                 }
-                if let Err(e) = db::prune_dataset_triggers(&pool).await {
-                    tracing::warn!(error = %e, "dataset trigger prune failed");
+                if external_polls {
+                    metrics.sweep_ran(Sweep::ExternalPolls, external_pass.elapsed(), external_rows);
                 }
 
-                // 2. Claim + fire. The triggering dataset is injected as the
-                //    `{{ trigger_dataset }}` parameter so the fired run can reference
-                //    what woke it. A fire refused at the workflow's max_active_runs
-                //    cap rolls its cursors back and retries on a later sweep. A
-                //    spec this engine cannot read at all rolls them back too, for
-                //    an engine that can; where none can (a spec that is broken,
-                //    not newer), that is every pass until it is fixed, warned of
-                //    once a process. A spec that reads but whose run cannot be
-                //    made from it keeps its advanced cursor (skipping the fire),
-                //    so it can't warn-loop forever.
-                let fires = if listed {
-                    db::claim_due_dataset_triggers(&pool).await?
+                // Tear down the remote jobs that terminated tasks left running.
+                //
+                // Cancelling a run is pure SQL — it flips rows terminal and clears
+                // leases — so before this sweep "we cancelled your run" meant "we
+                // stopped watching your cluster bill". The debt is row state rather
+                // than something the cancel stamps, and deliberately: the product's
+                // primary cancel path is inlined SQL in dagron-api, a binary that by
+                // design holds no Seams, so a teardown the cancel *performed* would
+                // be one the SDK and MCP server never triggered. A cancel that
+                // merely leaves evidence is one every caller performs for free.
+                let external_cancels = sweeps_due.runs(Sweep::ExternalCancels);
+                let cancels_pass = std::time::Instant::now();
+                let owing = if external_cancels {
+                    db::claim_due_external_cancels(
+                        &pool,
+                        EXTERNAL_CANCEL_BATCH,
+                        external_poll_secs.max(30),
+                    )
+                    .await?
                 } else {
                     Vec::new()
                 };
-                for fire in fires {
-                    // A spec this engine cannot read (a newer engine's, in a
-                    // rolling upgrade): its cursors go back, and the fire is
-                    // an engine's that can read it, not skipped here.
-                    if let Some(why) = unread.get(&fire.workflow_name) {
-                        db::unclaim_dataset_trigger(&pool, &fire.workflow_name, &fire.advanced)
-                            .await?;
-                        if warned_unread_specs.insert(fire.workflow_name.clone()) {
-                            tracing::warn!(
-                                workflow = %fire.workflow_name, error = %why,
-                                "a dataset fire of a workflow whose spec this engine cannot read \
-                                 is left for an engine that reads it; if none does, it is handed \
-                                 back on every pass until the spec is fixed"
-                            );
-                        } else {
-                            tracing::debug!(workflow = %fire.workflow_name, "dataset fire left for an engine that reads its spec");
+                let cancel_rows = owing.len();
+                if !owing.is_empty() {
+                    let now = chrono::Utc::now();
+                    // Header secrets resolved here, serially, for the same reason the
+                    // poll's are: the cache is a plain `&mut HashMap`, not a mutex.
+                    let mut cancel_secrets: std::collections::HashMap<HeaderCacheKey, Vec<dag::EnvVar>> =
+                        std::collections::HashMap::new();
+                    // Concurrently, bounded by the batch: a vendor that is timing
+                    // out must not hold the reconcile tick, the same reason the
+                    // wait.url probes are spawned.
+                    let mut jobs = tokio::task::JoinSet::new();
+                    for row in owing {
+                        // Give up on wall clock as well as attempts. Without this a
+                        // fleet where nothing owns the kind sweeps the row forever,
+                        // because the no-poller path deliberately does not consume
+                        // an attempt.
+                        let stale = row
+                            .finished_at
+                            .as_deref()
+                            .and_then(|f| chrono::DateTime::parse_from_rfc3339(f).ok())
+                            .is_some_and(|f| {
+                                (now - f.with_timezone(&chrono::Utc)).num_seconds()
+                                    > EXTERNAL_CANCEL_GIVEUP_SECS
+                            });
+                        if stale {
+                            orphan(&pool, &metrics, &row, "teardown was owed for too long").await?;
+                            continue;
                         }
-                        continue;
-                    }
-                    let Some(spec_yaml) =
-                        db::workflow_spec_by_name(&pool, &fire.workflow_name).await?
-                    else {
-                        continue; // deregistered between sync and claim — prune gets it
-                    };
-                    let mut params = std::collections::BTreeMap::new();
-                    params.insert("trigger_dataset".to_string(), fire.trigger_uri.clone());
-                    let parsed = match environments::template_params(&pool, &spec_yaml).await {
-                        Ok(extra) => {
-                            params.extend(extra);
-                            dag::DagGraph::from_yaml_with_params(&spec_yaml, &params)
-                        }
-                        Err(e) => Err(e),
-                    };
-                    // The dataset whose update this is.
-                    let trigger = models::RunTrigger::engine(
-                        models::trigger_kind::DATASET,
-                        format!("dataset:{}", fire.trigger_uri),
-                    );
-                    match parsed {
-                        Ok(child_dag) => match db::create_run_triggered(&pool, &child_dag, &spec_yaml, &trigger).await {
-                            Ok(run_id) => {
-                                metrics.inc_runs_created();
-                                metrics.inc_dataset_fires();
-                                fired += 1;
-                                if let Err(e) =
-                                    db::stamp_dataset_trigger_fired(&pool, &fire.workflow_name, &run_id)
+                        // The generic transport: a `defer.http.cancel` on the spec, tried
+                        // only when no registered poller claims the kind. Unresolvable
+                        // headers are a failed attempt, not a skipped one — the row is
+                        // given up on and logged by handle after three, rather than
+                        // sweeping forever on a credential that will not resolve.
+                        let http_cancel = match http_with_cancel(row.input.as_deref()) {
+                            Some(spec) => Some(
+                                resolve_defer_headers(
+                                    &pool,
+                                    &row.run_id,
+                                    task_environment(row.input.as_deref()).as_deref(),
+                                    &spec,
+                                    &mut cancel_secrets,
+                                )
+                                .await
+                                .map(|headers| (spec, headers)),
+                            ),
+                            None => None,
+                        };
+                        let poller = seams.external_poller.clone();
+                        let client = defer_client.clone();
+                        let pool = pool.clone();
+                        let metrics = Arc::clone(&metrics);
+                        jobs.spawn(async move {
+                            let ctx = hooks::PollCtx {
+                                kind: &row.external_kind,
+                                handle: &row.external_handle,
+                                endpoint: row.external_endpoint.as_deref(),
+                                run_id: &row.run_id,
+                                task_id: &row.id,
+                                epoch: row.external_epoch,
+                            };
+                            let mut outcome = match &poller {
+                                Some(p) => p.cancel(&ctx).await,
+                                None => Ok(None),
+                            };
+                            if matches!(outcome, Ok(None)) {
+                                if let Some(plan) = http_cancel {
+                                    outcome = match plan {
+                                        Ok((spec, headers)) => {
+                                            let cancel = spec.cancel.as_ref().expect("filtered on it");
+                                            defer_http::send_cancel(
+                                                &client, cancel, &row.external_handle, &headers,
+                                            )
+                                            .await
+                                            .map(Some)
+                                        }
+                                        Err(e) => Err(e),
+                                    };
+                                }
+                            }
+                            let next = dag::delayed_retry_at(60);
+                            match outcome {
+                                // Torn down. The debt is settled.
+                                Ok(Some(())) => {
+                                    if db::clear_external_handle(&pool, &row.id, &row.external_handle)
                                         .await
-                                {
-                                    tracing::warn!(workflow = %fire.workflow_name, error = %e, "dataset trigger stamp failed");
-                                }
-                                info!(
-                                    workflow = %fire.workflow_name, %run_id, dataset = %fire.trigger_uri,
-                                    "dataset trigger fired run"
-                                );
-                            }
-                            Err(e)
-                                if dagron_core::models::is_capacity_refusal(&e) =>
-                            {
-                                // Capacity, not fault (the workflow's cap or the
-                                // datastore's free-disk floor): roll the cursors
-                                // back quietly and let a later sweep retry.
-                                db::unclaim_dataset_trigger(&pool, &fire.workflow_name, &fire.advanced)
-                                    .await?;
-                                info!(workflow = %fire.workflow_name, reason = %e, "dataset fire refused admission (capacity) — will retry");
-                            }
-                            Err(e) => {
-                                db::unclaim_dataset_trigger(&pool, &fire.workflow_name, &fire.advanced)
-                                    .await?;
-                                tracing::warn!(workflow = %fire.workflow_name, error = %e, "dataset fire create_run failed — will retry");
-                            }
-                        },
-                        Err(e) => {
-                            tracing::warn!(workflow = %fire.workflow_name, error = %e, "dataset-triggered workflow no longer parses — fire skipped");
-                        }
-                    }
-                }
-                metrics.sweep_ran(Sweep::DatasetTriggers, pass.elapsed(), fired);
-            }
-        }
-
-        // ── Step 2: unblock tasks whose deps just completed ─────────────────
-        db::advance_ready_tasks(&pool).await?;
-
-        // ── Step 3: claim and dispatch ──────────────────────────────────────
-        // Oversized-gang alarm: a gang bigger than this scheduler's whole pool
-        // can never be claimed HERE and would sit ready silently if no larger
-        // peer exists. Warn loudly, once per gang, on a slow cadence (a peer
-        // with a bigger pool may still claim it, so this warns rather than
-        // fails — but it must never be silent). Off where gangs are.
-        if sweeps_due.runs(Sweep::Gangs) {
-            let pass = std::time::Instant::now();
-            let mut oversized = 0;
-            match db::oversized_ready_gangs(&pool, workers.size() as i64).await {
-                Ok(gangs) => {
-                    oversized = gangs.len();
-                    for (gang_id, size) in gangs {
-                        if warned_oversized_gangs.insert(gang_id.clone()) {
-                            tracing::warn!(
-                                %gang_id,
-                                gang_size = size,
-                                pool_size = workers.size(),
-                                "gang needs more slots than this scheduler's whole worker pool — it cannot be claimed here; raise WORKER_COUNT, lower gang.size, or run a larger scheduler"
-                            );
-                        }
-                    }
-                }
-                Err(e) => tracing::warn!(error = %e, "oversized-gang check failed"),
-            }
-            metrics.sweep_ran(Sweep::Gangs, pass.elapsed(), oversized);
-        }
-
-        // Pressure file present ⇒ capacity 0: nothing new is claimed, runs
-        // stay queued in the datastore, in-flight tasks finish, and the
-        // sweeps above keep running (recovery is never gated). A one-shot run
-        // cannot drain while paused, so the process stays resident until the
-        // file is removed — which is the point of a maintenance hold.
-        let claims_paused = pressure_gate.poll();
-        metrics.set_claims_paused(claims_paused);
-        let mut capacity = if claims_paused || shutting_down.is_some() {
-            0
-        } else {
-            workers.size().saturating_sub(in_flight)
-        };
-
-        // ── Step 3 (teardowns): stopping tasks nobody is watching ───────────
-        // A task that was asked to stop, and whose lease has lapsed: the
-        // worker that held it died, or could not see its teardown through.
-        // It is claimed anew, so that everything it left is an earlier
-        // claim's, and dispatched for a teardown alone. Its result settles
-        // it (step 4), or it is looked for again. Ahead of new work: a run
-        // waits on these to end, and a concurrency key on that.
-        //
-        // Not a task this engine still has an execution out for: its worker is
-        // watching the work, whether or not it renews a lease, and will say.
-        // No room for one (a pressure file, or every worker busy): the window
-        // ran all the same, and took nothing.
-        if sweeps_due.runs(Sweep::Teardowns) && capacity == 0 {
-            metrics.sweep_ran(Sweep::Teardowns, std::time::Duration::ZERO, 0);
-        }
-        if sweeps_due.runs(Sweep::Teardowns) && capacity > 0 {
-            let pass = std::time::Instant::now();
-            let mine: Vec<String> = held.keys().cloned().collect();
-            let teardowns =
-                db::claim_teardowns(&pool, &worker_id, capacity as i64, &runner_classes, &mine)
-                    .await?;
-            let rows = teardowns.len();
-            for task in teardowns {
-                let fence = task.version.saturating_add(1);
-                let mut ctx = ExecContext::new(Vec::new(), None, None);
-                // The grace its steps were promised is in the task's own env.
-                ctx.env = task
-                    .input
-                    .as_deref()
-                    .and_then(|json| serde_json::from_str::<dag::TaskSpec>(json).ok())
-                    .map(|spec| {
-                        spec.env
-                            .into_iter()
-                            .filter(|e| e.name == executor::ENV_STEP_GRACE)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                ctx.identity = Some(executor::TaskIdentity {
-                    task_id: task.id.clone(),
-                    run_id: task.run_id.clone(),
-                    attempt: task.attempt,
-                    fence,
-                    installation: installation.clone(),
-                });
-                info!(
-                    task = %task.name, task_id = %task.id, fence,
-                    "a stopping task has nobody watching its work: looking for what it left"
-                );
-                workers.dispatch(DispatchPayload {
-                    task_id: task.id.clone(),
-                    worker_id: worker_id.clone(),
-                    ctx,
-                    spec: None,
-                    attempt: task.attempt,
-                    max_attempts: 1,
-                    retry_delay_secs: 0,
-                    retry_max_delay_secs: None,
-                    retry_on_timeout: false,
-                    fence,
-                    teardown: true,
-                    result_tx: tx.clone(),
-                    log_tx: None,
-                })?;
-                in_flight += 1;
-                capacity = capacity.saturating_sub(1);
-            }
-            metrics.sweep_ran(Sweep::Teardowns, pass.elapsed(), rows);
-        }
-
-        if capacity > 0 {
-            // Both claim paths take the same `pool_caps` (#21) and order by
-            // priority (#25), so gang co-scheduling never bypasses either.
-            let claimed = if gangs_on {
-                // Gangs first (all-or-nothing, and only into a pool that can seat
-                // the whole gang), then fill leftover capacity with ordinary
-                // tasks — never claiming a gang member solo.
-                let mut claimed = db::claim_ready_gang(
-                    &pool,
-                    &worker_id,
-                    capacity as i64,
-                    &runner_classes,
-                    &pool_caps,
-                )
-                .await?;
-                let remaining = capacity as i64 - claimed.len() as i64;
-                if remaining > 0 {
-                    claimed.extend(
-                        db::claim_ready_classes_nongang(
-                            &pool,
-                            &worker_id,
-                            remaining,
-                            &runner_classes,
-                            &pool_caps,
-                        )
-                        .await?,
-                    );
-                }
-                claimed
-            } else {
-                db::claim_ready_classes(
-                    &pool,
-                    &worker_id,
-                    capacity as i64,
-                    &runner_classes,
-                    &pool_caps,
-                )
-                .await?
-            };
-            if !claimed.is_empty() {
-                metrics.observe_claim_batch(claimed.len());
-            }
-            // The class of each run that has a task among these, read once,
-            // and the size of each that is not trusted.
-            let mut run_classes = std::collections::HashMap::new();
-            let mut run_sizes = std::collections::HashMap::new();
-            // The isolation floor of the agent whose conversation started each
-            // run dispatched this tick (`dagron_core::agent`), asked once a run;
-            // and whether any agent has one, asked once a tick, so that an
-            // installation with none pays one read.
-            let mut agent_floors = AgentFloors::default();
-            for task in claimed {
-                // What the run this task is of is held to: its class is its
-                // record's, written with the run.
-                let class = run_class(&pool, &mut run_classes, &task.run_id).await?;
-                // The first of a run's tasks this engine dispatches starts
-                // the fetch of all the run's images; a run that
-                // is not trusted is not fetched for with the engine's
-                // credentials.
-                if executor.prefetches() && !dagron_core::confine::confined(&class) {
-                    prefetch_run(&executor, &pool, &task.run_id);
-                }
-                // Why this task is refused where its agent's floor, as
-                // stored, cannot be read: at the enforceability check below.
-                let mut agent_floor_unread: Option<String> = None;
-                let (mut ctx, max_attempts, retry_delay_secs, retry_max_delay_secs, retry_on_timeout, cache, sub_workflow, wait, gang_member, produces, carried_spec) = match &task.input {
-                    Some(json) => match serde_json::from_str::<dag::TaskSpec>(json) {
-                        Ok(mut spec) => {
-                            // A task of a run that is not trusted is confined
-                            // (`dagron_core::confine`). An engine with no floor
-                            // for such runs runs none of their tasks. One that
-                            // has refuses what such a run may not use, as the
-                            // run's making did, and takes from the task what
-                            // it is not given. Asked here of the task as it is
-                            // stored, so that it holds however the run, or
-                            // this task's row, came to be.
-                            let what_is_refused = dagron_core::confine::task_refusal(&spec, &class);
-                            let confinement = if dagron_core::confine::confined(&class) {
-                                let refused = match &confining {
-                                    None => Some(dagron_core::confine::not_run_here(&class)),
-                                    Some(held) => match what_is_refused {
-                                        Some((what, why)) => Some(
-                                            dagron_core::confine::ConfinedRefused {
-                                                class: class.clone(),
-                                                what,
-                                                why,
-                                            }
-                                            .to_string(),
-                                        ),
-                                        // An image that is none of those the
-                                        // operator listed for such runs, the
-                                        // task's or a service's of it. More
-                                        // services than such a task may have.
-                                        // And a run with more tasks than such
-                                        // a run may have has none of them run.
-                                        // Such a run does not grow after it is
-                                        // made (what would grow it is refused
-                                        // above), so each of its tasks is
-                                        // asked the same number.
-                                        None => match dagron_core::confine::image_refusal(
-                                            &class,
-                                            &held.images,
-                                            &spec,
-                                        )
-                                        .or_else(|| held.limits.too_many_services(&class, &spec))
-                                        {
-                                            Some(why) => Some(why),
-                                            None => {
-                                                let tasks =
-                                                    run_size(&pool, &mut run_sizes, &task.run_id)
-                                                        .await?;
-                                                held.limits.too_many(&class, tasks)
-                                            }
-                                        },
-                                    },
-                                };
-                                if let Some(reason) = refused {
-                                    tracing::error!(
-                                        task = %task.name, task_id = %task.id, %class, %reason,
-                                        "a task of a run that is not trusted is refused — marking task failed"
-                                    );
-                                    if db::mark_task_failed(
-                                        &pool,
-                                        &task.id,
-                                        &worker_id,
-                                        task.version.saturating_add(1),
-                                        Some(reason),
-                                    )
-                                    .await?
+                                        .unwrap_or(false)
                                     {
-                                        task_finished(&metrics, &seams, &task.id, false).await;
-                                    }
-                                    continue;
-                                }
-                                dagron_core::confine::withhold(&mut spec);
-                                confining.as_ref().map(|held| {
-                                    // Its timeout and its attempts are the
-                                    // lesser of its own and the operator's.
-                                    held.limits.spend(&mut spec);
-                                    executor::Confinement {
-                                        memory_bytes: held.limits.memory_bytes,
-                                        pids: held.limits.pids,
-                                        nano_cpus: held.limits.nano_cpus,
-                                    }
-                                })
-                            } else {
-                                None
-                            };
-                            // Carried through dispatch and echoed back in the
-                            // TaskResult (B-4), so the result path never
-                            // re-reads and re-parses this row's input JSON.
-                            let carried_spec = Box::new(spec.clone());
-                            // Sub-workflow trigger target (#23) and wait-sensor
-                            // config (#27), captured before `spec`'s fields are
-                            // moved into the exec context below.
-                            // The trigger's target *and* its arguments: the
-                            // arguments are the child run's parameters, so they
-                            // travel together or the child is created without
-                            // them and every conversation looks the same.
-                            let sub_workflow = if spec.task_type.as_deref() == Some("workflow") {
-                                spec.workflow.clone().map(|w| (w, spec.arguments.clone()))
-                            } else {
-                                None
-                            };
-                            let wait = if spec.task_type.as_deref() == Some("wait") {
-                                spec.wait.clone()
-                            } else {
-                                None
-                            };
-                            // Start with the declared env, then append any top-level
-                            // string keys from `input` so parameterized reruns
-                            // (deep-merged `params`) visibly change task behavior
-                            // without requiring the workflow author to thread each
-                            // param through an explicit `env:` entry.
-                            // One binding for both feature worlds now: the open
-                            // build also appends here (the `defer:` identity
-                            // pair below), so the split that existed only to
-                            // keep the non-enterprise build free of an unused
-                            // `mut` no longer buys anything.
-                            let mut env = spec.env;
-                            // The task's Docker daemon is a service of it,
-                            // named as the variable says, unless the task
-                            // set the variable itself. Refused below where
-                            // this engine starts none. Its first: the
-                            // network the task and its other services share
-                            // is the first service's, and a daemon on a
-                            // runtime of its own (Sysbox) can make its
-                            // network's devices only in a network it owns.
-                            let mut services = spec.services;
-                            if spec.docker_daemon {
-                                use dagron_core::docker_daemon::{
-                                    service, DEFAULT_IMAGE, ENV_HOST, HOST,
-                                };
-                                let image = docker_daemon.as_deref().unwrap_or(DEFAULT_IMAGE);
-                                services.insert(0, service(image));
-                                if !env.iter().any(|e| e.name == ENV_HOST) {
-                                    env.push(dagron_core::dag::EnvVar {
-                                        name: ENV_HOST.to_string(),
-                                        value: HOST.to_string(),
-                                        value_from: None,
-                                    });
-                                }
-                            }
-                            // Behind the `enterprise` feature: merge top-level string keys
-                            // from `input` as env vars so parameterized reruns
-                            // (params deep-merge) visibly change
-                            // task behavior without threading each param through an explicit
-                            // `env:` entry. `spec.env` is authoritative: skip any key whose
-                            // uppercased form already appears there, and reject names with
-                            // characters outside [A-Z0-9_] to prevent injection of reserved
-                            // names (PATH, HOME, etc.).
-                            #[cfg(feature = "enterprise")]
-                            if let Some(serde_json::Value::Object(map)) = &spec.input {
-                                let declared: std::collections::HashSet<String> =
-                                    env.iter().map(|e| e.name.clone()).collect();
-                                for (k, v) in map {
-                                    if let Some(s) = v.as_str() {
-                                        let name = k.to_uppercase();
-                                        if declared.contains(&name)
-                                            || !name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
-                                        {
-                                            continue;
-                                        }
-                                        env.push(dag::EnvVar { name, value: s.to_string(), value_from: None });
-                                    }
-                                }
-                            }
-                            // A deferred submit needs a name for its remote
-                            // job that is the SAME on a post-crash resubmit and
-                            // DIFFERENT on a deliberate retry. These two are
-                            // that name: `dagron-<task_id>-<epoch>`.
-                            //
-                            // `task_runs.id` is stable across lease recovery, so
-                            // a resubmit after a crash reuses the name, the
-                            // remote system answers AlreadyExists, and the step
-                            // adopts the running job rather than starting a
-                            // second one. `attempt` is deliberately not used —
-                            // it increments on every claim *including* recovery,
-                            // so a name built from it changes at exactly the
-                            // moment adoption is needed.
-                            //
-                            // Pushed here, while the spec is still in scope and
-                            // before `resolve_secrets`, for the same ordering
-                            // reason the resume pointers are: substituting after
-                            // secret resolution would make any secret whose
-                            // plaintext contains `{{ … }}` a template-injection
-                            // surface.
-                            if spec.defer.is_some() {
-                                env.push(dag::EnvVar {
-                                    name: "DAGRON_TASK_ID".to_string(),
-                                    value: task.id.clone(),
-                                    value_from: None,
-                                });
-                                env.push(dag::EnvVar {
-                                    name: "DAGRON_EXTERNAL_EPOCH".to_string(),
-                                    value: task.external_epoch.to_string(),
-                                    value_from: None,
-                                });
-                            }
-                            // Raise the task's declared envelope to the
-                            // operator's floor, then refuse it outright if this
-                            // executor cannot deliver what it now says. Both
-                            // steps happen here, at dispatch, because this is
-                            // the last point that sees the task *and* knows
-                            // which executor will run it — and because a task
-                            // that runs believing it is sandboxed when it is
-                            // not is the one outcome this must never produce.
-                            //
-                            // A task of a run that is not trusted is raised to
-                            // the floor for such runs as well, over the first.
-                            let class_floor =
-                                confinement.and(confining.as_ref()).map(|held| &held.floor);
-                            // An agent's conversation started the run: its floor
-                            // raises the task as well, after the operator's.
-                            let agent_floor = match agent_floors.of(&pool, &task.run_id).await? {
-                                Some(Ok(floor)) => Some(floor),
-                                Some(Err(why)) => {
-                                    agent_floor_unread = Some(why);
-                                    None
-                                }
-                                None => None,
-                            };
-                            let isolation = match (&spec.isolation, &isolation_floor, class_floor, &agent_floor) {
-                                (None, None, None, None) => None,
-                                (declared, floor, class_floor, agent_floor) => {
-                                    let declared = declared.clone().unwrap_or_default();
-                                    let (effective, mut tightened) = match floor {
-                                        Some(f) => declared.apply_floor(f),
-                                        None => (declared, Vec::new()),
-                                    };
-                                    let effective = match class_floor {
-                                        Some(f) => {
-                                            let (effective, more) = effective.apply_floor(f);
-                                            tightened.extend(more);
-                                            effective
-                                        }
-                                        None => effective,
-                                    };
-                                    let effective = match agent_floor {
-                                        Some(f) => {
-                                            let (effective, more) = effective.apply_floor(f);
-                                            tightened.extend(more);
-                                            effective
-                                        }
-                                        None => effective,
-                                    };
-                                    let overridden: Vec<String> = tightened
-                                        .iter()
-                                        .filter(|t| t.requested != "unset")
-                                        .map(|t| t.to_string())
-                                        .collect();
-                                    if !overridden.is_empty() {
-                                        tracing::warn!(
-                                            task = %task.name,
-                                            tightened = %overridden.join("; "),
-                                            "isolation floor overrode what this task asked for"
+                                        info!(
+                                            task_id = %row.id, handle = %row.external_handle,
+                                            kind = %row.external_kind,
+                                            "remote job torn down after cancellation"
                                         );
                                     }
-                                    // Enforceability is checked after this
-                                    // match, where a single task can be failed
-                                    // without taking the loop with it.
-                                    if effective.is_empty() { None } else { Some(effective) }
                                 }
-                            };
-                            (
-                                ExecContext {
-                                    command: spec.command,
-                                    timeout_secs: spec.timeout_secs,
-                                    docker_image: spec.docker_image,
-                                    image_pull_policy: spec.image_pull_policy,
-                                    env,
-                                    resources: spec.resources,
-                                    service_account: spec.service_account,
-                                    isolation,
-                                    workspace: spec.workspace,
-                                    services,
-                                    privileged: spec.privileged,
-                                    // Wired per-attempt by the worker from `log_tx`.
-                                    log_sink: None,
-                                    // Stamped below, once, for every arm.
-                                    identity: None,
-                                    // Minted per attempt by the worker, from
-                                    // DAGRON_CHECKOUT_TOKEN_URL.
-                                    checkout_credential: None,
-                                    checkout_patch: None,
-                                    action_credentials: Vec::new(),
-                                    // Likewise, and given to the task.
-                                    forge_token: spec.forge_token,
-                                    // What a backend withholds from a task of
-                                    // a run that is not trusted, and holds it
-                                    // to.
-                                    confinement,
-                                    stop: dagron_executor::executor::Stop::default(),
-                                },
-                                spec.max_attempts,
-                                spec.retry_delay_secs,
-                                spec.retry_max_delay_secs,
-                                spec.retry_on_timeout.unwrap_or(true),
-                                spec.cache,
-                                sub_workflow,
-                                wait,
-                                // Carried out of the parse so the gang rendezvous
-                                // env below needs no second deserialization.
-                                spec.gang_member,
-                                // Carried so a cache hit can record the same
-                                // dataset updates a normal success would.
-                                spec.produces,
-                                Some(carried_spec),
-                            )
-                        }
-                        Err(e) => {
-                            // Poison row: a persisted spec this build can't parse.
-                            // Failing the whole loop here would crash-loop the
-                            // daemon every time the lease is recovered, so fail
-                            // just this task terminally and carry on.
-                            tracing::error!(
-                                task = %task.name, task_id = %task.id, error = %e,
-                                "unparseable task spec — marking task failed"
-                            );
-                            if db::mark_task_failed(
-                                &pool,
-                                &task.id,
-                                &worker_id,
-                                task.version.saturating_add(1),
-                                Some(format!("unparseable task spec: {e}")),
-                            )
-                            .await?
-                            {
-                                task_finished(&metrics, &seams, &task.id, false).await;
-                            }
-                            continue;
-                        }
-                    },
-                    None => (ExecContext::new(vec!["true".to_string()], None, None), 1, 0, None, true, None, None, None, None, Vec::new(), None),
-                };
-
-                // Stamp who this execution belongs to, for every arm above.
-                //
-                // A backend that creates a remote workload labels it with this,
-                // which is what lets a workload be found by something other than
-                // the process that created it. Without it, `KubeExecutor` and
-                // `DockerExecutor` named their pod/container after a random UUID
-                // held only on the creating task's stack — so a lease expiry
-                // started a SECOND one while the first still ran, and a
-                // scheduler crash orphaned the first beyond any possibility of
-                // cleanup. The fence is the discriminator: this claim's
-                // version, which every claim raises and nothing sets back, a
-                // rerun and a clear included. A workload carrying a lower one
-                // for this task id is a predecessor. The attempt is carried
-                // too, for a reader and for workloads made before the fence
-                // was: a rerun resets it, so it cannot order claims alone.
-                ctx.identity = Some(dagron_executor::executor::TaskIdentity {
-                    task_id: task.id.clone(),
-                    run_id: task.run_id.clone(),
-                    attempt: task.attempt,
-                    // As the dispatch below has it: the version the claim made.
-                    fence: task.version.saturating_add(1),
-                    // Stamped even when the sweep is off, so arming it later
-                    // finds the workloads already running rather than only
-                    // those dispatched after the restart.
-                    installation: installation.clone(),
-                });
-
-                // A floor its agent was given that cannot be read is refused
-                // as one that cannot be delivered: never run without it.
-                if let Some(why) = agent_floor_unread.take() {
-                    tracing::error!(
-                        task = %task.name, task_id = %task.id, error = %why,
-                        "the agent's isolation floor cannot be read — marking task failed"
-                    );
-                    if db::mark_task_failed(&pool, &task.id, &worker_id, task.version.saturating_add(1), Some(why))
-                        .await?
-                    {
-                        task_finished(&metrics, &seams, &task.id, false).await;
-                    }
-                    continue;
-                }
-
-                // Refuse a trust envelope this executor cannot deliver — as a
-                // terminal failure of THIS task, never of the loop. Same
-                // reasoning as the unparseable-spec arm above, with a sharper
-                // edge: in a multi-tenant engine, propagating here would let any
-                // tenant halt a scheduler running everyone else's work by
-                // submitting one workflow that asks for gVisor on a plain
-                // Docker runner.
-                if let (Some(iso), Some(kind)) = (&ctx.isolation, &executor_isolation) {
-                    if let Err(e) = iso.require_enforceable_by(kind) {
-                        tracing::error!(
-                            task = %task.name, task_id = %task.id, error = %e,
-                            "declared isolation cannot be enforced — marking task failed"
-                        );
-                        if db::mark_task_failed(
-                            &pool,
-                            &task.id,
-                            &worker_id,
-                            task.version.saturating_add(1),
-                            Some(e.to_string()),
-                        )
-                        .await?
-                        {
-                            task_finished(&metrics, &seams, &task.id, false).await;
-                        }
-                        continue;
-                    }
-                }
-
-                // Refuse a task that asks for a Docker daemon where none is
-                // run: an engine whose operator offers none, or whose
-                // executor cannot run one. As a failure of this task alone,
-                // for the reason below.
-                if ctx.services.iter().any(|s| s.daemon) {
-                    if let Some(why) =
-                        dagron_core::docker_daemon::refusal(executor_kind, docker_daemon.as_deref())
-                    {
-                        tracing::error!(
-                            task = %task.name, task_id = %task.id, error = %why,
-                            "a task that asks for a Docker daemon cannot be run here — marking task failed"
-                        );
-                        if db::mark_task_failed(
-                            &pool,
-                            &task.id,
-                            &worker_id,
-                            task.version.saturating_add(1),
-                            Some(why),
-                        )
-                        .await?
-                        {
-                            task_finished(&metrics, &seams, &task.id, false).await;
-                        }
-                        continue;
-                    }
-                }
-
-                // Refuse a task that asks to be privileged where it is not
-                // run: an engine whose operator does not allow one, or one it
-                // would be held to what contradicts it. As a failure of this
-                // task alone, for the reason below.
-                if ctx.privileged {
-                    if let Some(why) = dagron_core::privileged::task_refusal(
-                        privileged_allowed,
-                        ctx.isolation.as_ref(),
-                    ) {
-                        tracing::error!(
-                            task = %task.name, task_id = %task.id, error = %why,
-                            "a task that asks to be privileged cannot be run here — marking task failed"
-                        );
-                        if db::mark_task_failed(
-                            &pool,
-                            &task.id,
-                            &worker_id,
-                            task.version.saturating_add(1),
-                            Some(why),
-                        )
-                        .await?
-                        {
-                            task_finished(&metrics, &seams, &task.id, false).await;
-                        }
-                        continue;
-                    }
-                }
-
-                // Refuse a task with services where there is nothing to run one
-                // in: an engine whose tasks are its own processes. Here, as a
-                // failure of this task alone, and not as an attempt of it, which
-                // would fail the same each time it was tried.
-                if executor_kind == dagron_core::isolation::ExecutorKind::Local {
-                    if let Some(why) = dagron_core::service::not_run_locally(&ctx.services) {
-                        tracing::error!(
-                            task = %task.name, task_id = %task.id, error = %why,
-                            "a task with services cannot be run here — marking task failed"
-                        );
-                        if db::mark_task_failed(
-                            &pool,
-                            &task.id,
-                            &worker_id,
-                            task.version.saturating_add(1),
-                            Some(why),
-                        )
-                        .await?
-                        {
-                            task_finished(&metrics, &seams, &task.id, false).await;
-                        }
-                        continue;
-                    }
-                }
-
-                // Deferrable wait sensor (#27): park this task with no worker held
-                // and let a reconcile sweep resolve it. A `wait.url` HTTP sensor
-                // (#27 follow-on) parks on the endpoint and the poll sweep GETs it;
-                // a `wait.dataset` sensor parks on the lineage ledger's current
-                // high-water mark and resolves on the next recorded update; a
-                // time sensor parks on its resume deadline.
-                if let Some(w) = &wait {
-                    let fence = task.version.saturating_add(1);
-                    let now = chrono::Utc::now();
-                    if let Some(ds) = &w.dataset {
-                        db::park_wait_dataset(&pool, &task.id, fence, ds.trim()).await?;
-                        info!(task = %task.name, task_id = %task.id, dataset = %ds.trim(), "dataset sensor deferred — parked with no worker until the dataset next updates");
-                        continue;
-                    }
-                    if let Some(url) = &w.url {
-                        // Park immediately due for its first poll on the next tick.
-                        db::park_wait_url(&pool, &task.id, fence, url.trim(), &now.to_rfc3339()).await?;
-                        info!(task = %task.name, task_id = %task.id, url = %url.trim(), "http wait sensor deferred — parked with no worker until the endpoint returns 2xx");
-                        continue;
-                    }
-                    // Spec validation normally rejects an unparseable deadline,
-                    // but a row persisted by a different build lands here — and
-                    // defaulting to "already elapsed" would silently succeed the
-                    // sensor and unblock the whole downstream DAG. Fail instead.
-                    let deadline: Result<chrono::DateTime<chrono::Utc>, String> =
-                        if let Some(dur) = &w.wait_for {
-                            dag::parse_duration_secs(dur)
-                                .map(|secs| {
-                                    now + chrono::TimeDelta::seconds(secs.min(i64::MAX as u64) as i64)
-                                })
-                                .map_err(|e| format!("invalid wait.for '{dur}': {e}"))
-                        } else if let Some(until) = &w.until {
-                            chrono::DateTime::parse_from_rfc3339(until)
-                                .map(|t| t.with_timezone(&chrono::Utc))
-                                .map_err(|e| format!("invalid wait.until '{until}': {e}"))
-                        } else {
-                            Ok(now)
-                        };
-                    let wake_dt = match deadline {
-                        Ok(dt) => dt,
-                        Err(msg) => {
-                            tracing::error!(task = %task.name, task_id = %task.id, %msg, "unreadable wait deadline — failing task");
-                            if db::mark_task_failed(&pool, &task.id, &worker_id, fence, Some(msg))
-                                .await?
-                            {
-                                task_finished(&metrics, &seams, &task.id, false).await;
-                            }
-                            continue;
-                        }
-                    };
-                    if wake_dt <= now {
-                        // Already past: the sensor succeeds here and never parks,
-                        // so this is the one place it can be counted.
-                        if db::mark_task_succeeded(&pool, &task.id, &worker_id, fence, Some("wait elapsed".into())).await? {
-                            task_finished(&metrics, &seams, &task.id, true).await;
-                        }
-                    } else {
-                        db::park_wait(&pool, &task.id, fence, &wake_dt.to_rfc3339()).await?;
-                        info!(task = %task.name, task_id = %task.id, wake_at = %wake_dt.to_rfc3339(), "wait sensor deferred — parked with no worker until the deadline");
-                    }
-                    continue;
-                }
-
-                // Sub-workflow trigger (#23): submit the named registered workflow
-                // as a child run and park this task until the child is terminal —
-                // no worker is dispatched. The parent succeeds/fails with the child.
-                if let Some((child_name, child_args)) = &sub_workflow {
-                    let fence = task.version.saturating_add(1);
-                    // Recursion guard: nothing stops a workflow from naming
-                    // itself (directly or through a cycle of workflows), and
-                    // each hop creates a real run whose parked parent holds a
-                    // row — so an unguarded self-reference is an unbounded run
-                    // factory, not a stack overflow that fails loudly. Depth is
-                    // read by walking `sub_run_id` up from this task's own run;
-                    // the walk stops at the cap, so the check costs at most
-                    // `SUBWORKFLOW_MAX_DEPTH` lookups on an indexed column.
-                    let depth = db::sub_workflow_depth(&pool, &task.run_id, subworkflow_max_depth)
-                        .await
-                        .unwrap_or(0);
-                    if depth >= subworkflow_max_depth {
-                        tracing::error!(
-                            task = %task.name, workflow = %child_name, depth,
-                            max = subworkflow_max_depth,
-                            "sub-workflow nesting hit SUBWORKFLOW_MAX_DEPTH — refusing to trigger"
-                        );
-                        if db::mark_task_failed(
-                            &pool,
-                            &task.id,
-                            &worker_id,
-                            fence,
-                            Some(format!(
-                                "sub-workflow nesting depth {depth} reached SUBWORKFLOW_MAX_DEPTH ({subworkflow_max_depth}) — refusing to trigger '{child_name}' (recursive workflow?)"
-                            )),
-                        )
-                        .await?
-                        {
-                            task_finished(&metrics, &seams, &task.id, false).await;
-                        }
-                        continue;
-                    }
-                    let child_trigger = child_trigger(&pool, &task).await?;
-                    match db::workflow_spec_by_name(&pool, child_name).await? {
-                        None => {
-                            tracing::error!(task = %task.name, workflow = %child_name, "type: workflow names an unknown workflow — failing task");
-                            if db::mark_task_failed(&pool, &task.id, &worker_id, fence, Some(format!("unknown workflow '{child_name}'"))).await? {
-                                task_finished(&metrics, &seams, &task.id, false).await;
-                            }
-                        }
-                        // Built *with* the trigger's arguments as parameters, the
-                        // same call `POST /api/runs` makes for a caller-supplied
-                        // `parameters` map. The stored spec below is still the
-                        // child's own YAML — parameters are applied to the graph,
-                        // not written into the definition, so the workflow keeps
-                        // one definition however many ways it is called.
-                        Some(child_yaml) => match dag::DagGraph::from_yaml_with_params(
-                            &child_yaml,
-                            child_args,
-                        ) {
-                            Err(e) => {
-                                tracing::error!(task = %task.name, workflow = %child_name, error = %e, "child workflow spec no longer parses — failing task");
-                                if db::mark_task_failed(&pool, &task.id, &worker_id, fence, Some(format!("child workflow '{child_name}' invalid: {e}"))).await? {
-                                    task_finished(&metrics, &seams, &task.id, false).await;
+                                // Nothing here owns this kind. Hand the row back
+                                // WITHOUT consuming an attempt: a RUNNER_CLASSES
+                                // pool runs the same binary with different seams, so
+                                // the replica that can do this work must not have
+                                // its budget spent by the ones that cannot.
+                                Ok(None) => {
+                                    let _ = db::release_external_cancel_claim(
+                                        &pool, &row.id, &row.external_handle, &next,
+                                    )
+                                    .await;
                                 }
-                            }
-                            Ok(child_dag) => match db::create_run_triggered(&pool, &child_dag, &child_yaml, &child_trigger).await {
-                                Ok(child_run) => {
-                                    if db::park_subworkflow(&pool, &task.id, fence, &child_run).await? {
-                                        info!(task = %task.name, task_id = %task.id, workflow = %child_name, %child_run, "sub-workflow triggered — parking until it finishes");
-                                        // The child's first tasks are work for now.
-                                        // Postgres's create_run notifies; SQLite has
-                                        // no word of a run this tick made, so without
-                                        // this the child waited out the poll interval
-                                        // before its first claim, once a turn in a loop.
-                                        newly_terminal = true;
-                                    } else {
-                                        // Not parked: the trigger was asked to stop
-                                        // (its run was cancelled, or missed its
-                                        // deadline) after its claim, or its lease was
-                                        // taken back. Either way nothing will wait on
-                                        // the child just made, and no `sub_run_id`
-                                        // leads a stop to it: stop it here, or it runs
-                                        // to its end for nobody. The trigger's claim,
-                                        // where it was asked to stop, is this
-                                        // engine's to settle, as a deferred submit's is.
-                                        warn!(task_id = %task.id, %child_run, "sub-workflow trigger could not be parked — its child run is cancelled");
-                                        db::cancel_run(&pool, &child_run).await?;
-                                        if db::settle_stopped_task(&pool, &task.id, &worker_id, fence).await? {
-                                            newly_terminal = true;
-                                        }
+                                // Tried and failed. This one is on the budget.
+                                Err(e) => {
+                                    let attempts = db::record_external_cancel_failure(
+                                        &pool, &row.id, &row.external_handle, &next,
+                                    )
+                                    .await
+                                    .unwrap_or(EXTERNAL_CANCEL_ATTEMPTS);
+                                    warn!(
+                                        task_id = %row.id, handle = %row.external_handle,
+                                        kind = %row.external_kind, attempts, error = %e,
+                                        "could not tear down the remote job — will retry"
+                                    );
+                                    if attempts >= EXTERNAL_CANCEL_ATTEMPTS {
+                                        let _ = orphan(
+                                            &pool, &metrics, &row,
+                                            "the remote system could not be reached",
+                                        )
+                                        .await;
                                     }
+                                }
+                            }
+                        });
+                    }
+                    while jobs.join_next().await.is_some() {}
+                }
+                if external_cancels {
+                    metrics.sweep_ran(Sweep::ExternalCancels, cancels_pass.elapsed(), cancel_rows);
+                }
+
+
+                // Resolve any parked `wait.dataset` sensor whose dataset recorded an
+                // update after the park: the task succeeds and its dependents advance.
+                // Idempotent, HA-safe (guarded UPDATE). A batch at a time.
+                if sweeps_due.runs(Sweep::DatasetWaits) {
+                    let pass = std::time::Instant::now();
+                    let resolved = db::reconcile_dataset_waits(&pool).await?;
+                    let rows = resolved.done.len();
+                    for (task_id, uri) in resolved.done {
+                        tracing::info!(%task_id, dataset = %uri, "dataset sensor saw a new update — resolved");
+                        task_finished(&metrics, &seams, &task_id, true).await;
+                    }
+                    if resolved.full {
+                        full_batch(&pool, &mut sweep_clock, &sweeps_due, Sweep::DatasetWaits).await?;
+                    }
+                    metrics.sweep_ran(Sweep::DatasetWaits, pass.elapsed(), rows);
+                }
+
+                // Dataset-triggered scheduling: sync `on_datasets:` subscriptions from
+                // the workflow registry, then claim-and-fire triggers whose datasets
+                // recorded new updates. HA-safe with no leadership — claiming is a CAS
+                // cursor advance, so exactly one scheduler creates each run; every
+                // scheduler may sweep. At its own interval (5 s): registry parsing
+                // every tick would be wasted work at a 500 ms cadence. Off on an
+                // engine with DATASET_TRIGGERS=0.
+                if sweeps_due.runs(Sweep::DatasetTriggers) {
+                    let pass = std::time::Instant::now();
+                    let mut fired = 0;
+
+                    // 1. Sync subscriptions for workflows that declare any. Every
+                    //    subscription syncs, whatever its arity or mode:
+                    //    multi-dataset and all-of composition are open, and
+                    //    `claim_due_dataset_triggers` has handled `mode="all"` on
+                    //    both backends all along. The rows of every workflow whose
+                    //    spec declares none are cleared in one statement by the
+                    //    table's key, so a workflow that *drops* its `on_datasets:`
+                    //    is cleared by any engine, whenever it dropped it; one that
+                    //    never declared any has no rows to clear. A spec this engine
+                    //    cannot read is neither synced nor cleared (see
+                    //    `DatasetTriggerWork`). The orphan prune below is the
+                    //    backstop for deregistered workflows.
+                    let mut unread = std::collections::HashMap::new();
+                    // With no listing, which specs this engine cannot read is not
+                    // known: no fire is claimed this pass, or one of them would be
+                    // consumed here and skipped.
+                    let mut listed = false;
+                    match db::list_registered_workflows(&pool).await {
+                        Ok(wfs) => {
+                            listed = true;
+                            let work = DatasetTriggerWork::of(wfs);
+                            unread.clone_from(&work.unread);
+                            for (name, uris, mode) in &work.sync {
+                                if let Err(e) = db::sync_dataset_triggers(&pool, name, uris, mode).await
+                                {
+                                    tracing::warn!(workflow = %name, error = %e, "dataset trigger sync failed");
+                                }
+                            }
+                            if let Err(e) = db::clear_dataset_triggers(&pool, &work.clear).await {
+                                tracing::warn!(error = %e, "dataset trigger clear failed");
+                            }
+                        }
+                        Err(e) => tracing::warn!(error = %e, "dataset trigger sweep: workflow listing failed"),
+                    }
+                    if let Err(e) = db::prune_dataset_triggers(&pool).await {
+                        tracing::warn!(error = %e, "dataset trigger prune failed");
+                    }
+
+                    // 2. Claim + fire. The triggering dataset is injected as the
+                    //    `{{ trigger_dataset }}` parameter so the fired run can reference
+                    //    what woke it. A fire refused at the workflow's max_active_runs
+                    //    cap rolls its cursors back and retries on a later sweep. A
+                    //    spec this engine cannot read at all rolls them back too, for
+                    //    an engine that can; where none can (a spec that is broken,
+                    //    not newer), that is every pass until it is fixed, warned of
+                    //    once a process. A spec that reads but whose run cannot be
+                    //    made from it keeps its advanced cursor (skipping the fire),
+                    //    so it can't warn-loop forever.
+                    let fires = if listed {
+                        db::claim_due_dataset_triggers(&pool).await?
+                    } else {
+                        Vec::new()
+                    };
+                    for fire in fires {
+                        // A spec this engine cannot read (a newer engine's, in a
+                        // rolling upgrade): its cursors go back, and the fire is
+                        // an engine's that can read it, not skipped here.
+                        if let Some(why) = unread.get(&fire.workflow_name) {
+                            db::unclaim_dataset_trigger(&pool, &fire.workflow_name, &fire.advanced)
+                                .await?;
+                            if warned_unread_specs.insert(fire.workflow_name.clone()) {
+                                tracing::warn!(
+                                    workflow = %fire.workflow_name, error = %why,
+                                    "a dataset fire of a workflow whose spec this engine cannot read \
+                                     is left for an engine that reads it; if none does, it is handed \
+                                     back on every pass until the spec is fixed"
+                                );
+                            } else {
+                                tracing::debug!(workflow = %fire.workflow_name, "dataset fire left for an engine that reads its spec");
+                            }
+                            continue;
+                        }
+                        let Some(spec_yaml) =
+                            db::workflow_spec_by_name(&pool, &fire.workflow_name).await?
+                        else {
+                            continue; // deregistered between sync and claim — prune gets it
+                        };
+                        let mut params = std::collections::BTreeMap::new();
+                        params.insert("trigger_dataset".to_string(), fire.trigger_uri.clone());
+                        let parsed = match environments::template_params(&pool, &spec_yaml).await {
+                            Ok(extra) => {
+                                params.extend(extra);
+                                dag::DagGraph::from_yaml_with_params(&spec_yaml, &params)
+                            }
+                            Err(e) => Err(e),
+                        };
+                        // The dataset whose update this is.
+                        let trigger = models::RunTrigger::engine(
+                            models::trigger_kind::DATASET,
+                            format!("dataset:{}", fire.trigger_uri),
+                        );
+                        match parsed {
+                            Ok(child_dag) => match db::create_run_triggered(&pool, &child_dag, &spec_yaml, &trigger).await {
+                                Ok(run_id) => {
+                                    metrics.inc_runs_created();
+                                    metrics.inc_dataset_fires();
+                                    fired += 1;
+                                    if let Err(e) =
+                                        db::stamp_dataset_trigger_fired(&pool, &fire.workflow_name, &run_id)
+                                            .await
+                                    {
+                                        tracing::warn!(workflow = %fire.workflow_name, error = %e, "dataset trigger stamp failed");
+                                    }
+                                    info!(
+                                        workflow = %fire.workflow_name, %run_id, dataset = %fire.trigger_uri,
+                                        "dataset trigger fired run"
+                                    );
                                 }
                                 Err(e)
                                     if dagron_core::models::is_capacity_refusal(&e) =>
                                 {
-                                    // Child refused on capacity — its concurrency
-                                    // cap, or the datastore's free-disk floor —
-                                    // not on fault: release the task back to ready
-                                    // and retry on a later tick.
-                                    db::release_subworkflow_task(&pool, &task.id, fence).await?;
-                                    info!(task = %task.name, workflow = %child_name, reason = %e, "child workflow refused admission (capacity) — will retry");
+                                    // Capacity, not fault (the workflow's cap or the
+                                    // datastore's free-disk floor): roll the cursors
+                                    // back quietly and let a later sweep retry.
+                                    db::unclaim_dataset_trigger(&pool, &fire.workflow_name, &fire.advanced)
+                                        .await?;
+                                    info!(workflow = %fire.workflow_name, reason = %e, "dataset fire refused admission (capacity) — will retry");
                                 }
                                 Err(e) => {
-                                    if db::mark_task_failed(&pool, &task.id, &worker_id, fence, Some(format!("failed to start child workflow '{child_name}': {e}"))).await? {
-                                        task_finished(&metrics, &seams, &task.id, false).await;
-                                    }
+                                    db::unclaim_dataset_trigger(&pool, &fire.workflow_name, &fire.advanced)
+                                        .await?;
+                                    tracing::warn!(workflow = %fire.workflow_name, error = %e, "dataset fire create_run failed — will retry");
                                 }
                             },
-                        },
-                    }
-                    continue;
-                }
-
-                // A message to an agent (`type: agent`): appended to the agent's
-                // conversation and this task parked on it, in one transaction,
-                // until the agent's handler answers that turn; no worker is
-                // dispatched. Its answer resolves the task where the worker's
-                // completion is written (`dagron_core::agent`).
-                let agent_call = carried_spec.as_deref().filter(|s| s.is_agent()).and_then(|s| s.agent.clone());
-                if let Some(call) = &agent_call {
-                    let fence = task.version.saturating_add(1);
-                    if let Some(why) = agent_refusal() {
-                        if db::mark_task_failed(&pool, &task.id, &worker_id, fence, Some(why.into())).await? {
-                            task_finished(&metrics, &seams, &task.id, false).await;
-                        }
-                        continue;
-                    }
-                    let sending = dagron_core::agent::AgentTask {
-                        id: &task.id,
-                        run_id: &task.run_id,
-                        name: &task.name,
-                        fence,
-                        attempt: task.attempt,
-                    };
-                    let failed = match db::dispatch_agent_task(&pool, &sending, call).await {
-                        Ok(dagron_core::agent::AgentDispatch::Parked { conversation_id, seq }) => {
-                            // An answer found here resolved it already, and
-                            // queued its end: the `finishes` sweep counts it.
-                            info!(task = %task.name, task_id = %task.id, agent = %call.name, %conversation_id, seq, "message sent to an agent — parked until it answers");
-                            None
-                        }
-                        Ok(dagron_core::agent::AgentDispatch::Closed { conversation_id }) => Some(format!(
-                            "conversation {conversation_id} of agent {} is closed: it takes no message",
-                            call.name
-                        )),
-                        Ok(dagron_core::agent::AgentDispatch::NotParked) => {
-                            // Asked to stop after its claim, or the claim taken
-                            // back: nothing was sent, and the claim is settled
-                            // here, as a sub-workflow trigger's is.
-                            if db::settle_stopped_task(&pool, &task.id, &worker_id, fence).await? {
-                                newly_terminal = true;
+                            Err(e) => {
+                                tracing::warn!(workflow = %fire.workflow_name, error = %e, "dataset-triggered workflow no longer parses — fire skipped");
                             }
-                            None
-                        }
-                        Err(e) if e.downcast_ref::<dagron_core::conversation::Invalid>().is_some() => {
-                            Some(format!("the message to agent {} is refused: {e}", call.name))
-                        }
-                        Err(e) => return Err(e),
-                    };
-                    if let Some(why) = failed {
-                        tracing::error!(task = %task.name, task_id = %task.id, %why, "type: agent could not be sent — failing task");
-                        if db::mark_task_failed(&pool, &task.id, &worker_id, fence, Some(why)).await? {
-                            task_finished(&metrics, &seams, &task.id, false).await;
                         }
                     }
-                    continue;
+                    metrics.sweep_ran(Sweep::DatasetTriggers, pass.elapsed(), fired);
                 }
+            }
 
-                // Which stores a task may read its secrets from is asked of
-                // the run's own record: its environment's policy, and for the
-                // engine's own store, its trust class. A task may name an
-                // environment of its own for its secrets.
-                //
-                // Asked here, before a cached output could stand in for the
-                // task: what an earlier run printed with a secret is not
-                // handed to a run that may not read that secret. And asked
-                // of a task whose only secrets are a deferred job's headers,
-                // which the sweep that polls it resolves, where a refusal
-                // could only be tried again.
-                let task_environment: Option<String> =
-                    carried_spec.as_deref().and_then(|s| s.environment.clone());
-                // Its services' secrets are its own here too: a task whose only
-                // secret is a service's is asked before a cached output stands
-                // in for it, as any other is.
-                let names_a_secret = ctx.env.iter().any(|e| e.value_from.is_some())
-                    || ctx
-                        .services
-                        .iter()
-                        .any(|s| s.env.iter().any(|e| e.value_from.is_some()))
-                    || carried_spec
+            // ── Step 2: unblock tasks whose deps just completed ─────────────────
+            db::advance_ready_tasks(&pool).await?;
+
+            // ── Step 3: claim and dispatch ──────────────────────────────────────
+            // Oversized-gang alarm: a gang bigger than this scheduler's whole pool
+            // can never be claimed HERE and would sit ready silently if no larger
+            // peer exists. Warn loudly, once per gang, on a slow cadence (a peer
+            // with a bigger pool may still claim it, so this warns rather than
+            // fails — but it must never be silent). Off where gangs are.
+            if sweeps_due.runs(Sweep::Gangs) {
+                let pass = std::time::Instant::now();
+                let mut oversized = 0;
+                match db::oversized_ready_gangs(&pool, workers.size() as i64).await {
+                    Ok(gangs) => {
+                        oversized = gangs.len();
+                        for (gang_id, size) in gangs {
+                            if warned_oversized_gangs.insert(gang_id.clone()) {
+                                tracing::warn!(
+                                    %gang_id,
+                                    gang_size = size,
+                                    pool_size = workers.size(),
+                                    "gang needs more slots than this scheduler's whole worker pool — it cannot be claimed here; raise WORKER_COUNT, lower gang.size, or run a larger scheduler"
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => tracing::warn!(error = %e, "oversized-gang check failed"),
+                }
+                metrics.sweep_ran(Sweep::Gangs, pass.elapsed(), oversized);
+            }
+
+            // Pressure file present ⇒ capacity 0: nothing new is claimed, runs
+            // stay queued in the datastore, in-flight tasks finish, and the
+            // sweeps above keep running (recovery is never gated). A one-shot run
+            // cannot drain while paused, so the process stays resident until the
+            // file is removed — which is the point of a maintenance hold.
+            let claims_paused = pressure_gate.poll();
+            metrics.set_claims_paused(claims_paused);
+            let mut capacity = if claims_paused || shutting_down.is_some() {
+                0
+            } else {
+                workers.size().saturating_sub(in_flight)
+            };
+
+            // ── Step 3 (teardowns): stopping tasks nobody is watching ───────────
+            // A task that was asked to stop, and whose lease has lapsed: the
+            // worker that held it died, or could not see its teardown through.
+            // It is claimed anew, so that everything it left is an earlier
+            // claim's, and dispatched for a teardown alone. Its result settles
+            // it (step 4), or it is looked for again. Ahead of new work: a run
+            // waits on these to end, and a concurrency key on that.
+            //
+            // Not a task this engine still has an execution out for: its worker is
+            // watching the work, whether or not it renews a lease, and will say.
+            // No room for one (a pressure file, or every worker busy): the window
+            // ran all the same, and took nothing.
+            if sweeps_due.runs(Sweep::Teardowns) && capacity == 0 {
+                metrics.sweep_ran(Sweep::Teardowns, std::time::Duration::ZERO, 0);
+            }
+            if sweeps_due.runs(Sweep::Teardowns) && capacity > 0 {
+                let pass = std::time::Instant::now();
+                let mine: Vec<String> = held.keys().cloned().collect();
+                // When these leases were granted, at the latest: taken before
+                // the claim is sent, since the claim stamps their expiry from a
+                // clock read before it is sent too. A fencing worker counts from
+                // here (dagron_executor::fence).
+                let lease_from = tokio::time::Instant::now();
+                let teardowns =
+                    db::claim_teardowns(&pool, &worker_id, capacity as i64, &runner_classes, &mine)
+                        .await?;
+                let rows = teardowns.len();
+                for task in teardowns {
+                    let fence = task.version.saturating_add(1);
+                    let mut ctx = ExecContext::new(Vec::new(), None, None);
+                    // The grace its steps were promised is in the task's own env.
+                    ctx.env = task
+                        .input
                         .as_deref()
-                        .and_then(|s| s.defer.as_ref())
-                        .and_then(|d| d.http.as_ref())
-                        .is_some_and(|h| h.headers.iter().any(|e| e.value_from.is_some()));
-                if names_a_secret {
-                    if let Err(e) = environments::admit_secrets(
+                        .and_then(|json| serde_json::from_str::<dag::TaskSpec>(json).ok())
+                        .map(|spec| {
+                            spec.env
+                                .into_iter()
+                                .filter(|e| e.name == executor::ENV_STEP_GRACE)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    ctx.identity = Some(executor::TaskIdentity {
+                        task_id: task.id.clone(),
+                        run_id: task.run_id.clone(),
+                        attempt: task.attempt,
+                        fence,
+                        installation: installation.clone(),
+                    });
+                    info!(
+                        task = %task.name, task_id = %task.id, fence,
+                        "a stopping task has nobody watching its work: looking for what it left"
+                    );
+                    workers.dispatch(DispatchPayload {
+                        task_id: task.id.clone(),
+                        worker_id: worker_id.clone(),
+                        ctx,
+                        spec: None,
+                        attempt: task.attempt,
+                        max_attempts: 1,
+                        retry_delay_secs: 0,
+                        retry_max_delay_secs: None,
+                        retry_on_timeout: false,
+                        fence,
+                        lease_from: Some(lease_from),
+                        teardown: true,
+                        result_tx: tx.clone(),
+                        log_tx: None,
+                    })?;
+                    in_flight += 1;
+                    capacity = capacity.saturating_sub(1);
+                }
+                metrics.sweep_ran(Sweep::Teardowns, pass.elapsed(), rows);
+            }
+
+            if capacity > 0 {
+                // When these leases were granted, at the latest (as for the
+                // teardowns above): before either claim is sent.
+                let lease_from = tokio::time::Instant::now();
+                // Both claim paths take the same `pool_caps` (#21) and order by
+                // priority (#25), so gang co-scheduling never bypasses either.
+                let claimed = if gangs_on {
+                    // Gangs first (all-or-nothing, and only into a pool that can seat
+                    // the whole gang), then fill leftover capacity with ordinary
+                    // tasks — never claiming a gang member solo.
+                    let mut claimed = db::claim_ready_gang(
                         &pool,
-                        &task.run_id,
-                        task_environment.as_deref(),
+                        &worker_id,
+                        capacity as i64,
+                        &runner_classes,
+                        &pool_caps,
                     )
-                    .await
-                    {
-                        tracing::error!(task = %task.name, task_id = %task.id, error = %e, "the task may not have its secrets — marking task failed");
-                        if db::mark_task_failed(
-                            &pool,
-                            &task.id,
-                            &worker_id,
-                            task.version.saturating_add(1),
-                            Some(format!("secret resolution failed: {e}")),
-                        )
-                        .await?
+                    .await?;
+                    let remaining = capacity as i64 - claimed.len() as i64;
+                    if remaining > 0 {
+                        claimed.extend(
+                            db::claim_ready_classes_nongang(
+                                &pool,
+                                &worker_id,
+                                remaining,
+                                &runner_classes,
+                                &pool_caps,
+                            )
+                            .await?,
+                        );
+                    }
+                    claimed
+                } else {
+                    db::claim_ready_classes(
+                        &pool,
+                        &worker_id,
+                        capacity as i64,
+                        &runner_classes,
+                        &pool_caps,
+                    )
+                    .await?
+                };
+                if !claimed.is_empty() {
+                    metrics.observe_claim_batch(claimed.len());
+                }
+                // The class of each run that has a task among these, read once,
+                // and the size of each that is not trusted.
+                let mut run_classes = std::collections::HashMap::new();
+                let mut run_sizes = std::collections::HashMap::new();
+                // The isolation floor of the agent whose conversation started each
+                // run dispatched this tick (`dagron_core::agent`), asked once a run;
+                // and whether any agent has one, asked once a tick, so that an
+                // installation with none pays one read.
+                let mut agent_floors = AgentFloors::default();
+                for task in claimed {
+                    // What the run this task is of is held to: its class is its
+                    // record's, written with the run.
+                    let class = run_class(&pool, &mut run_classes, &task.run_id).await?;
+                    // The first of a run's tasks this engine dispatches starts
+                    // the fetch of all the run's images; a run that
+                    // is not trusted is not fetched for with the engine's
+                    // credentials.
+                    if executor.prefetches() && !dagron_core::confine::confined(&class) {
+                        prefetch_run(&executor, &pool, &task.run_id);
+                    }
+                    // Why this task is refused where its agent's floor, as
+                    // stored, cannot be read: at the enforceability check below.
+                    let mut agent_floor_unread: Option<String> = None;
+                    let (mut ctx, max_attempts, retry_delay_secs, retry_max_delay_secs, retry_on_timeout, cache, sub_workflow, wait, gang_member, produces, carried_spec) = match &task.input {
+                        Some(json) => match serde_json::from_str::<dag::TaskSpec>(json) {
+                            Ok(mut spec) => {
+                                // A task of a run that is not trusted is confined
+                                // (`dagron_core::confine`). An engine with no floor
+                                // for such runs runs none of their tasks. One that
+                                // has refuses what such a run may not use, as the
+                                // run's making did, and takes from the task what
+                                // it is not given. Asked here of the task as it is
+                                // stored, so that it holds however the run, or
+                                // this task's row, came to be.
+                                let what_is_refused = dagron_core::confine::task_refusal(&spec, &class);
+                                let confinement = if dagron_core::confine::confined(&class) {
+                                    let refused = match &confining {
+                                        None => Some(dagron_core::confine::not_run_here(&class)),
+                                        Some(held) => match what_is_refused {
+                                            Some((what, why)) => Some(
+                                                dagron_core::confine::ConfinedRefused {
+                                                    class: class.clone(),
+                                                    what,
+                                                    why,
+                                                }
+                                                .to_string(),
+                                            ),
+                                            // An image that is none of those the
+                                            // operator listed for such runs, the
+                                            // task's or a service's of it. More
+                                            // services than such a task may have.
+                                            // And a run with more tasks than such
+                                            // a run may have has none of them run.
+                                            // Such a run does not grow after it is
+                                            // made (what would grow it is refused
+                                            // above), so each of its tasks is
+                                            // asked the same number.
+                                            None => match dagron_core::confine::image_refusal(
+                                                &class,
+                                                &held.images,
+                                                &spec,
+                                            )
+                                            .or_else(|| held.limits.too_many_services(&class, &spec))
+                                            {
+                                                Some(why) => Some(why),
+                                                None => {
+                                                    let tasks =
+                                                        run_size(&pool, &mut run_sizes, &task.run_id)
+                                                            .await?;
+                                                    held.limits.too_many(&class, tasks)
+                                                }
+                                            },
+                                        },
+                                    };
+                                    if let Some(reason) = refused {
+                                        tracing::error!(
+                                            task = %task.name, task_id = %task.id, %class, %reason,
+                                            "a task of a run that is not trusted is refused — marking task failed"
+                                        );
+                                        if db::mark_task_failed(
+                                            &pool,
+                                            &task.id,
+                                            &worker_id,
+                                            task.version.saturating_add(1),
+                                            Some(reason),
+                                        )
+                                        .await?
+                                        {
+                                            task_finished(&metrics, &seams, &task.id, false).await;
+                                        }
+                                        continue;
+                                    }
+                                    dagron_core::confine::withhold(&mut spec);
+                                    confining.as_ref().map(|held| {
+                                        // Its timeout and its attempts are the
+                                        // lesser of its own and the operator's.
+                                        held.limits.spend(&mut spec);
+                                        executor::Confinement {
+                                            memory_bytes: held.limits.memory_bytes,
+                                            pids: held.limits.pids,
+                                            nano_cpus: held.limits.nano_cpus,
+                                        }
+                                    })
+                                } else {
+                                    None
+                                };
+                                // Carried through dispatch and echoed back in the
+                                // TaskResult (B-4), so the result path never
+                                // re-reads and re-parses this row's input JSON.
+                                let carried_spec = Box::new(spec.clone());
+                                // Sub-workflow trigger target (#23) and wait-sensor
+                                // config (#27), captured before `spec`'s fields are
+                                // moved into the exec context below.
+                                // The trigger's target *and* its arguments: the
+                                // arguments are the child run's parameters, so they
+                                // travel together or the child is created without
+                                // them and every conversation looks the same.
+                                let sub_workflow = if spec.task_type.as_deref() == Some("workflow") {
+                                    spec.workflow.clone().map(|w| (w, spec.arguments.clone()))
+                                } else {
+                                    None
+                                };
+                                let wait = if spec.task_type.as_deref() == Some("wait") {
+                                    spec.wait.clone()
+                                } else {
+                                    None
+                                };
+                                // Start with the declared env, then append any top-level
+                                // string keys from `input` so parameterized reruns
+                                // (deep-merged `params`) visibly change task behavior
+                                // without requiring the workflow author to thread each
+                                // param through an explicit `env:` entry.
+                                // One binding for both feature worlds now: the open
+                                // build also appends here (the `defer:` identity
+                                // pair below), so the split that existed only to
+                                // keep the non-enterprise build free of an unused
+                                // `mut` no longer buys anything.
+                                let mut env = spec.env;
+                                // The task's Docker daemon is a service of it,
+                                // named as the variable says, unless the task
+                                // set the variable itself. Refused below where
+                                // this engine starts none. Its first: the
+                                // network the task and its other services share
+                                // is the first service's, and a daemon on a
+                                // runtime of its own (Sysbox) can make its
+                                // network's devices only in a network it owns.
+                                let mut services = spec.services;
+                                if spec.docker_daemon {
+                                    use dagron_core::docker_daemon::{
+                                        service, DEFAULT_IMAGE, ENV_HOST, HOST,
+                                    };
+                                    let image = docker_daemon.as_deref().unwrap_or(DEFAULT_IMAGE);
+                                    services.insert(0, service(image));
+                                    if !env.iter().any(|e| e.name == ENV_HOST) {
+                                        env.push(dagron_core::dag::EnvVar {
+                                            name: ENV_HOST.to_string(),
+                                            value: HOST.to_string(),
+                                            value_from: None,
+                                        });
+                                    }
+                                }
+                                // Behind the `enterprise` feature: merge top-level string keys
+                                // from `input` as env vars so parameterized reruns
+                                // (params deep-merge) visibly change
+                                // task behavior without threading each param through an explicit
+                                // `env:` entry. `spec.env` is authoritative: skip any key whose
+                                // uppercased form already appears there, and reject names with
+                                // characters outside [A-Z0-9_] to prevent injection of reserved
+                                // names (PATH, HOME, etc.).
+                                #[cfg(feature = "enterprise")]
+                                if let Some(serde_json::Value::Object(map)) = &spec.input {
+                                    let declared: std::collections::HashSet<String> =
+                                        env.iter().map(|e| e.name.clone()).collect();
+                                    for (k, v) in map {
+                                        if let Some(s) = v.as_str() {
+                                            let name = k.to_uppercase();
+                                            if declared.contains(&name)
+                                                || !name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
+                                            {
+                                                continue;
+                                            }
+                                            env.push(dag::EnvVar { name, value: s.to_string(), value_from: None });
+                                        }
+                                    }
+                                }
+                                // A deferred submit needs a name for its remote
+                                // job that is the SAME on a post-crash resubmit and
+                                // DIFFERENT on a deliberate retry. These two are
+                                // that name: `dagron-<task_id>-<epoch>`.
+                                //
+                                // `task_runs.id` is stable across lease recovery, so
+                                // a resubmit after a crash reuses the name, the
+                                // remote system answers AlreadyExists, and the step
+                                // adopts the running job rather than starting a
+                                // second one. `attempt` is deliberately not used —
+                                // it increments on every claim *including* recovery,
+                                // so a name built from it changes at exactly the
+                                // moment adoption is needed.
+                                //
+                                // Pushed here, while the spec is still in scope and
+                                // before `resolve_secrets`, for the same ordering
+                                // reason the resume pointers are: substituting after
+                                // secret resolution would make any secret whose
+                                // plaintext contains `{{ … }}` a template-injection
+                                // surface.
+                                if spec.defer.is_some() {
+                                    env.push(dag::EnvVar {
+                                        name: "DAGRON_TASK_ID".to_string(),
+                                        value: task.id.clone(),
+                                        value_from: None,
+                                    });
+                                    env.push(dag::EnvVar {
+                                        name: "DAGRON_EXTERNAL_EPOCH".to_string(),
+                                        value: task.external_epoch.to_string(),
+                                        value_from: None,
+                                    });
+                                }
+                                // Raise the task's declared envelope to the
+                                // operator's floor, then refuse it outright if this
+                                // executor cannot deliver what it now says. Both
+                                // steps happen here, at dispatch, because this is
+                                // the last point that sees the task *and* knows
+                                // which executor will run it — and because a task
+                                // that runs believing it is sandboxed when it is
+                                // not is the one outcome this must never produce.
+                                //
+                                // A task of a run that is not trusted is raised to
+                                // the floor for such runs as well, over the first.
+                                let class_floor =
+                                    confinement.and(confining.as_ref()).map(|held| &held.floor);
+                                // An agent's conversation started the run: its floor
+                                // raises the task as well, after the operator's.
+                                let agent_floor = match agent_floors.of(&pool, &task.run_id).await? {
+                                    Some(Ok(floor)) => Some(floor),
+                                    Some(Err(why)) => {
+                                        agent_floor_unread = Some(why);
+                                        None
+                                    }
+                                    None => None,
+                                };
+                                let isolation = match (&spec.isolation, &isolation_floor, class_floor, &agent_floor) {
+                                    (None, None, None, None) => None,
+                                    (declared, floor, class_floor, agent_floor) => {
+                                        let declared = declared.clone().unwrap_or_default();
+                                        let (effective, mut tightened) = match floor {
+                                            Some(f) => declared.apply_floor(f),
+                                            None => (declared, Vec::new()),
+                                        };
+                                        let effective = match class_floor {
+                                            Some(f) => {
+                                                let (effective, more) = effective.apply_floor(f);
+                                                tightened.extend(more);
+                                                effective
+                                            }
+                                            None => effective,
+                                        };
+                                        let effective = match agent_floor {
+                                            Some(f) => {
+                                                let (effective, more) = effective.apply_floor(f);
+                                                tightened.extend(more);
+                                                effective
+                                            }
+                                            None => effective,
+                                        };
+                                        let overridden: Vec<String> = tightened
+                                            .iter()
+                                            .filter(|t| t.requested != "unset")
+                                            .map(|t| t.to_string())
+                                            .collect();
+                                        if !overridden.is_empty() {
+                                            tracing::warn!(
+                                                task = %task.name,
+                                                tightened = %overridden.join("; "),
+                                                "isolation floor overrode what this task asked for"
+                                            );
+                                        }
+                                        // Enforceability is checked after this
+                                        // match, where a single task can be failed
+                                        // without taking the loop with it.
+                                        if effective.is_empty() { None } else { Some(effective) }
+                                    }
+                                };
+                                (
+                                    ExecContext {
+                                        command: spec.command,
+                                        timeout_secs: spec.timeout_secs,
+                                        docker_image: spec.docker_image,
+                                        image_pull_policy: spec.image_pull_policy,
+                                        env,
+                                        resources: spec.resources,
+                                        service_account: spec.service_account,
+                                        isolation,
+                                        workspace: spec.workspace,
+                                        services,
+                                        privileged: spec.privileged,
+                                        // Wired per-attempt by the worker from `log_tx`.
+                                        log_sink: None,
+                                        // Stamped below, once, for every arm.
+                                        identity: None,
+                                        // Minted per attempt by the worker, from
+                                        // DAGRON_CHECKOUT_TOKEN_URL.
+                                        checkout_credential: None,
+                                        checkout_patch: None,
+                                        action_credentials: Vec::new(),
+                                        // Likewise, and given to the task.
+                                        forge_token: spec.forge_token,
+                                        // What a backend withholds from a task of
+                                        // a run that is not trusted, and holds it
+                                        // to.
+                                        confinement,
+                                        stop: dagron_executor::executor::Stop::default(),
+                                        // Found below, where the task names an
+                                        // action class's account.
+                                        action_intent: None,
+                                    },
+                                    spec.max_attempts,
+                                    spec.retry_delay_secs,
+                                    spec.retry_max_delay_secs,
+                                    spec.retry_on_timeout.unwrap_or(true),
+                                    spec.cache,
+                                    sub_workflow,
+                                    wait,
+                                    // Carried out of the parse so the gang rendezvous
+                                    // env below needs no second deserialization.
+                                    spec.gang_member,
+                                    // Carried so a cache hit can record the same
+                                    // dataset updates a normal success would.
+                                    spec.produces,
+                                    Some(carried_spec),
+                                )
+                            }
+                            Err(e) => {
+                                // Poison row: a persisted spec this build can't parse.
+                                // Failing the whole loop here would crash-loop the
+                                // daemon every time the lease is recovered, so fail
+                                // just this task terminally and carry on.
+                                tracing::error!(
+                                    task = %task.name, task_id = %task.id, error = %e,
+                                    "unparseable task spec — marking task failed"
+                                );
+                                if db::mark_task_failed(
+                                    &pool,
+                                    &task.id,
+                                    &worker_id,
+                                    task.version.saturating_add(1),
+                                    Some(format!("unparseable task spec: {e}")),
+                                )
+                                .await?
+                                {
+                                    task_finished(&metrics, &seams, &task.id, false).await;
+                                }
+                                continue;
+                            }
+                        },
+                        None => (ExecContext::new(vec!["true".to_string()], None, None), 1, 0, None, true, None, None, None, None, Vec::new(), None),
+                    };
+
+                    // Stamp who this execution belongs to, for every arm above.
+                    //
+                    // A backend that creates a remote workload labels it with this,
+                    // which is what lets a workload be found by something other than
+                    // the process that created it. Without it, `KubeExecutor` and
+                    // `DockerExecutor` named their pod/container after a random UUID
+                    // held only on the creating task's stack — so a lease expiry
+                    // started a SECOND one while the first still ran, and a
+                    // scheduler crash orphaned the first beyond any possibility of
+                    // cleanup. The fence is the discriminator: this claim's
+                    // version, which every claim raises and nothing sets back, a
+                    // rerun and a clear included. A workload carrying a lower one
+                    // for this task id is a predecessor. The attempt is carried
+                    // too, for a reader and for workloads made before the fence
+                    // was: a rerun resets it, so it cannot order claims alone.
+                    ctx.identity = Some(dagron_executor::executor::TaskIdentity {
+                        task_id: task.id.clone(),
+                        run_id: task.run_id.clone(),
+                        attempt: task.attempt,
+                        // As the dispatch below has it: the version the claim made.
+                        fence: task.version.saturating_add(1),
+                        // Stamped even when the sweep is off, so arming it later
+                        // finds the workloads already running rather than only
+                        // those dispatched after the restart.
+                        installation: installation.clone(),
+                    });
+
+                    // A floor its agent was given that cannot be read is refused
+                    // as one that cannot be delivered: never run without it.
+                    if let Some(why) = agent_floor_unread.take() {
+                        tracing::error!(
+                            task = %task.name, task_id = %task.id, error = %why,
+                            "the agent's isolation floor cannot be read — marking task failed"
+                        );
+                        if db::mark_task_failed(&pool, &task.id, &worker_id, task.version.saturating_add(1), Some(why))
+                            .await?
                         {
                             task_finished(&metrics, &seams, &task.id, false).await;
                         }
                         continue;
                     }
-                }
 
-                // Memoization (#22): a cache hit resolves the task from a prior
-                // run's output with no worker, secrets, or artifacts — then the
-                // dependents advance exactly as for a normal success.
-                if let Some(cache) = &cache {
-                    let wf_name =
-                        db::workflow_name_for_run(&pool, &task.run_id).await?.unwrap_or_default();
-                    if let Some(cached) = db::memo_lookup(
-                        &pool,
-                        &wf_name,
-                        &task.name,
-                        &cache.key,
-                        cache.max_age_secs,
-                    )
-                    .await?
-                    {
-                        info!(task = %task.name, task_id = %task.id, key = %cache.key, "cache hit — reusing memoized output");
-                        metrics.inc_cache_hits();
-                        // `_cached` stamps `cache_hit` on the row: a hit is
-                        // otherwise a normal `succeeded` with a reused output,
-                        // and the log line + counter above are not attached to
-                        // the run anyone is looking at.
-                        let marked = db::mark_task_succeeded_cached(
-                            &pool,
-                            &task.id,
-                            &worker_id,
-                            task.version.saturating_add(1),
-                            Some(cached),
-                        )
-                        .await?;
-                        // A cache hit is a success, so it records the task's
-                        // `produces:` datasets exactly as a real execution would —
-                        // otherwise a downstream sensor or `on_datasets:` consumer
-                        // would park forever whenever the producer hits its cache.
-                        if marked {
-                            // A cache hit is a real success: it advances
-                            // dependents and records `produces:`, so it spends
-                            // quota exactly as an execution would.
-                            task_finished(&metrics, &seams, &task.id, true).await;
-                            newly_terminal = true;
-                            record_produces(
+                    // A task that names an action class's account runs only in a
+                    // run an action intent made (its plan or its apply run), as
+                    // its provenance mark says; the executor is told that a mark was found.
+                    // Anything else is a failure of this task alone. A mark that
+                    // could not be read (the datastore's error) is neither: the
+                    // task is handed back to run later, and the loop goes on, as
+                    // `?` here would end `run` with this tick's tasks claimed.
+                    let checked =
+                        action_account_intent(&pool, &task.run_id, ctx.service_account.as_deref()).await;
+                    let checked = match checked {
+                        Ok(checked) => {
+                            mark_hand_backs.read(&task.id);
+                            checked
+                        }
+                        Err(e) => {
+                            // A read that fails every time (a schema a
+                            // mixed rollout has not finished, a bad row)
+                            // is not handed back for ever: past the bound,
+                            // the task fails, saying why.
+                            if mark_hand_backs.failed(&task.id) {
+                                let why = format!(
+                                    "the run's action-intent mark could not be read {MARK_HAND_BACKS_MAX} times running ({e:#}): failed rather than handed back again"
+                                );
+                                tracing::error!(task = %task.name, task_id = %task.id, error = %why, "an action account's task is failed: its mark cannot be read");
+                                match db::mark_task_failed(
+                                    &pool,
+                                    &task.id,
+                                    &worker_id,
+                                    task.version.saturating_add(1),
+                                    Some(why),
+                                )
+                                .await
+                                {
+                                    Ok(true) => task_finished(&metrics, &seams, &task.id, false).await,
+                                    Ok(false) => {}
+                                    Err(e) => {
+                                        tracing::warn!(task_id = %task.id, error = %format!("{e:#}"), "an action account's task could not be failed: lease recovery will");
+                                    }
+                                }
+                                continue;
+                            }
+                            let why = format!(
+                                "the run's action-intent mark could not be read ({e:#}): handed back to run again"
+                            );
+                            tracing::warn!(task = %task.name, task_id = %task.id, error = %why, "an action account's task is handed back");
+                            // Its claim's attempt given back, and none
+                            // recorded: a datastore blip says nothing of the
+                            // task, and must not wear down its `max_attempts`.
+                            let back = db::hand_back_unstarted(
                                 &pool,
-                                &metrics,
-                                &wf_name,
                                 &task.id,
-                                &task.name,
-                                &produces,
+                                &worker_id,
+                                task.version.saturating_add(1),
+                                &dag::delayed_retry_at(ACTION_MARK_RETRY_SECS),
                             )
                             .await;
+                            if let Err(e) = back {
+                                // Its lease runs out, and lease recovery hands
+                                // it back instead.
+                                tracing::warn!(task_id = %task.id, error = %format!("{e:#}"), "an action account's task could not be handed back: lease recovery will");
+                            }
+                            continue;
+                        }
+                    };
+                    match checked {
+                        Ok(intent) => ctx.action_intent = intent,
+                        Err(why) => {
+                            tracing::error!(
+                                task = %task.name, task_id = %task.id, error = %why,
+                                "a task names an action class's account outside an intent's run — marking task failed"
+                            );
+                            // As the hand-back above: a datastore error here
+                            // ends neither `run` nor this tick; the claim's
+                            // lease runs out and lease recovery takes the task.
+                            match db::mark_task_failed(
+                                &pool,
+                                &task.id,
+                                &worker_id,
+                                task.version.saturating_add(1),
+                                Some(why),
+                            )
+                            .await
+                            {
+                                Ok(true) => task_finished(&metrics, &seams, &task.id, false).await,
+                                Ok(false) => {}
+                                Err(e) => {
+                                    tracing::warn!(task_id = %task.id, error = %format!("{e:#}"), "an action account's task could not be failed: lease recovery will");
+                                }
+                            }
+                            continue;
+                        }
+                    }
+
+                    // Refuse a trust envelope this executor cannot deliver — as a
+                    // terminal failure of THIS task, never of the loop. Same
+                    // reasoning as the unparseable-spec arm above, with a sharper
+                    // edge: in a multi-tenant engine, propagating here would let any
+                    // tenant halt a scheduler running everyone else's work by
+                    // submitting one workflow that asks for gVisor on a plain
+                    // Docker runner.
+                    if let (Some(iso), Some(kind)) = (&ctx.isolation, &executor_isolation) {
+                        if let Err(e) = iso.require_enforceable_by(kind) {
+                            tracing::error!(
+                                task = %task.name, task_id = %task.id, error = %e,
+                                "declared isolation cannot be enforced — marking task failed"
+                            );
+                            if db::mark_task_failed(
+                                &pool,
+                                &task.id,
+                                &worker_id,
+                                task.version.saturating_add(1),
+                                Some(e.to_string()),
+                            )
+                            .await?
+                            {
+                                task_finished(&metrics, &seams, &task.id, false).await;
+                            }
+                            continue;
+                        }
+                    }
+
+                    // Refuse a task that asks for a Docker daemon where none is
+                    // run: an engine whose operator offers none, or whose
+                    // executor cannot run one. As a failure of this task alone,
+                    // for the reason below.
+                    if ctx.services.iter().any(|s| s.daemon) {
+                        if let Some(why) =
+                            dagron_core::docker_daemon::refusal(executor_kind, docker_daemon.as_deref())
+                        {
+                            tracing::error!(
+                                task = %task.name, task_id = %task.id, error = %why,
+                                "a task that asks for a Docker daemon cannot be run here — marking task failed"
+                            );
+                            if db::mark_task_failed(
+                                &pool,
+                                &task.id,
+                                &worker_id,
+                                task.version.saturating_add(1),
+                                Some(why),
+                            )
+                            .await?
+                            {
+                                task_finished(&metrics, &seams, &task.id, false).await;
+                            }
+                            continue;
+                        }
+                    }
+
+                    // Refuse a task that asks to be privileged where it is not
+                    // run: an engine whose operator does not allow one, or one it
+                    // would be held to what contradicts it. As a failure of this
+                    // task alone, for the reason below.
+                    if ctx.privileged {
+                        if let Some(why) = dagron_core::privileged::task_refusal(
+                            privileged_allowed,
+                            ctx.isolation.as_ref(),
+                        ) {
+                            tracing::error!(
+                                task = %task.name, task_id = %task.id, error = %why,
+                                "a task that asks to be privileged cannot be run here — marking task failed"
+                            );
+                            if db::mark_task_failed(
+                                &pool,
+                                &task.id,
+                                &worker_id,
+                                task.version.saturating_add(1),
+                                Some(why),
+                            )
+                            .await?
+                            {
+                                task_finished(&metrics, &seams, &task.id, false).await;
+                            }
+                            continue;
+                        }
+                    }
+
+                    // Refuse a task with services where there is nothing to run one
+                    // in: an engine whose tasks are its own processes. Here, as a
+                    // failure of this task alone, and not as an attempt of it, which
+                    // would fail the same each time it was tried.
+                    if executor_kind == dagron_core::isolation::ExecutorKind::Local {
+                        if let Some(why) = dagron_core::service::not_run_locally(&ctx.services) {
+                            tracing::error!(
+                                task = %task.name, task_id = %task.id, error = %why,
+                                "a task with services cannot be run here — marking task failed"
+                            );
+                            if db::mark_task_failed(
+                                &pool,
+                                &task.id,
+                                &worker_id,
+                                task.version.saturating_add(1),
+                                Some(why),
+                            )
+                            .await?
+                            {
+                                task_finished(&metrics, &seams, &task.id, false).await;
+                            }
+                            continue;
+                        }
+                    }
+
+                    // Deferrable wait sensor (#27): park this task with no worker held
+                    // and let a reconcile sweep resolve it. A `wait.url` HTTP sensor
+                    // (#27 follow-on) parks on the endpoint and the poll sweep GETs it;
+                    // a `wait.dataset` sensor parks on the lineage ledger's current
+                    // high-water mark and resolves on the next recorded update; a
+                    // time sensor parks on its resume deadline.
+                    if let Some(w) = &wait {
+                        let fence = task.version.saturating_add(1);
+                        let now = chrono::Utc::now();
+                        if let Some(ds) = &w.dataset {
+                            db::park_wait_dataset(&pool, &task.id, fence, ds.trim()).await?;
+                            info!(task = %task.name, task_id = %task.id, dataset = %ds.trim(), "dataset sensor deferred — parked with no worker until the dataset next updates");
+                            continue;
+                        }
+                        if let Some(url) = &w.url {
+                            // Park immediately due for its first poll on the next tick.
+                            db::park_wait_url(&pool, &task.id, fence, url.trim(), &now.to_rfc3339()).await?;
+                            info!(task = %task.name, task_id = %task.id, url = %url.trim(), "http wait sensor deferred — parked with no worker until the endpoint returns 2xx");
+                            continue;
+                        }
+                        // Spec validation normally rejects an unparseable deadline,
+                        // but a row persisted by a different build lands here — and
+                        // defaulting to "already elapsed" would silently succeed the
+                        // sensor and unblock the whole downstream DAG. Fail instead.
+                        let deadline: Result<chrono::DateTime<chrono::Utc>, String> =
+                            if let Some(dur) = &w.wait_for {
+                                dag::parse_duration_secs(dur)
+                                    .map(|secs| {
+                                        now + chrono::TimeDelta::seconds(secs.min(i64::MAX as u64) as i64)
+                                    })
+                                    .map_err(|e| format!("invalid wait.for '{dur}': {e}"))
+                            } else if let Some(until) = &w.until {
+                                chrono::DateTime::parse_from_rfc3339(until)
+                                    .map(|t| t.with_timezone(&chrono::Utc))
+                                    .map_err(|e| format!("invalid wait.until '{until}': {e}"))
+                            } else {
+                                Ok(now)
+                            };
+                        let wake_dt = match deadline {
+                            Ok(dt) => dt,
+                            Err(msg) => {
+                                tracing::error!(task = %task.name, task_id = %task.id, %msg, "unreadable wait deadline — failing task");
+                                if db::mark_task_failed(&pool, &task.id, &worker_id, fence, Some(msg))
+                                    .await?
+                                {
+                                    task_finished(&metrics, &seams, &task.id, false).await;
+                                }
+                                continue;
+                            }
+                        };
+                        if wake_dt <= now {
+                            // Already past: the sensor succeeds here and never parks,
+                            // so this is the one place it can be counted.
+                            if db::mark_task_succeeded(&pool, &task.id, &worker_id, fence, Some("wait elapsed".into())).await? {
+                                task_finished(&metrics, &seams, &task.id, true).await;
+                            }
+                        } else {
+                            db::park_wait(&pool, &task.id, fence, &wake_dt.to_rfc3339()).await?;
+                            info!(task = %task.name, task_id = %task.id, wake_at = %wake_dt.to_rfc3339(), "wait sensor deferred — parked with no worker until the deadline");
                         }
                         continue;
                     }
-                }
 
-                // Gang rendezvous env: members learn their gang, rank, and size
-                // (torchrun-style rendezvous wires MASTER_ADDR off rank 0 — on
-                // Kubernetes, a headless Service per gang_id). Not gated on
-                // `gangs_on`: the spec, the expansion into member rows, and this
-                // env are the open programming model — only the all-or-nothing
-                // *claimer* is feature-gated. A member row carries its rank however
-                // it was scheduled, so ranks must be readable in either build.
-                if let Some(member) = gang_member {
-                    for (name, value) in [
-                        ("DAGRON_GANG_ID", member.id),
-                        ("DAGRON_GANG_RANK", member.rank.to_string()),
-                        ("DAGRON_GANG_SIZE", member.size.to_string()),
-                    ] {
-                        ctx.env.push(dag::EnvVar {
-                            name: name.to_string(),
-                            value,
-                            value_from: None,
-                        });
-                    }
-                }
-
-                // Task identity env: lets a task talk about itself to the
-                // management API — report a checkpoint, tail a sibling's logs —
-                // without the workflow author threading ids through params.
-                // And the wall clock the executor will hold it to (its
-                // `timeout_secs`, the default, under any ceiling: what every
-                // executor enforces), so a step that makes one long call (a
-                // model, a tool) can end it in time to say which clock it ran
-                // out of, rather than be killed mid-call with nothing said.
-                for (name, value) in [
-                    ("DAGRON_RUN_ID", task.run_id.clone()),
-                    ("DAGRON_TASK", task.name.clone()),
-                    ("DAGRON_TASK_ID", task.id.clone()),
-                    (
-                        "DAGRON_TASK_TIMEOUT_SECS",
-                        dagron_executor::executor::effective_timeout_secs(ctx.timeout_secs).to_string(),
-                    ),
-                ] {
-                    ctx.env.push(dag::EnvVar {
-                        name: name.to_string(),
-                        value,
-                        value_from: None,
-                    });
-                }
-
-                // Artifact passing: give this task the run's shared artifact dir,
-                // plus a per-task checkpoint dir under it (the file-convention
-                // half of checkpoint-aware resume — see below).
-                let mut checkpoint_dir: Option<std::path::PathBuf> = None;
-                if let Some(store) = &artifact_store {
-                    match store.prepare_run_dir(&task.run_id).await {
-                        Ok(dir) => {
-                            let ck = std::path::Path::new(&dir)
-                                .join(".checkpoints")
-                                .join(&task.name);
-                            match tokio::fs::create_dir_all(&ck).await {
-                                Ok(()) => {
-                                    ctx.env.push(dag::EnvVar {
-                                        name: "DAGRON_CHECKPOINT_DIR".to_string(),
-                                        value: ck.to_string_lossy().into_owned(),
-                                        value_from: None,
-                                    });
-                                    checkpoint_dir = Some(ck);
-                                }
-                                Err(e) => {
-                                    tracing::warn!(error = %e, run = %task.run_id, "could not prepare checkpoint dir")
-                                }
-                            }
-                            ctx.env.push(dag::EnvVar {
-                                name: "DAGRON_ARTIFACTS".to_string(),
-                                value: dir,
-                                value_from: None,
-                            });
-                        }
-                        Err(e) => {
-                            tracing::warn!(error = %e, run = %task.run_id, "could not prepare artifact dir")
-                        }
-                    }
-                }
-
-                // Cloud artifact/checkpoint URLs: pure string composition (no
-                // I/O), matching the cloud store's sanitized layout so a task's
-                // uploads land where the artifact API reads them.
-                if let Some(url) = &artifact_url {
-                    let run_seg = dagron_artifact::sanitize_component(&task.run_id);
-                    let task_seg = dagron_artifact::sanitize_component(&task.name);
-                    for (name, value) in [
-                        ("DAGRON_ARTIFACTS_URL", format!("{url}/{run_seg}")),
-                        (
-                            "DAGRON_CHECKPOINT_URL",
-                            format!("{url}/{run_seg}/.checkpoints/{task_seg}"),
-                        ),
-                    ] {
-                        ctx.env.push(dag::EnvVar {
-                            name: name.to_string(),
-                            value,
-                            value_from: None,
-                        });
-                    }
-                }
-
-                // Path caches: what this task's `workspace.cache` reads
-                // and, for a trusted run, writes, as signed URLs. Whatever
-                // goes wrong here, the task runs, cold.
-                if let Some(ws) = ctx.workspace.as_ref().filter(|ws| !ws.cache.is_empty()) {
-                    match &path_caches {
-                        None => {
-                            if !warned_no_cache_store {
-                                warned_no_cache_store = true;
-                                tracing::warn!(
-                                    task = %task.name,
-                                    "a task has workspace.cache and this engine has no cache store (DAGRON_CACHE_URL): its tasks start cold"
-                                );
-                            }
-                        }
-                        Some(caches) => {
-                            let given = match db::run_trigger(&pool, &task.run_id).await {
-                                Ok(trigger) => {
-                                    caches
-                                        .offer(
-                                            &pool,
-                                            path_cache::Asked {
-                                                task_id: &task.id,
-                                                trigger: trigger.as_ref(),
-                                                trusted: !dagron_core::confine::confined(&class),
-                                                caches: &ws.cache,
-                                                timeout_secs: ctx.timeout_secs,
-                                            },
-                                        )
-                                        .await
-                                }
-                                Err(e) => Err(e),
-                            };
-                            match given {
-                                Ok(Some(value)) => ctx.env.push(dag::EnvVar {
-                                    name: path_cache::ENV.to_string(),
-                                    value,
-                                    value_from: None,
-                                }),
-                                Ok(None) => {}
-                                Err(e) => tracing::warn!(
-                                    task = %task.name, task_id = %task.id, error = %format!("{e:#}"),
-                                    "the task's caches were not offered: it starts cold"
-                                ),
-                            }
-                        }
-                    }
-                }
-
-                // The cache service: a task with a workspace, of a run
-                // with a repository, is told where it is and given a
-                // credential of its own for it.
-                #[cfg(feature = "ops")]
-                if let Some(svc) = actions_cache.as_ref().filter(|_| ctx.workspace.is_some()) {
-                    match db::run_trigger(&pool, &task.run_id).await {
-                        Ok(trigger) => {
-                            let base = ctx
-                                .env
-                                .iter()
-                                // dagron-ci writes it after the task's own
-                                // variables, and refuses one of a workflow's.
-                                .rev()
-                                .find(|v| {
-                                    v.name == actions_cache::RESTORE_FROM && v.value_from.is_none()
-                                })
-                                .map(|v| v.value.clone());
-                            let given = svc.offer(
-                                &task.id,
-                                &task.run_id,
-                                trigger.as_ref(),
-                                base.as_deref(),
-                                !dagron_core::confine::confined(&class),
-                                ctx.timeout_secs,
-                            );
-                            for (name, value) in given.into_iter().flatten() {
-                                ctx.env.retain(|v| v.name != name);
-                                ctx.env.push(dag::EnvVar {
-                                    name: name.to_string(),
-                                    value,
-                                    value_from: None,
-                                });
-                            }
-                        }
-                        Err(e) => tracing::warn!(
-                            task = %task.name, task_id = %task.id, error = %format!("{e:#}"),
-                            "the task was not given the cache service: its actions/cache misses"
-                        ),
-                    }
-                }
-
-                // An identity: a request credential for this attempt,
-                // with which the task asks dagron-api's issuer for tokens
-                // while it runs. A task of a run that is not trusted gets
-                // here only as an agent's (it was refused above otherwise),
-                // and holds one only where its environment's policy says so.
-                // A token names the task's environment, so a run that may not
-                // use that environment is refused one, as it would be the
-                // environment's secrets.
-                if let Some(identity) = carried_spec.as_deref().and_then(|s| s.identity.as_ref()) {
-                    let environment = carried_spec.as_deref().and_then(|s| s.environment.clone());
-                    let given = match &oidc_request_url {
-                        None => Err(
-                            "this engine gives no task an identity: DAGRON_OIDC_REQUEST_URL is unset".to_string(),
-                        ),
-                        Some(url) => {
-                            match environments::admit_secrets(&pool, &task.run_id, environment.as_deref()).await {
-                                Err(e) => Err(format!("its environment is not this run's to use: {e}")),
-                                Ok(_) => match dagron_core::secrets::admit_identity(&pool, environment.as_deref(), &class).await {
-                                    Err(e) => Err(format!("{e:#}")),
-                                    Ok(()) => dagron_core::oidc::request_credential(&pool, &task, identity, environment, ctx.timeout_secs)
-                                        .await
-                                        .map(|token| (url.clone(), token, identity.first_audience().to_string()))
-                                        .map_err(|e| format!("its request credential was not written: {e:#}")),
-                                },
-                            }
-                        }
-                    };
-                    match given {
-                        Ok((url, token, audience)) => {
-                            for (name, value) in [
-                                ("DAGRON_OIDC_REQUEST_URL", url),
-                                ("DAGRON_OIDC_REQUEST_TOKEN", token),
-                                ("DAGRON_OIDC_AUDIENCE", audience),
-                            ] {
-                                ctx.env.push(dag::EnvVar {
-                                    name: name.to_string(),
-                                    value,
-                                    value_from: None,
-                                });
-                            }
-                        }
-                        Err(why) => {
-                            tracing::error!(task = %task.name, task_id = %task.id, reason = %why, "the task asks for an identity it may not have — marking task failed");
-                            if db::mark_task_failed(
-                                &pool,
-                                &task.id,
-                                &worker_id,
-                                task.version.saturating_add(1),
-                                Some(format!("identity: {why}")),
-                            )
-                            .await?
-                            {
-                                task_finished(&metrics, &seams, &task.id, false).await;
-                            }
-                            continue;
-                        }
-                    }
-                }
-
-                // Its run's artifacts over dagron-api's API: a
-                // credential of this attempt's own, and where to send it.
-                if carried_spec.as_deref().is_some_and(|s| s.artifact_api) {
-                    let given = match &artifact_api_url {
-                        None => Err(
-                            "this engine gives no task the artifact API: DAGRON_ARTIFACT_API_URL is unset"
-                                .to_string(),
-                        ),
-                        Some(url) => dagron_core::artifact_api::credential(&pool, &task, ctx.timeout_secs)
+                    // Sub-workflow trigger (#23): submit the named registered workflow
+                    // as a child run and park this task until the child is terminal —
+                    // no worker is dispatched. The parent succeeds/fails with the child.
+                    if let Some((child_name, child_args)) = &sub_workflow {
+                        let fence = task.version.saturating_add(1);
+                        // Recursion guard: nothing stops a workflow from naming
+                        // itself (directly or through a cycle of workflows), and
+                        // each hop creates a real run whose parked parent holds a
+                        // row — so an unguarded self-reference is an unbounded run
+                        // factory, not a stack overflow that fails loudly. Depth is
+                        // read by walking `sub_run_id` up from this task's own run;
+                        // the walk stops at the cap, so the check costs at most
+                        // `SUBWORKFLOW_MAX_DEPTH` lookups on an indexed column.
+                        let depth = db::sub_workflow_depth(&pool, &task.run_id, subworkflow_max_depth)
                             .await
-                            .map(|token| (url.clone(), token))
-                            .map_err(|e| format!("its credential was not written: {e:#}")),
-                    };
-                    match given {
-                        Ok((url, token)) => {
-                            for (name, value) in [
-                                (dagron_core::artifact_api::ENV_API, url),
-                                (dagron_core::artifact_api::ENV_TOKEN, token),
-                            ] {
-                                ctx.env.retain(|v| v.name != name);
-                                ctx.env.push(dag::EnvVar {
-                                    name: name.to_string(),
-                                    value,
-                                    value_from: None,
-                                });
-                            }
-                        }
-                        Err(why) => {
-                            tracing::error!(task = %task.name, task_id = %task.id, reason = %why, "the task asks for the artifact API, which it is not given — marking task failed");
-                            if db::mark_task_failed(
-                                &pool,
-                                &task.id,
-                                &worker_id,
-                                task.version.saturating_add(1),
-                                Some(format!("artifact_api: {why}")),
-                            )
-                            .await?
-                            {
-                                task_finished(&metrics, &seams, &task.id, false).await;
-                            }
-                            continue;
-                        }
-                    }
-                }
-
-                // Checkpoint-aware resume: a retry attempt is handed the last
-                // committed checkpoint instead of restarting from zero
-                // (`resume_from`).
-                let resume = resume_from(
-                    &pool,
-                    &task.id,
-                    &task.name,
-                    task.attempt,
-                    checkpoint_dir.as_deref(),
-                )
-                .await;
-                if let Some((uri, marker)) = resume {
-                    info!(task = %task.name, attempt = task.attempt + 1, resume_from = %uri, "dispatching with checkpoint resume");
-                    ctx.env.push(dag::EnvVar {
-                        name: "DAGRON_RESUME_FROM".to_string(),
-                        value: uri,
-                        value_from: None,
-                    });
-                    if let Some(marker) = marker {
-                        ctx.env.push(dag::EnvVar {
-                            name: "DAGRON_RESUME_MARKER".to_string(),
-                            value: marker,
-                            value_from: None,
-                        });
-                    }
-                }
-
-
-                // The variables the task is given from earlier tasks of its
-                // run (`env_from`), read now: a task that is run again reads
-                // what the earlier one came to this time. Each is a whole
-                // value, given before the secrets are resolved: nothing here
-                // is filled into a text, the task's or a secret's.
-                let env_from = carried_spec
-                    .as_deref()
-                    .map(|spec| spec.env_from.clone())
-                    .unwrap_or_default();
-                if !env_from.is_empty() {
-                    match db::given_from_tasks(&pool, &task.run_id, &env_from).await? {
-                        Ok(given) => ctx.env.extend(given),
-                        Err(why) => {
-                            tracing::error!(task = %task.name, task_id = %task.id, reason = %why, "a variable from an earlier task could not be given — marking task failed");
-                            if db::mark_task_failed(
-                                &pool,
-                                &task.id,
-                                &worker_id,
-                                task.version.saturating_add(1),
-                                Some(format!("env_from: {why}")),
-                            )
-                            .await?
-                            {
-                                task_finished(&metrics, &seams, &task.id, false).await;
-                            }
-                            continue;
-                        }
-                    }
-                }
-
-                // Resolve `value_from` secret refs into concrete env values just
-                // before dispatch (#9): the run's environment secret store
-                // first (DB, decrypted), then process env / secrets dir. A
-                // missing secret fails the task rather than running it with an
-                // empty credential. Which stores are read was asked above, and
-                // is asked again by the resolver itself, as it reads them.
-                // Its services' secrets are read from the same stores, as the
-                // task's are.
-                let resolved = async {
-                    environments::resolve_secrets(
-                        &pool,
-                        &task.run_id,
-                        task_environment.as_deref(),
-                        &mut ctx.env,
-                    )
-                    .await?;
-                    for service in ctx.services.iter_mut() {
-                        environments::resolve_secrets(
-                            &pool,
-                            &task.run_id,
-                            task_environment.as_deref(),
-                            &mut service.env,
-                        )
-                        .await
-                        .map_err(|e| e.context(format!("service '{}'", service.name)))?;
-                    }
-                    anyhow::Ok(())
-                }
-                .await;
-                if let Err(e) = resolved {
-                    // With its causes: a service's says which service, and its cause which secret.
-                    tracing::error!(task = %task.name, task_id = %task.id, error = %format!("{e:#}"), "secret resolution failed — marking task failed");
-                    if db::mark_task_failed(
-                        &pool,
-                        &task.id,
-                        &worker_id,
-                        task.version.saturating_add(1),
-                        Some(format!("secret resolution failed: {e:#}")),
-                    )
-                    .await?
-                    {
-                        task_finished(&metrics, &seams, &task.id, false).await;
-                    }
-                    continue;
-                }
-
-                // Its reservation of the token budgets over it,
-                // the last thing asked, so that a task refused anything else
-                // reserves nothing. One a budget cannot fit waits while the
-                // reservations out may give room back, and fails, saying so,
-                // once what was spent leaves it none.
-                #[cfg(feature = "enterprise")]
-                if let Some(tokens) = carried_spec.as_deref().and_then(|s| s.tokens) {
-                    let fence = task.version.saturating_add(1);
-                    match dagron_core::tokens::reserve(&pool, &task.id, &task.run_id, fence, tokens)
-                        .await?
-                    {
-                        Ok(()) => {}
-                        Err(no) if no.for_good() => {
-                            let reason = no.reason();
-                            tracing::warn!(task = %task.name, task_id = %task.id, %reason, "no token budget left — marking task failed");
+                            .unwrap_or(0);
+                        if depth >= subworkflow_max_depth {
+                            tracing::error!(
+                                task = %task.name, workflow = %child_name, depth,
+                                max = subworkflow_max_depth,
+                                "sub-workflow nesting hit SUBWORKFLOW_MAX_DEPTH — refusing to trigger"
+                            );
                             if db::mark_task_failed(
                                 &pool,
                                 &task.id,
                                 &worker_id,
                                 fence,
-                                Some(reason),
+                                Some(format!(
+                                    "sub-workflow nesting depth {depth} reached SUBWORKFLOW_MAX_DEPTH ({subworkflow_max_depth}) — refusing to trigger '{child_name}' (recursive workflow?)"
+                                )),
                             )
                             .await?
                             {
@@ -5613,952 +5389,1731 @@ pub async fn run(seams: Seams) -> Result<()> {
                             }
                             continue;
                         }
-                        Err(no) => {
-                            info!(
-                                task = %task.name, task_id = %task.id, budget_run = %no.run_id,
-                                budget = no.budget, spent = no.spent, reserved = no.reserved, asked = no.asked,
-                                "a token budget has no room while reservations are out — waiting"
-                            );
-                            dagron_core::tokens::wait_for_room(&pool, &task.id, fence).await?;
-                            continue;
-                        }
-                    }
-                }
-
-                // Became-claimable → dispatched (A-5). `scheduled_at` is the
-                // readiness stamp (advance sets it on the ready flip; retries
-                // set it to the due time), so this is the scheduler's own
-                // queueing latency — the low-latency profile's SLO metric. A
-                // NULL stamp (a UI retry) just skips the observation.
-                if let Some(ready_at) = task
-                    .scheduled_at
-                    .as_deref()
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                {
-                    let waited = chrono::Utc::now() - ready_at.with_timezone(&chrono::Utc);
-                    if let Some(us) = waited.num_microseconds().filter(|&us| us >= 0) {
-                        metrics.observe_dispatch_latency(us as f64 / 1_000_000.0);
-                    }
-                }
-
-                // The envelope it goes out under, after every floor, fenced on
-                // this claim: what its run's attestation digests. Only a task
-                // with one writes.
-                if let Some(iso) = &ctx.isolation {
-                    db::record_dispatched_isolation(&pool, &task.id, task.version.saturating_add(1), &iso.canonical())
-                        .await?;
-                }
-
-                // Per-task dispatch span (#28): groups the trace-context
-                // propagation and the enqueue under one `tracing` span, so an OTLP
-                // exporter (`--features otel` + `OTEL_EXPORTER_OTLP_ENDPOINT`)
-                // renders a span per dispatched task. Entered only around this
-                // synchronous section — no `.await` occurs inside the closure, so
-                // the span opens and closes cleanly on this thread.
-                let dispatch_span = tracing::info_span!(
-                    "task.dispatch",
-                    task = %task.name,
-                    task_id = %task.id,
-                    run_id = %task.run_id,
-                    attempt = task.attempt + 1,
-                );
-                dispatch_span.in_scope(|| -> anyhow::Result<()> {
-                    // OpenTelemetry (#28): hand this task a W3C trace context in
-                    // the standard `TRACEPARENT` carrier, so its own
-                    // instrumentation joins the trace rather than starting an
-                    // island. Prefer the **active** `task.dispatch` span's
-                    // context, injected through the global propagator — that is
-                    // what makes the task's spans children of the span the OTLP
-                    // exporter ships. When no `tracing-opentelemetry` layer is
-                    // installed (an `otel` build without
-                    // `OTEL_EXPORTER_OTLP_ENDPOINT`) the context is empty and the
-                    // propagator injects nothing, so fall back to a freshly
-                    // generated context — that build still gets a valid, unique
-                    // traceparent, exactly as before. Off entirely without
-                    // `--features otel`, and for a task whose workflow names a
-                    // `TRACEPARENT` of its own, which it keeps.
-                    #[cfg(feature = "otel")]
-                    if !names_its_own_trace(&ctx.env) {
-                        use tracing_opentelemetry::OpenTelemetrySpanExt;
-                        let mut carrier = std::collections::HashMap::<String, String>::new();
-                        let cx = tracing::Span::current().context();
-                        opentelemetry::global::get_text_map_propagator(|p| {
-                            p.inject_context(&cx, &mut carrier)
-                        });
-                        let (traceparent, trace_id, linked) = match carrier.remove("traceparent") {
-                            Some(tp) => {
-                                // "00-<32-hex trace>-<16-hex span>-<flags>"
-                                let id = tp.split('-').nth(1).unwrap_or_default().to_string();
-                                (tp, id, true)
-                            }
+                        let child_trigger = child_trigger(&pool, &task).await?;
+                        match db::workflow_spec_by_name(&pool, child_name).await? {
                             None => {
-                                let (tp, id) = new_traceparent();
-                                (tp, id, false)
+                                tracing::error!(task = %task.name, workflow = %child_name, "type: workflow names an unknown workflow — failing task");
+                                if db::mark_task_failed(&pool, &task.id, &worker_id, fence, Some(format!("unknown workflow '{child_name}'"))).await? {
+                                    task_finished(&metrics, &seams, &task.id, false).await;
+                                }
                             }
-                        };
-                        ctx.env.push(dag::EnvVar {
-                            name: "TRACEPARENT".to_string(),
-                            value: traceparent,
-                            value_from: None,
-                        });
-                        info!(task = %task.name, task_id = %task.id, trace_id = %trace_id, linked, "trace context propagated to task");
-                    }
-
-                    info!(
-                        task = %task.name,
-                        attempt = task.attempt + 1,
-                        max_attempts,
-                        // Log only the program, not full argv — args may carry secrets.
-                        cmd = %ctx.command.first().map(String::as_str).unwrap_or("<empty>"),
-                        "dispatching"
-                    );
-
-                    // Kept, so that this engine can stop the work (step 1).
-                    let stop = ctx.stop.clone();
-                    workers.dispatch(DispatchPayload {
-                        task_id: task.id.clone(),
-                        worker_id: worker_id.clone(),
-                        ctx,
-                        spec: carried_spec,
-                        attempt: task.attempt,
-                        max_attempts,
-                        retry_delay_secs,
-                        retry_max_delay_secs,
-                        retry_on_timeout,
-                        // Post-claim version is the fencing token (claim_ready bumped
-                        // version from task.version to task.version + 1). saturating_add
-                        // guards the theoretical i64 overflow without a debug panic.
-                        fence: task.version.saturating_add(1),
-                        teardown: false,
-                        result_tx: tx.clone(),
-                        log_tx: Some(log_tx.clone()),
-                    })?;
-                    held.insert(task.id.clone(), (task.version.saturating_add(1), stop));
-                    metrics.inc_dispatched();
-                    in_flight += 1;
-                    Ok(())
-                })?;
-            }
-        }
-
-        // ── Step 3b: drain live-log chunks (#17) ────────────────────────────
-        // Append incremental output from still-running tasks so the API/UI can
-        // tail it before the task exits. Taken from the executors every tick,
-        // and written as one append for each task whose chunks have waited
-        // their second (`log_batch`): an append for each line is what a chatty
-        // task cost this loop and its database. Fence-guarded, so a stale
-        // attempt's late chunk can't corrupt a re-run; the first chunk of an
-        // attempt resets any prior-attempt output. Best-effort: a failed append
-        // is logged, not fatal.
-        logs.take(&mut log_rx);
-        logs.write_due(&pool).await;
-
-        // ── Step 4: collect finished tasks ──────────────────────────────────
-        let mut results = std::mem::take(&mut pending_results);
-        while let Ok(result) = rx.try_recv() {
-            results.push(result);
-        }
-        // Those of this engine's own workers come first, and each frees one
-        // of its slots. Then what remote runners said of their tasks,
-        // which held none of them: dagron-api keeps each word, and this
-        // engine applies it as its own, and drops it once applied.
-        let local_results = results.len();
-        let mut runner_words: Vec<(String, i64)> = Vec::new();
-        for word in db::take_runner_results(&pool, &worker_id, runner_results::PER_TICK).await? {
-            runner_words.push((word.task_id.clone(), word.fence));
-            if let Some(result) = runner_results::as_task_result(word) {
-                results.push(result);
-            }
-        }
-        // An executor sends its last chunks (and the sealed, whole-redacted
-        // log) before its result, so anything for these results is queued by
-        // now. Write it while the tasks are still `running`, however short a
-        // time it has waited: once terminal, the status guard refuses the
-        // append.
-        if !results.is_empty() {
-            logs.take(&mut log_rx);
-            logs.write_for(&pool, results.iter().map(|r| r.task_id.as_str()))
-                .await;
-        }
-        for (nth, mut result) in results.into_iter().enumerate() {
-            // Executor finished → drained here (A-5). Before the completion
-            // wake this sat at "remainder of the poll interval" for every
-            // locally-run task; it should now track tick cost alone.
-            metrics.observe_result_wait(result.finished.elapsed().as_secs_f64());
-            if nth < local_results {
-                in_flight = in_flight.saturating_sub(1);
-            }
-            // Its work is over, whatever follows. By the fence: a teardown of
-            // this task carries a later one, and is not what was kept.
-            if held.get(&result.task_id).is_some_and(|(fence, _)| *fence == result.fence) {
-                held.remove(&result.task_id);
-            }
-
-            // What it said it spent of a model's tokens: a line of its output,
-            // taken out of it in every build, and kept, with its
-            // reservation given back, where the build keeps the meter. A
-            // failure to keep it is not the task's: a reservation not given
-            // back is taken as spent by the next one against its run. One the
-            // executor had no room to start spent nothing, and is given back
-            // whole before it goes back to the queue to reserve again.
-            let reported = if result.teardown {
-                None
-            } else if result.backpressure && !result.success {
-                Some(0)
-            } else {
-                result
-                    .output
-                    .as_mut()
-                    .and_then(dagron_core::tokens::take_report)
-            };
-            #[cfg(feature = "enterprise")]
-            {
-                let reserves = result.spec.as_deref().is_some_and(|s| s.tokens.is_some());
-                if !result.teardown && (reserves || reported.is_some()) {
-                    if let Err(e) = dagron_core::tokens::settle(
-                        &pool,
-                        &result.task_id,
-                        result.fence,
-                        reserves,
-                        reported,
-                    )
-                    .await
-                    {
-                        warn!(task_id = %result.task_id, error = %e, "keeping what a task spent of its tokens failed");
-                    }
-                }
-            }
-            #[cfg(not(feature = "enterprise"))]
-            let _ = reported;
-
-            // Work that stopped because it was told to: a task asked to stop,
-            // a claim that was lost, or a teardown alone. It is no result of
-            // the task's, so none of what follows applies to it. A task that
-            // was asked to stop is cancelled once its work was seen gone, and
-            // its run ends with the last such task: that, and not the cancel,
-            // is what lets a run waiting on its concurrency key in, what a
-            // retry or a re-run of the task waits for, and when the run's end
-            // is posted. One whose stop was not confirmed within its bound
-            // (the task's grace and `STOP_CONFIRM_SECS` past it) is cancelled
-            // too, so that no cancel waits for good, and says so: its output,
-            // its log and its run's output say the stop was not confirmed,
-            // and why. Its worker goes on stopping it in the background, and
-            // its next dispatch, if it has one, starts nothing while what this
-            // attempt left is still there. A claim lost any other way has a
-            // row that is another's now: nothing is written.
-            match result.stopped {
-                worker::Stopped::No => {}
-                worker::Stopped::Gone => {
-                    if db::settle_stopped_task(&pool, &result.task_id, &result.worker_id, result.fence)
-                        .await?
-                    {
-                        info!(
-                            task_id = %result.task_id, teardown = result.teardown,
-                            "the task was asked to stop and its work is gone: cancelled"
-                        );
-                        newly_terminal = true;
-                    }
-                    continue;
-                }
-                worker::Stopped::Unseen => {
-                    let note = unconfirmed_stop_note(result.output.as_deref());
-                    // Into its log while the task is still `running`: once
-                    // terminal, the log refuses it.
-                    note_failure(&pool, &result.task_id, result.fence, &note).await;
-                    if db::settle_unconfirmed_stop(
-                        &pool,
-                        &result.task_id,
-                        &result.worker_id,
-                        result.fence,
-                        &note,
-                    )
-                    .await?
-                    {
-                        warn!(
-                            task_id = %result.task_id, teardown = result.teardown,
-                            reason = result.output.as_deref().unwrap_or(""),
-                            "the task was asked to stop and its stop was not confirmed in time: \
-                             cancelled, said to be unconfirmed; its work is still being stopped \
-                             in the background"
-                        );
-                        newly_terminal = true;
-                    }
-                    continue;
-                }
-            }
-
-            if result.success {
-                // Loop operator (`repeat:`): a successful iteration only counts
-                // as task success once `until` holds. Otherwise the task is
-                // re-queued (reusing the retry machinery: fence-guarded ready +
-                // scheduled_at delay; `attempt` doubles as the iteration count),
-                // and after max_iterations the loop fails loudly — a condition
-                // that never came true is an error, not a success.
-                // The spec rode the dispatch payload and came back on the
-                // result (B-4) — `repeat` (below) and `cache` (the memo write
-                // after success) read from it with no DB round trip and no
-                // re-parse per completion.
-                let task_spec: Option<dag::TaskSpec> = result.spec.take().map(|b| *b);
-                let repeat = task_spec.as_ref().and_then(|s| s.repeat.clone());
-                if let Some(rep) = repeat {
-                    let iteration = result.attempt + 1; // the iteration that just ran
-                    let output = result.output.clone().unwrap_or_default();
-                    // One decision function, two callers: this path, and the
-                    // sub-workflow sweep in `db::reconcile_subworkflows`. They
-                    // share no machinery — this one holds a worker claim and a
-                    // fence, that one holds a parked row nobody owns — so the
-                    // decision is the only thing that *can* be shared, and two
-                    // copies of a loop operator is how the two come to disagree
-                    // about when a loop is over.
-                    match rep.decide(&output, iteration) {
-                        dag::RepeatDecision::Done => {} // fall through to success
-                        dag::RepeatDecision::Again { delay_secs } => {
-                            // Shared, panic-free retry-time computation: an
-                            // unbounded `delay_secs` would otherwise panic
-                            // `TimeDelta::seconds`.
-                            let retry_at = dag::delayed_retry_at(delay_secs);
-                            info!(
-                                task_id = %result.task_id,
-                                iteration,
-                                max_iterations = rep.max_iterations,
-                                delay_secs,
-                                "repeat.until not yet satisfied — re-queueing iteration"
-                            );
-                            db::retry_task(
-                                &pool,
-                                &result.task_id,
-                                &result.worker_id,
-                                result.fence,
-                                result.output,
-                                retry_at,
-                                // This iteration's output is about to be
-                                // overwritten by the next one; `retry_task`
-                                // keeps a bounded tail of it so the log can
-                                // show the whole loop rather than its last
-                                // pass (dagron_core::attempt_log).
-                                dagron_core::attempt_log::AttemptEnd::Iteration,
-                            )
-                            .await?;
-                            continue;
+                            // Built *with* the trigger's arguments as parameters, the
+                            // same call `POST /api/runs` makes for a caller-supplied
+                            // `parameters` map. The stored spec below is still the
+                            // child's own YAML — parameters are applied to the graph,
+                            // not written into the definition, so the workflow keeps
+                            // one definition however many ways it is called.
+                            Some(child_yaml) => match dag::DagGraph::from_yaml_with_params(
+                                &child_yaml,
+                                child_args,
+                            ) {
+                                Err(e) => {
+                                    tracing::error!(task = %task.name, workflow = %child_name, error = %e, "child workflow spec no longer parses — failing task");
+                                    if db::mark_task_failed(&pool, &task.id, &worker_id, fence, Some(format!("child workflow '{child_name}' invalid: {e}"))).await? {
+                                        task_finished(&metrics, &seams, &task.id, false).await;
+                                    }
+                                }
+                                Ok(child_dag) => match db::create_run_triggered(&pool, &child_dag, &child_yaml, &child_trigger).await {
+                                    Ok(child_run) => {
+                                        // A `repeat:` loop is kept as a conversation
+                                        // (A2): its turn recorded as the trigger parks.
+                                        let looping = carried_spec.as_deref().is_some_and(|s| s.repeat.is_some());
+                                        let parked = if looping {
+                                            db::park_loop_turn(&pool, &dagron_core::conversation::loop_turn::Turn {
+                                                task_id: &task.id,
+                                                run_id: &task.run_id,
+                                                task_name: &task.name,
+                                                workflow: child_name,
+                                                // The claim reads `attempt` as it was before it.
+                                                iteration: task.attempt + 1,
+                                                logical_attempt: task.logical_attempt,
+                                                fence,
+                                                child_run_id: &child_run,
+                                            })
+                                            .await?
+                                        } else {
+                                            db::park_subworkflow(&pool, &task.id, fence, &child_run).await?
+                                        };
+                                        if parked {
+                                            info!(task = %task.name, task_id = %task.id, workflow = %child_name, %child_run, "sub-workflow triggered — parking until it finishes");
+                                            // The child's first tasks are work for now.
+                                            // Postgres's create_run notifies; SQLite has
+                                            // no word of a run this tick made, so without
+                                            // this the child waited out the poll interval
+                                            // before its first claim, once a turn in a loop.
+                                            newly_terminal = true;
+                                        } else {
+                                            // Not parked: the trigger was asked to stop
+                                            // (its run was cancelled, or missed its
+                                            // deadline) after its claim, or its lease was
+                                            // taken back. Either way nothing will wait on
+                                            // the child just made, and no `sub_run_id`
+                                            // leads a stop to it: stop it here, or it runs
+                                            // to its end for nobody. The trigger's claim,
+                                            // where it was asked to stop, is this
+                                            // engine's to settle, as a deferred submit's is.
+                                            warn!(task_id = %task.id, %child_run, "sub-workflow trigger could not be parked — its child run is cancelled");
+                                            db::cancel_run(&pool, &child_run).await?;
+                                            if db::settle_stopped_task(&pool, &task.id, &worker_id, fence).await? {
+                                                newly_terminal = true;
+                                            }
+                                        }
+                                    }
+                                    Err(e)
+                                        if dagron_core::models::is_capacity_refusal(&e) =>
+                                    {
+                                        // Child refused on capacity — its concurrency
+                                        // cap, or the datastore's free-disk floor —
+                                        // not on fault: release the task back to ready
+                                        // and retry on a later tick.
+                                        db::release_subworkflow_task(&pool, &task.id, fence).await?;
+                                        info!(task = %task.name, workflow = %child_name, reason = %e, "child workflow refused admission (capacity) — will retry");
+                                    }
+                                    Err(e) => {
+                                        if db::mark_task_failed(&pool, &task.id, &worker_id, fence, Some(format!("failed to start child workflow '{child_name}': {e}"))).await? {
+                                            task_finished(&metrics, &seams, &task.id, false).await;
+                                        }
+                                    }
+                                },
+                            },
                         }
-                        dag::RepeatDecision::Fail { reason } => {
-                            info!(task_id = %result.task_id, iteration, %reason, "repeat loop failed");
-                            note_failure(&pool, &result.task_id, result.fence, &reason).await;
+                        continue;
+                    }
+
+                    // A message to an agent (`type: agent`): appended to the agent's
+                    // conversation and this task parked on it, in one transaction,
+                    // until the agent's handler answers that turn; no worker is
+                    // dispatched. Its answer resolves the task where the worker's
+                    // completion is written (`dagron_core::agent`).
+                    let agent_call = carried_spec.as_deref().filter(|s| s.is_agent()).and_then(|s| s.agent.clone());
+                    if let Some(call) = &agent_call {
+                        let fence = task.version.saturating_add(1);
+                        let sending = dagron_core::agent::AgentTask {
+                            id: &task.id,
+                            run_id: &task.run_id,
+                            name: &task.name,
+                            fence,
+                            attempt: task.attempt,
+                            // Its `timeout_secs`, or 15 minutes, under the ceiling:
+                            // past it the `agent_deadlines` sweep fails it.
+                            deadline_secs: dagron_executor::executor::agent_timeout_secs(ctx.timeout_secs),
+                        };
+                        let failed = match db::dispatch_agent_task(&pool, &sending, call).await {
+                            Ok(dagron_core::agent::AgentDispatch::Parked { conversation_id, seq }) => {
+                                // An answer found here resolved it already, and
+                                // queued its end: the `finishes` sweep counts it.
+                                info!(task = %task.name, task_id = %task.id, agent = %call.name, %conversation_id, seq, deadline_secs = sending.deadline_secs, "message sent to an agent — parked until it answers");
+                                None
+                            }
+                            Ok(dagron_core::agent::AgentDispatch::Closed { conversation_id }) => Some(format!(
+                                "conversation {conversation_id} of agent {} is closed: it takes no message",
+                                call.name
+                            )),
+                            Ok(dagron_core::agent::AgentDispatch::NotParked) => {
+                                // Asked to stop after its claim, or the claim taken
+                                // back: nothing was sent, and the claim is settled
+                                // here, as a sub-workflow trigger's is.
+                                if db::settle_stopped_task(&pool, &task.id, &worker_id, fence).await? {
+                                    newly_terminal = true;
+                                }
+                                None
+                            }
+                            Err(e) if e.downcast_ref::<dagron_core::conversation::Invalid>().is_some() => {
+                                Some(format!("the message to agent {} is refused: {e}", call.name))
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        if let Some(why) = failed {
+                            tracing::error!(task = %task.name, task_id = %task.id, %why, "type: agent could not be sent — failing task");
+                            if db::mark_task_failed(&pool, &task.id, &worker_id, fence, Some(why)).await? {
+                                task_finished(&metrics, &seams, &task.id, false).await;
+                            }
+                        }
+                        continue;
+                    }
+
+                    // Which stores a task may read its secrets from is asked of
+                    // the run's own record: its environment's policy, and for the
+                    // engine's own store, its trust class. A task may name an
+                    // environment of its own for its secrets.
+                    //
+                    // Asked here, before a cached output could stand in for the
+                    // task: what an earlier run printed with a secret is not
+                    // handed to a run that may not read that secret. And asked
+                    // of a task whose only secrets are a deferred job's headers,
+                    // which the sweep that polls it resolves, where a refusal
+                    // could only be tried again.
+                    let task_environment: Option<String> =
+                        carried_spec.as_deref().and_then(|s| s.environment.clone());
+                    // Its services' secrets are its own here too: a task whose only
+                    // secret is a service's is asked before a cached output stands
+                    // in for it, as any other is.
+                    let names_a_secret = ctx.env.iter().any(|e| e.value_from.is_some())
+                        || ctx
+                            .services
+                            .iter()
+                            .any(|s| s.env.iter().any(|e| e.value_from.is_some()))
+                        || carried_spec
+                            .as_deref()
+                            .and_then(|s| s.defer.as_ref())
+                            .and_then(|d| d.http.as_ref())
+                            .is_some_and(|h| h.headers.iter().any(|e| e.value_from.is_some()));
+                    if names_a_secret {
+                        if let Err(e) = environments::admit_secrets(
+                            &pool,
+                            &task.run_id,
+                            task_environment.as_deref(),
+                        )
+                        .await
+                        {
+                            tracing::error!(task = %task.name, task_id = %task.id, error = %e, "the task may not have its secrets — marking task failed");
                             if db::mark_task_failed(
                                 &pool,
-                                &result.task_id,
-                                &result.worker_id,
-                                result.fence,
-                                Some(reason),
+                                &task.id,
+                                &worker_id,
+                                task.version.saturating_add(1),
+                                Some(format!("secret resolution failed: {e}")),
                             )
                             .await?
                             {
-                                task_finished(&metrics, &seams, &result.task_id, false).await;
-                                newly_terminal = true;
+                                task_finished(&metrics, &seams, &task.id, false).await;
                             }
                             continue;
                         }
                     }
+
+                    // Memoization (#22): a cache hit resolves the task from a prior
+                    // run's output with no worker, secrets, or artifacts — then the
+                    // dependents advance exactly as for a normal success.
+                    if let Some(cache) = &cache {
+                        let wf_name =
+                            db::workflow_name_for_run(&pool, &task.run_id).await?.unwrap_or_default();
+                        if let Some(cached) = db::memo_lookup(
+                            &pool,
+                            &wf_name,
+                            &task.name,
+                            &cache.key,
+                            cache.max_age_secs,
+                        )
+                        .await?
+                        {
+                            info!(task = %task.name, task_id = %task.id, key = %cache.key, "cache hit — reusing memoized output");
+                            metrics.inc_cache_hits();
+                            // `_cached` stamps `cache_hit` on the row: a hit is
+                            // otherwise a normal `succeeded` with a reused output,
+                            // and the log line + counter above are not attached to
+                            // the run anyone is looking at.
+                            let marked = db::mark_task_succeeded_cached(
+                                &pool,
+                                &task.id,
+                                &worker_id,
+                                task.version.saturating_add(1),
+                                Some(cached),
+                            )
+                            .await?;
+                            // A cache hit is a success, so it records the task's
+                            // `produces:` datasets exactly as a real execution would —
+                            // otherwise a downstream sensor or `on_datasets:` consumer
+                            // would park forever whenever the producer hits its cache.
+                            if marked {
+                                // A cache hit is a real success: it advances
+                                // dependents and records `produces:`, so it spends
+                                // quota exactly as an execution would.
+                                task_finished(&metrics, &seams, &task.id, true).await;
+                                newly_terminal = true;
+                                record_produces(
+                                    &pool,
+                                    &metrics,
+                                    &wf_name,
+                                    &task.id,
+                                    &task.name,
+                                    &produces,
+                                )
+                                .await;
+                            }
+                            continue;
+                        }
+                    }
+
+                    // A task that names an action class's account carries no
+                    // `input:` (whose string keys the enterprise build has
+                    // given it as variables above) and no `env_from:`: refused
+                    // at save, and here for a stored task one came to some
+                    // other way (a rerun's `params`, a row written by hand).
+                    if let Some(Err(why)) = carried_spec.as_deref().map(dagron_core::steps::action_account_extras) {
+                        tracing::error!(task = %task.name, task_id = %task.id, reason = %why, "a task naming an action account carries what reaches its env besides its `with:` — marking task failed");
+                        if db::mark_task_failed(
+                            &pool,
+                            &task.id,
+                            &worker_id,
+                            task.version.saturating_add(1),
+                            Some(why),
+                        )
+                        .await?
+                        {
+                            task_finished(&metrics, &seams, &task.id, false).await;
+                        }
+                        continue;
+                    }
+
+                    // Gang rendezvous env: members learn their gang, rank, and size
+                    // (torchrun-style rendezvous wires MASTER_ADDR off rank 0 — on
+                    // Kubernetes, a headless Service per gang_id). Not gated on
+                    // `gangs_on`: the spec, the expansion into member rows, and this
+                    // env are the open programming model — only the all-or-nothing
+                    // *claimer* is feature-gated. A member row carries its rank however
+                    // it was scheduled, so ranks must be readable in either build.
+                    if let Some(member) = gang_member {
+                        for (name, value) in [
+                            ("DAGRON_GANG_ID", member.id),
+                            ("DAGRON_GANG_RANK", member.rank.to_string()),
+                            ("DAGRON_GANG_SIZE", member.size.to_string()),
+                        ] {
+                            ctx.env.push(dag::EnvVar {
+                                name: name.to_string(),
+                                value,
+                                value_from: None,
+                            });
+                        }
+                    }
+
+                    // Task identity env: lets a task talk about itself to the
+                    // management API — report a checkpoint, tail a sibling's logs —
+                    // without the workflow author threading ids through params.
+                    // And the wall clock the executor will hold it to (its
+                    // `timeout_secs`, the default, under any ceiling: what every
+                    // executor enforces), so a step that makes one long call (a
+                    // model, a tool) can end it in time to say which clock it ran
+                    // out of, rather than be killed mid-call with nothing said.
+                    for (name, value) in [
+                        ("DAGRON_RUN_ID", task.run_id.clone()),
+                        ("DAGRON_TASK", task.name.clone()),
+                        ("DAGRON_TASK_ID", task.id.clone()),
+                        (
+                            "DAGRON_TASK_TIMEOUT_SECS",
+                            ctx.wall_clock_secs().to_string(),
+                        ),
+                    ] {
+                        ctx.env.push(dag::EnvVar {
+                            name: name.to_string(),
+                            value,
+                            value_from: None,
+                        });
+                    }
+                    // The key a task makes its side effects once by (R6): the
+                    // same after a lost worker's recovery, new for a retry.
+                    // A claim whose projection does not select it would give no
+                    // key, and silently: said, so the drift is seen (it is how
+                    // `external_epoch` went missing on PostgreSQL).
+                    match dagron_core::models::idempotency_key(&task) {
+                        Some(key) => ctx.env.push(dag::EnvVar {
+                            name: dagron_core::models::IDEMPOTENCY_KEY_ENV.to_string(),
+                            value: key,
+                            value_from: None,
+                        }),
+                        None => warn!(
+                            task_id = %task.id,
+                            "the claim did not say which attempt this is: the task has no \
+                             DAGRON_IDEMPOTENCY_KEY"
+                        ),
+                    }
+
+                    // Artifact passing: give this task the run's shared artifact dir,
+                    // plus a per-task checkpoint dir under it (the file-convention
+                    // half of checkpoint-aware resume — see below).
+                    let mut checkpoint_dir: Option<std::path::PathBuf> = None;
+                    if let Some(store) = &artifact_store {
+                        match store.prepare_run_dir(&task.run_id).await {
+                            Ok(dir) => {
+                                let ck = std::path::Path::new(&dir)
+                                    .join(".checkpoints")
+                                    .join(&task.name);
+                                match tokio::fs::create_dir_all(&ck).await {
+                                    Ok(()) => {
+                                        ctx.env.push(dag::EnvVar {
+                                            name: "DAGRON_CHECKPOINT_DIR".to_string(),
+                                            value: ck.to_string_lossy().into_owned(),
+                                            value_from: None,
+                                        });
+                                        checkpoint_dir = Some(ck);
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(error = %e, run = %task.run_id, "could not prepare checkpoint dir")
+                                    }
+                                }
+                                ctx.env.push(dag::EnvVar {
+                                    name: "DAGRON_ARTIFACTS".to_string(),
+                                    value: dir,
+                                    value_from: None,
+                                });
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %e, run = %task.run_id, "could not prepare artifact dir")
+                            }
+                        }
+                    }
+
+                    // Cloud artifact/checkpoint URLs: pure string composition (no
+                    // I/O), matching the cloud store's sanitized layout so a task's
+                    // uploads land where the artifact API reads them.
+                    if let Some(url) = &artifact_url {
+                        let run_seg = dagron_artifact::sanitize_component(&task.run_id);
+                        let task_seg = dagron_artifact::sanitize_component(&task.name);
+                        for (name, value) in [
+                            ("DAGRON_ARTIFACTS_URL", format!("{url}/{run_seg}")),
+                            (
+                                "DAGRON_CHECKPOINT_URL",
+                                format!("{url}/{run_seg}/.checkpoints/{task_seg}"),
+                            ),
+                        ] {
+                            ctx.env.push(dag::EnvVar {
+                                name: name.to_string(),
+                                value,
+                                value_from: None,
+                            });
+                        }
+                    }
+
+                    // Path caches: what this task's `workspace.cache` reads
+                    // and, for a trusted run, writes, as signed URLs. Whatever
+                    // goes wrong here, the task runs, cold.
+                    if let Some(ws) = ctx.workspace.as_ref().filter(|ws| !ws.cache.is_empty()) {
+                        match &path_caches {
+                            None => {
+                                if !warned_no_cache_store {
+                                    warned_no_cache_store = true;
+                                    tracing::warn!(
+                                        task = %task.name,
+                                        "a task has workspace.cache and this engine has no cache store (DAGRON_CACHE_URL): its tasks start cold"
+                                    );
+                                }
+                            }
+                            Some(caches) => {
+                                let given = match db::run_trigger(&pool, &task.run_id).await {
+                                    Ok(trigger) => {
+                                        caches
+                                            .offer(
+                                                &pool,
+                                                path_cache::Asked {
+                                                    task_id: &task.id,
+                                                    trigger: trigger.as_ref(),
+                                                    trusted: !dagron_core::confine::confined(&class),
+                                                    caches: &ws.cache,
+                                                    timeout_secs: ctx.timeout_secs,
+                                                },
+                                            )
+                                            .await
+                                    }
+                                    Err(e) => Err(e),
+                                };
+                                match given {
+                                    Ok(Some(value)) => ctx.env.push(dag::EnvVar {
+                                        name: path_cache::ENV.to_string(),
+                                        value,
+                                        value_from: None,
+                                    }),
+                                    Ok(None) => {}
+                                    Err(e) => tracing::warn!(
+                                        task = %task.name, task_id = %task.id, error = %format!("{e:#}"),
+                                        "the task's caches were not offered: it starts cold"
+                                    ),
+                                }
+                            }
+                        }
+                    }
+
+                    // The cache service: a task with a workspace, of a run
+                    // with a repository, is told where it is and given a
+                    // credential of its own for it.
+                    #[cfg(feature = "ops")]
+                    if let Some(svc) = actions_cache.as_ref().filter(|_| ctx.workspace.is_some()) {
+                        match db::run_trigger(&pool, &task.run_id).await {
+                            Ok(trigger) => {
+                                let base = ctx
+                                    .env
+                                    .iter()
+                                    // dagron-ci writes it after the task's own
+                                    // variables, and refuses one of a workflow's.
+                                    .rev()
+                                    .find(|v| {
+                                        v.name == actions_cache::RESTORE_FROM && v.value_from.is_none()
+                                    })
+                                    .map(|v| v.value.clone());
+                                let given = svc.offer(
+                                    &task.id,
+                                    &task.run_id,
+                                    trigger.as_ref(),
+                                    base.as_deref(),
+                                    !dagron_core::confine::confined(&class),
+                                    ctx.timeout_secs,
+                                );
+                                for (name, value) in given.into_iter().flatten() {
+                                    ctx.env.retain(|v| v.name != name);
+                                    ctx.env.push(dag::EnvVar {
+                                        name: name.to_string(),
+                                        value,
+                                        value_from: None,
+                                    });
+                                }
+                            }
+                            Err(e) => tracing::warn!(
+                                task = %task.name, task_id = %task.id, error = %format!("{e:#}"),
+                                "the task was not given the cache service: its actions/cache misses"
+                            ),
+                        }
+                    }
+
+                    // An identity: a request credential for this attempt,
+                    // with which the task asks dagron-api's issuer for tokens
+                    // while it runs. A task of a run that is not trusted gets
+                    // here only as an agent's (it was refused above otherwise),
+                    // and holds one only where its environment's policy says so.
+                    // A token names the task's environment, so a run that may not
+                    // use that environment is refused one, as it would be the
+                    // environment's secrets.
+                    if let Some(identity) = carried_spec.as_deref().and_then(|s| s.identity.as_ref()) {
+                        let environment = carried_spec.as_deref().and_then(|s| s.environment.clone());
+                        let given = match &oidc_request_url {
+                            None => Err(
+                                "this engine gives no task an identity: DAGRON_OIDC_REQUEST_URL is unset".to_string(),
+                            ),
+                            Some(url) => {
+                                match environments::admit_secrets(&pool, &task.run_id, environment.as_deref()).await {
+                                    Err(e) => Err(format!("its environment is not this run's to use: {e}")),
+                                    Ok(_) => match dagron_core::secrets::admit_identity(&pool, environment.as_deref(), &class).await {
+                                        Err(e) => Err(format!("{e:#}")),
+                                        Ok(()) => dagron_core::oidc::request_credential(&pool, &task, identity, environment, ctx.timeout_secs)
+                                            .await
+                                            .map(|token| (url.clone(), token, identity.first_audience().to_string()))
+                                            .map_err(|e| format!("its request credential was not written: {e:#}")),
+                                    },
+                                }
+                            }
+                        };
+                        match given {
+                            Ok((url, token, audience)) => {
+                                for (name, value) in [
+                                    ("DAGRON_OIDC_REQUEST_URL", url),
+                                    ("DAGRON_OIDC_REQUEST_TOKEN", token),
+                                    ("DAGRON_OIDC_AUDIENCE", audience),
+                                ] {
+                                    ctx.env.push(dag::EnvVar {
+                                        name: name.to_string(),
+                                        value,
+                                        value_from: None,
+                                    });
+                                }
+                            }
+                            Err(why) => {
+                                tracing::error!(task = %task.name, task_id = %task.id, reason = %why, "the task asks for an identity it may not have — marking task failed");
+                                if db::mark_task_failed(
+                                    &pool,
+                                    &task.id,
+                                    &worker_id,
+                                    task.version.saturating_add(1),
+                                    Some(format!("identity: {why}")),
+                                )
+                                .await?
+                                {
+                                    task_finished(&metrics, &seams, &task.id, false).await;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+
+                    // Its run's artifacts over dagron-api's API: a
+                    // credential of this attempt's own, and where to send it.
+                    if carried_spec.as_deref().is_some_and(|s| s.artifact_api) {
+                        let given = match &artifact_api_url {
+                            None => Err(
+                                "this engine gives no task the artifact API: DAGRON_ARTIFACT_API_URL is unset"
+                                    .to_string(),
+                            ),
+                            Some(url) => dagron_core::artifact_api::credential(&pool, &task, ctx.timeout_secs)
+                                .await
+                                .map(|token| (url.clone(), token))
+                                .map_err(|e| format!("its credential was not written: {e:#}")),
+                        };
+                        match given {
+                            Ok((url, token)) => {
+                                for (name, value) in [
+                                    (dagron_core::artifact_api::ENV_API, url),
+                                    (dagron_core::artifact_api::ENV_TOKEN, token),
+                                ] {
+                                    ctx.env.retain(|v| v.name != name);
+                                    ctx.env.push(dag::EnvVar {
+                                        name: name.to_string(),
+                                        value,
+                                        value_from: None,
+                                    });
+                                }
+                            }
+                            Err(why) => {
+                                tracing::error!(task = %task.name, task_id = %task.id, reason = %why, "the task asks for the artifact API, which it is not given — marking task failed");
+                                if db::mark_task_failed(
+                                    &pool,
+                                    &task.id,
+                                    &worker_id,
+                                    task.version.saturating_add(1),
+                                    Some(format!("artifact_api: {why}")),
+                                )
+                                .await?
+                                {
+                                    task_finished(&metrics, &seams, &task.id, false).await;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+
+                    // Checkpoint-aware resume: a retry attempt is handed the last
+                    // committed checkpoint instead of restarting from zero
+                    // (`resume_from`).
+                    let resume = resume_from(
+                        &pool,
+                        &task.id,
+                        &task.name,
+                        task.attempt,
+                        checkpoint_dir.as_deref(),
+                    )
+                    .await;
+                    if let Some((uri, marker)) = resume {
+                        info!(task = %task.name, attempt = task.attempt + 1, resume_from = %uri, "dispatching with checkpoint resume");
+                        ctx.env.push(dag::EnvVar {
+                            name: "DAGRON_RESUME_FROM".to_string(),
+                            value: uri,
+                            value_from: None,
+                        });
+                        if let Some(marker) = marker {
+                            ctx.env.push(dag::EnvVar {
+                                name: "DAGRON_RESUME_MARKER".to_string(),
+                                value: marker,
+                                value_from: None,
+                            });
+                        }
+                    }
+
+
+                    // The variables the task is given from earlier tasks of its
+                    // run (`env_from`), read now: a task that is run again reads
+                    // what the earlier one came to this time. Each is a whole
+                    // value, given before the secrets are resolved: nothing here
+                    // is filled into a text, the task's or a secret's.
+                    let env_from = carried_spec
+                        .as_deref()
+                        .map(|spec| spec.env_from.clone())
+                        .unwrap_or_default();
+                    if !env_from.is_empty() {
+                        match db::given_from_tasks(&pool, &task.run_id, &env_from).await? {
+                            Ok(given) => ctx.env.extend(given),
+                            Err(why) => {
+                                tracing::error!(task = %task.name, task_id = %task.id, reason = %why, "a variable from an earlier task could not be given — marking task failed");
+                                if db::mark_task_failed(
+                                    &pool,
+                                    &task.id,
+                                    &worker_id,
+                                    task.version.saturating_add(1),
+                                    Some(format!("env_from: {why}")),
+                                )
+                                .await?
+                                {
+                                    task_finished(&metrics, &seams, &task.id, false).await;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+
+                    // Resolve `value_from` secret refs into concrete env values just
+                    // before dispatch (#9): the run's environment secret store
+                    // first (DB, decrypted), then process env / secrets dir. A
+                    // missing secret fails the task rather than running it with an
+                    // empty credential. Which stores are read was asked above, and
+                    // is asked again by the resolver itself, as it reads them.
+                    // Its services' secrets are read from the same stores, as the
+                    // task's are.
+                    let resolved = async {
+                        environments::resolve_secrets(
+                            &pool,
+                            &task.run_id,
+                            task_environment.as_deref(),
+                            &mut ctx.env,
+                        )
+                        .await?;
+                        for service in ctx.services.iter_mut() {
+                            environments::resolve_secrets(
+                                &pool,
+                                &task.run_id,
+                                task_environment.as_deref(),
+                                &mut service.env,
+                            )
+                            .await
+                            .map_err(|e| e.context(format!("service '{}'", service.name)))?;
+                        }
+                        anyhow::Ok(())
+                    }
+                    .await;
+                    if let Err(e) = resolved {
+                        // With its causes: a service's says which service, and its cause which secret.
+                        tracing::error!(task = %task.name, task_id = %task.id, error = %format!("{e:#}"), "secret resolution failed — marking task failed");
+                        if db::mark_task_failed(
+                            &pool,
+                            &task.id,
+                            &worker_id,
+                            task.version.saturating_add(1),
+                            Some(format!("secret resolution failed: {e:#}")),
+                        )
+                        .await?
+                        {
+                            task_finished(&metrics, &seams, &task.id, false).await;
+                        }
+                        continue;
+                    }
+
+                    // Its reservation of the token budgets over it,
+                    // the last thing asked, so that a task refused anything else
+                    // reserves nothing. One a budget cannot fit waits while the
+                    // reservations out may give room back, and fails, saying so,
+                    // once what was spent leaves it none.
+                    #[cfg(feature = "enterprise")]
+                    if let Some(tokens) = carried_spec.as_deref().and_then(|s| s.tokens) {
+                        let fence = task.version.saturating_add(1);
+                        match dagron_core::tokens::reserve(&pool, &task.id, &task.run_id, fence, tokens)
+                            .await?
+                        {
+                            Ok(()) => {}
+                            Err(no) if no.for_good() => {
+                                let reason = no.reason();
+                                tracing::warn!(task = %task.name, task_id = %task.id, %reason, "no token budget left — marking task failed");
+                                if db::mark_task_failed(
+                                    &pool,
+                                    &task.id,
+                                    &worker_id,
+                                    fence,
+                                    Some(reason),
+                                )
+                                .await?
+                                {
+                                    task_finished(&metrics, &seams, &task.id, false).await;
+                                }
+                                continue;
+                            }
+                            Err(no) => {
+                                info!(
+                                    task = %task.name, task_id = %task.id, budget_run = %no.run_id,
+                                    budget = no.budget, spent = no.spent, reserved = no.reserved, asked = no.asked,
+                                    "a token budget has no room while reservations are out — waiting"
+                                );
+                                dagron_core::tokens::wait_for_room(&pool, &task.id, fence).await?;
+                                continue;
+                            }
+                        }
+                    }
+
+                    // Became-claimable → dispatched (A-5). `scheduled_at` is the
+                    // readiness stamp (advance sets it on the ready flip; retries
+                    // set it to the due time), so this is the scheduler's own
+                    // queueing latency — the low-latency profile's SLO metric. A
+                    // NULL stamp (a UI retry) just skips the observation.
+                    if let Some(ready_at) = task
+                        .scheduled_at
+                        .as_deref()
+                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    {
+                        let waited = chrono::Utc::now() - ready_at.with_timezone(&chrono::Utc);
+                        if let Some(us) = waited.num_microseconds().filter(|&us| us >= 0) {
+                            metrics.observe_dispatch_latency(us as f64 / 1_000_000.0);
+                        }
+                    }
+
+                    // The envelope it goes out under, after every floor, fenced on
+                    // this claim: what its run's attestation digests. Only a task
+                    // with one writes.
+                    if let Some(iso) = &ctx.isolation {
+                        db::record_dispatched_isolation(&pool, &task.id, task.version.saturating_add(1), &iso.canonical())
+                            .await?;
+                    }
+
+                    // Per-task dispatch span (#28): groups the trace-context
+                    // propagation and the enqueue under one `tracing` span, so an OTLP
+                    // exporter (`--features otel` + `OTEL_EXPORTER_OTLP_ENDPOINT`)
+                    // renders a span per dispatched task. Entered only around this
+                    // synchronous section — no `.await` occurs inside the closure, so
+                    // the span opens and closes cleanly on this thread.
+                    let dispatch_span = tracing::info_span!(
+                        "task.dispatch",
+                        task = %task.name,
+                        task_id = %task.id,
+                        run_id = %task.run_id,
+                        attempt = task.attempt + 1,
+                    );
+                    dispatch_span.in_scope(|| -> anyhow::Result<()> {
+                        // OpenTelemetry (#28): hand this task a W3C trace context in
+                        // the standard `TRACEPARENT` carrier, so its own
+                        // instrumentation joins the trace rather than starting an
+                        // island. Prefer the **active** `task.dispatch` span's
+                        // context, injected through the global propagator — that is
+                        // what makes the task's spans children of the span the OTLP
+                        // exporter ships. When no `tracing-opentelemetry` layer is
+                        // installed (an `otel` build without
+                        // `OTEL_EXPORTER_OTLP_ENDPOINT`) the context is empty and the
+                        // propagator injects nothing, so fall back to a freshly
+                        // generated context — that build still gets a valid, unique
+                        // traceparent, exactly as before. Off entirely without
+                        // `--features otel`, and for a task whose workflow names a
+                        // `TRACEPARENT` of its own, which it keeps.
+                        #[cfg(feature = "otel")]
+                        if !names_its_own_trace(&ctx.env) {
+                            use tracing_opentelemetry::OpenTelemetrySpanExt;
+                            let mut carrier = std::collections::HashMap::<String, String>::new();
+                            let cx = tracing::Span::current().context();
+                            opentelemetry::global::get_text_map_propagator(|p| {
+                                p.inject_context(&cx, &mut carrier)
+                            });
+                            let (traceparent, trace_id, linked) = match carrier.remove("traceparent") {
+                                Some(tp) => {
+                                    // "00-<32-hex trace>-<16-hex span>-<flags>"
+                                    let id = tp.split('-').nth(1).unwrap_or_default().to_string();
+                                    (tp, id, true)
+                                }
+                                None => {
+                                    let (tp, id) = new_traceparent();
+                                    (tp, id, false)
+                                }
+                            };
+                            ctx.env.push(dag::EnvVar {
+                                name: "TRACEPARENT".to_string(),
+                                value: traceparent,
+                                value_from: None,
+                            });
+                            info!(task = %task.name, task_id = %task.id, trace_id = %trace_id, linked, "trace context propagated to task");
+                        }
+
+                        info!(
+                            task = %task.name,
+                            attempt = task.attempt + 1,
+                            max_attempts,
+                            // Log only the program, not full argv — args may carry secrets.
+                            cmd = %ctx.command.first().map(String::as_str).unwrap_or("<empty>"),
+                            "dispatching"
+                        );
+
+                        // Kept, so that this engine can stop the work (step 1).
+                        let stop = ctx.stop.clone();
+                        workers.dispatch(DispatchPayload {
+                            task_id: task.id.clone(),
+                            worker_id: worker_id.clone(),
+                            ctx,
+                            spec: carried_spec,
+                            attempt: task.attempt,
+                            max_attempts,
+                            retry_delay_secs,
+                            retry_max_delay_secs,
+                            retry_on_timeout,
+                            // Post-claim version is the fencing token (claim_ready bumped
+                            // version from task.version to task.version + 1). saturating_add
+                            // guards the theoretical i64 overflow without a debug panic.
+                            fence: task.version.saturating_add(1),
+                            lease_from: Some(lease_from),
+                            teardown: false,
+                            result_tx: tx.clone(),
+                            log_tx: Some(log_tx.clone()),
+                        })?;
+                        held.insert(task.id.clone(), (task.version.saturating_add(1), stop));
+                        metrics.inc_dispatched();
+                        in_flight += 1;
+                        Ok(())
+                    })?;
+                }
+            }
+
+            // ── Step 3b: drain live-log chunks (#17) ────────────────────────────
+            // Append incremental output from still-running tasks so the API/UI can
+            // tail it before the task exits. Taken from the executors every tick,
+            // and written as one append for each task whose chunks have waited
+            // their second (`log_batch`): an append for each line is what a chatty
+            // task cost this loop and its database. Fence-guarded, so a stale
+            // attempt's late chunk can't corrupt a re-run; the first chunk of an
+            // attempt resets any prior-attempt output. Best-effort: a failed append
+            // is logged, not fatal. What has not waited its second yet when the
+            // loop ends is written then, before the engine goes.
+            logs.take(&mut log_rx);
+            logs.write_due(&pool).await;
+
+            // ── Step 4: collect finished tasks ──────────────────────────────────
+            let mut results = std::mem::take(&mut pending_results);
+            while let Ok(result) = rx.try_recv() {
+                results.push(result);
+            }
+            // Those of this engine's own workers come first, and each frees one
+            // of its slots. Then what remote runners said of their tasks,
+            // which held none of them: dagron-api keeps each word, and this
+            // engine applies it as its own, and drops it once applied.
+            let local_results = results.len();
+            let mut runner_words: Vec<(String, i64)> = Vec::new();
+            for word in db::take_runner_results(&pool, &worker_id, runner_results::PER_TICK).await? {
+                runner_words.push((word.task_id.clone(), word.fence));
+                if let Some(result) = runner_results::as_task_result(word) {
+                    results.push(result);
+                }
+            }
+            // An executor sends its last chunks (and the sealed, whole-redacted
+            // log) before its result, so anything for these results is queued by
+            // now. Write it while the tasks are still `running`, however short a
+            // time it has waited: once terminal, the status guard refuses the
+            // append. A result is so never recorded ahead of its log, short of an
+            // append that fails, which is logged and not held for.
+            if !results.is_empty() {
+                logs.take(&mut log_rx);
+                logs.write_for(&pool, results.iter().map(|r| r.task_id.as_str()))
+                    .await;
+            }
+            for (nth, mut result) in results.into_iter().enumerate() {
+                // Executor finished → drained here (A-5). Before the completion
+                // wake this sat at "remainder of the poll interval" for every
+                // locally-run task; it should now track tick cost alone.
+                metrics.observe_result_wait(result.finished.elapsed().as_secs_f64());
+                if nth < local_results {
+                    in_flight = in_flight.saturating_sub(1);
+                }
+                // Its work is over, whatever follows. By the fence: a teardown of
+                // this task carries a later one, and is not what was kept.
+                if held.get(&result.task_id).is_some_and(|(fence, _)| *fence == result.fence) {
+                    held.remove(&result.task_id);
                 }
 
-                // `defer:` — the command that just succeeded was a *submit*, not
-                // the work. Park the row on the remote job it named instead of
-                // completing the task: claim dropped, lease NULLed, still
-                // `running`, handle on the row. A sweep resolves it later.
-                //
-                // Structurally a sibling of the `repeat:` branch above — same
-                // place, same `task_spec` off the dispatch payload, same
-                // `continue` past `mark_task_succeeded`.
-                //
-                // A submit that succeeded but named no handle is a **failure**,
-                // and deliberately so: succeeding the task would advance
-                // dependents on work that has not happened, which is the exact
-                // silent-success the `wait: { url: … }` sensor already gets
-                // wrong. Failing it is loud, costs one attempt, and retries.
-                if let Some(def) = task_spec.as_ref().and_then(|s| s.defer.clone()) {
-                    let output = result.output.clone().unwrap_or_default();
-                    match dag::parse_handle(&output) {
-                        Some(handle) => {
-                            let next_poll_at = dag::delayed_retry_at(def.poll_secs);
-                            let deadline_at = def.max_wait_secs.map(dag::delayed_retry_at);
-                            let endpoint = std::env::var("DAGRON_DEFER_ENDPOINT").ok();
-                            if db::park_external(
-                                &pool,
-                                &result.task_id,
-                                result.fence,
-                                &def.kind,
-                                &handle,
-                                endpoint.as_deref(),
-                                &next_poll_at,
-                                deadline_at.as_deref(),
-                            )
+                // What it said it spent of a model's tokens: a line of its output,
+                // taken out of it in every build, and kept, with its
+                // reservation given back, where the build keeps the meter. A
+                // failure to keep it is not the task's: a reservation not given
+                // back is taken as spent by the next one against its run. One the
+                // executor had no room to start spent nothing, and is given back
+                // whole before it goes back to the queue to reserve again.
+                let reported = if result.teardown {
+                    None
+                } else if result.backpressure && !result.success {
+                    Some(0)
+                } else {
+                    result
+                        .output
+                        .as_mut()
+                        .and_then(dagron_core::tokens::take_report)
+                };
+                #[cfg(feature = "enterprise")]
+                {
+                    let reserves = result.spec.as_deref().is_some_and(|s| s.tokens.is_some());
+                    if !result.teardown && (reserves || reported.is_some()) {
+                        if let Err(e) = dagron_core::tokens::settle(
+                            &pool,
+                            &result.task_id,
+                            result.fence,
+                            reserves,
+                            reported,
+                        )
+                        .await
+                        {
+                            warn!(task_id = %result.task_id, error = %e, "keeping what a task spent of its tokens failed");
+                        }
+                    }
+                }
+                #[cfg(not(feature = "enterprise"))]
+                let _ = reported;
+
+                // Work its worker gave up on its fence: its lease went unrenewed
+                // for half its length, and may have lapsed since, the task handed
+                // to another engine. Nothing of it is written: not a failure, not
+                // a stop. The lease sweep hands the task on once the lease has
+                // lapsed, and counts a lost worker. A result the work reached
+                // before the fence is not marked so, and is applied as ever.
+                if result.fenced {
+                    metrics.inc_worker_self_fenced();
+                    warn!(
+                        task_id = %result.task_id, fence = result.fence, stopped = ?result.stopped,
+                        "self-fenced: the task's lease was not renewed in time; its work was told to stop \
+                         (stopped: Unseen means that was not confirmed, and it may still be running) and \
+                         its result is not recorded"
+                    );
+                    continue;
+                }
+
+                // Work that stopped because it was told to: a task asked to stop,
+                // a claim that was lost, or a teardown alone. It is no result of
+                // the task's, so none of what follows applies to it. A task that
+                // was asked to stop is cancelled once its work was seen gone, and
+                // its run ends with the last such task: that, and not the cancel,
+                // is what lets a run waiting on its concurrency key in, what a
+                // retry or a re-run of the task waits for, and when the run's end
+                // is posted. One whose stop was not confirmed within its bound
+                // (the task's grace and `STOP_CONFIRM_SECS` past it) is cancelled
+                // too, so that no cancel waits for good, and says so: its output,
+                // its log and its run's output say the stop was not confirmed,
+                // and why. Its worker goes on stopping it in the background, and
+                // its next dispatch, if it has one, starts nothing while what this
+                // attempt left is still there. A claim lost any other way has a
+                // row that is another's now: nothing is written.
+                match result.stopped {
+                    worker::Stopped::No => {}
+                    worker::Stopped::Gone => {
+                        if db::settle_stopped_task(&pool, &result.task_id, &result.worker_id, result.fence)
                             .await?
-                            {
+                        {
+                            info!(
+                                task_id = %result.task_id, teardown = result.teardown,
+                                "the task was asked to stop and its work is gone: cancelled"
+                            );
+                            newly_terminal = true;
+                        }
+                        continue;
+                    }
+                    worker::Stopped::Unseen => {
+                        let note = unconfirmed_stop_note(result.output.as_deref());
+                        // Into its log while the task is still `running`: once
+                        // terminal, the log refuses it.
+                        note_failure(&pool, &result.task_id, result.fence, &note).await;
+                        if db::settle_unconfirmed_stop(
+                            &pool,
+                            &result.task_id,
+                            &result.worker_id,
+                            result.fence,
+                            &note,
+                        )
+                        .await?
+                        {
+                            warn!(
+                                task_id = %result.task_id, teardown = result.teardown,
+                                reason = result.output.as_deref().unwrap_or(""),
+                                "the task was asked to stop and its stop was not confirmed in time: \
+                                 cancelled, said to be unconfirmed; its work is still being stopped \
+                                 in the background"
+                            );
+                            newly_terminal = true;
+                        }
+                        continue;
+                    }
+                }
+
+                if result.success {
+                    // Loop operator (`repeat:`): a successful iteration only counts
+                    // as task success once `until` holds. Otherwise the task is
+                    // re-queued (reusing the retry machinery: fence-guarded ready +
+                    // scheduled_at delay; `attempt` doubles as the iteration count),
+                    // and after max_iterations the loop fails loudly — a condition
+                    // that never came true is an error, not a success.
+                    // The spec rode the dispatch payload and came back on the
+                    // result (B-4) — `repeat` (below) and `cache` (the memo write
+                    // after success) read from it with no DB round trip and no
+                    // re-parse per completion.
+                    let task_spec: Option<dag::TaskSpec> = result.spec.take().map(|b| *b);
+                    let repeat = task_spec.as_ref().and_then(|s| s.repeat.clone());
+                    if let Some(rep) = repeat {
+                        let iteration = result.attempt + 1; // the iteration that just ran
+                        let output = result.output.clone().unwrap_or_default();
+                        // One decision function, two callers: this path, and the
+                        // sub-workflow sweep in `db::reconcile_subworkflows`. They
+                        // share no machinery — this one holds a worker claim and a
+                        // fence, that one holds a parked row nobody owns — so the
+                        // decision is the only thing that *can* be shared, and two
+                        // copies of a loop operator is how the two come to disagree
+                        // about when a loop is over.
+                        match rep.decide(&output, iteration) {
+                            dag::RepeatDecision::Done => {} // fall through to success
+                            dag::RepeatDecision::Again { delay_secs } => {
+                                // Shared, panic-free retry-time computation: an
+                                // unbounded `delay_secs` would otherwise panic
+                                // `TimeDelta::seconds`.
+                                let retry_at = dag::delayed_retry_at(delay_secs);
                                 info!(
                                     task_id = %result.task_id,
-                                    kind = %def.kind,
-                                    %handle,
-                                    poll_secs = def.poll_secs,
-                                    "submitted — parked on the remote job (holding no worker)"
+                                    iteration,
+                                    max_iterations = rep.max_iterations,
+                                    delay_secs,
+                                    "repeat.until not yet satisfied — re-queueing iteration"
                                 );
-                            } else {
-                                // The fence did not hold: this attempt's lease
-                                // was reclaimed while the submit ran. The row
-                                // belongs to a newer attempt now, and the job
-                                // this one started is an orphan — say so, because
-                                // a cluster running work nobody is watching is
-                                // worth a line in the log.
-                                warn!(
-                                    task_id = %result.task_id, %handle,
-                                    "submit finished on a reclaimed lease — remote job is \
-                                     orphaned and will not be polled by this row"
-                                );
-                                // Or the task was asked to stop while its
-                                // submit ran: a park is refused then too, and
-                                // the claim is still this engine's to settle.
-                                if db::settle_stopped_task(
+                                db::retry_task(
                                     &pool,
                                     &result.task_id,
                                     &result.worker_id,
                                     result.fence,
+                                    result.output,
+                                    retry_at,
+                                    // This iteration's output is about to be
+                                    // overwritten by the next one; `retry_task`
+                                    // keeps a bounded tail of it so the log can
+                                    // show the whole loop rather than its last
+                                    // pass (dagron_core::attempt_log).
+                                    dagron_core::attempt_log::AttemptEnd::Iteration,
+                                )
+                                .await?;
+                                continue;
+                            }
+                            dag::RepeatDecision::Fail { reason } => {
+                                info!(task_id = %result.task_id, iteration, %reason, "repeat loop failed");
+                                note_failure(&pool, &result.task_id, result.fence, &reason).await;
+                                if db::mark_task_failed(
+                                    &pool,
+                                    &result.task_id,
+                                    &result.worker_id,
+                                    result.fence,
+                                    Some(reason),
                                 )
                                 .await?
                                 {
+                                    task_finished(&metrics, &seams, &result.task_id, false).await;
                                     newly_terminal = true;
                                 }
+                                continue;
                             }
-                            continue;
                         }
-                        None => {
-                            let reason = format!(
-                                "defer.kind '{}': the submit exited 0 but printed no `{}<handle>` \
-                                 line, so there is no remote job to wait for. The command must \
-                                 print the handle its submission returned.",
-                                def.kind,
-                                dag::HANDLE_PREFIX
-                            );
-                            warn!(task_id = %result.task_id, "deferred submit named no handle");
-                            note_failure(&pool, &result.task_id, result.fence, &reason).await;
-                            if db::mark_task_failed(
-                                &pool,
-                                &result.task_id,
-                                &result.worker_id,
-                                result.fence,
-                                Some(reason),
-                            )
-                            .await?
-                            {
-                                task_finished(&metrics, &seams, &result.task_id, false).await;
-                                newly_terminal = true;
+                    }
+
+                    // `defer:` — the command that just succeeded was a *submit*, not
+                    // the work. Park the row on the remote job it named instead of
+                    // completing the task: claim dropped, lease NULLed, still
+                    // `running`, handle on the row. A sweep resolves it later.
+                    //
+                    // Structurally a sibling of the `repeat:` branch above — same
+                    // place, same `task_spec` off the dispatch payload, same
+                    // `continue` past `mark_task_succeeded`.
+                    //
+                    // A submit that succeeded but named no handle is a **failure**,
+                    // and deliberately so: succeeding the task would advance
+                    // dependents on work that has not happened, which is the exact
+                    // silent-success the `wait: { url: … }` sensor already gets
+                    // wrong. Failing it is loud, costs one attempt, and retries.
+                    if let Some(def) = task_spec.as_ref().and_then(|s| s.defer.clone()) {
+                        let output = result.output.clone().unwrap_or_default();
+                        match dag::parse_handle(&output) {
+                            Some(handle) => {
+                                let next_poll_at = dag::delayed_retry_at(def.poll_secs);
+                                let deadline_at = def.max_wait_secs.map(dag::delayed_retry_at);
+                                let endpoint = std::env::var("DAGRON_DEFER_ENDPOINT").ok();
+                                if db::park_external(
+                                    &pool,
+                                    &result.task_id,
+                                    result.fence,
+                                    &def.kind,
+                                    &handle,
+                                    endpoint.as_deref(),
+                                    &next_poll_at,
+                                    deadline_at.as_deref(),
+                                )
+                                .await?
+                                {
+                                    info!(
+                                        task_id = %result.task_id,
+                                        kind = %def.kind,
+                                        %handle,
+                                        poll_secs = def.poll_secs,
+                                        "submitted — parked on the remote job (holding no worker)"
+                                    );
+                                } else {
+                                    // The fence did not hold: this attempt's lease
+                                    // was reclaimed while the submit ran. The row
+                                    // belongs to a newer attempt now, and the job
+                                    // this one started is an orphan — say so, because
+                                    // a cluster running work nobody is watching is
+                                    // worth a line in the log.
+                                    warn!(
+                                        task_id = %result.task_id, %handle,
+                                        "submit finished on a reclaimed lease — remote job is \
+                                         orphaned and will not be polled by this row"
+                                    );
+                                    // Or the task was asked to stop while its
+                                    // submit ran: a park is refused then too, and
+                                    // the claim is still this engine's to settle.
+                                    if db::settle_stopped_task(
+                                        &pool,
+                                        &result.task_id,
+                                        &result.worker_id,
+                                        result.fence,
+                                    )
+                                    .await?
+                                    {
+                                        newly_terminal = true;
+                                    }
+                                }
+                                continue;
                             }
-                            continue;
+                            None => {
+                                let reason = format!(
+                                    "defer.kind '{}': the submit exited 0 but printed no `{}<handle>` \
+                                     line, so there is no remote job to wait for. The command must \
+                                     print the handle its submission returned.",
+                                    def.kind,
+                                    dag::HANDLE_PREFIX
+                                );
+                                warn!(task_id = %result.task_id, "deferred submit named no handle");
+                                note_failure(&pool, &result.task_id, result.fence, &reason).await;
+                                if db::mark_task_failed(
+                                    &pool,
+                                    &result.task_id,
+                                    &result.worker_id,
+                                    result.fence,
+                                    Some(reason),
+                                )
+                                .await?
+                                {
+                                    task_finished(&metrics, &seams, &result.task_id, false).await;
+                                    newly_terminal = true;
+                                }
+                                continue;
+                            }
                         }
                     }
-                }
 
-                info!(task_id = %result.task_id, "task succeeded");
-                // Keep the output for the memo write below — `mark_task_succeeded`
-                // consumes `result.output`, and the memo must not be written until
-                // that fenced mutation has actually landed.
-                let memo_output = task_spec
-                    .as_ref()
-                    .filter(|s| s.cache.is_some())
-                    .map(|_| result.output.clone().unwrap_or_default());
-                let marked = db::mark_task_succeeded(
-                    &pool,
-                    &result.task_id,
-                    &result.worker_id,
-                    result.fence,
-                    result.output,
-                )
-                .await?;
-                // Post-success side effects — the memoization write (#22) and the
-                // `produces:` dataset ledger — run **only when the fence held**.
-                // A reclaimed attempt's late result gets `marked == false`, and
-                // must neither poison the cache with a stale output nor fabricate
-                // lineage. Both are best-effort: a failure here never fails the
-                // run. Only tasks that use a feature pay for the name lookup.
-                if marked {
-                    task_finished(&metrics, &seams, &result.task_id, true).await;
-                    newly_terminal = true;
-                    let needs_wf = task_spec
+                    info!(task_id = %result.task_id, "task succeeded");
+                    // Keep the output for the memo write below — `mark_task_succeeded`
+                    // consumes `result.output`, and the memo must not be written until
+                    // that fenced mutation has actually landed.
+                    let memo_output = task_spec
                         .as_ref()
-                        .is_some_and(|s| s.cache.is_some() || !s.produces.is_empty());
-                    let wf = if needs_wf {
-                        db::workflow_name_for_task(&pool, &result.task_id)
-                            .await
-                            .ok()
-                            .flatten()
-                            .unwrap_or_default()
-                    } else {
-                        String::new()
-                    };
-                    if let (Some(spec), Some(cache), Some(output)) = (
-                        task_spec.as_ref(),
-                        task_spec.as_ref().and_then(|s| s.cache.as_ref()),
-                        memo_output,
-                    ) {
-                        if let Err(e) =
-                            db::memo_store(&pool, &wf, &spec.name, &cache.key, &output).await
-                        {
-                            tracing::warn!(error = %e, task_id = %result.task_id, "memo store failed (best-effort)");
-                        }
-                    }
-                    if let Some(spec) = task_spec.as_ref() {
-                        record_produces(
-                            &pool,
-                            &metrics,
-                            &wf,
-                            &result.task_id,
-                            &spec.name,
-                            &spec.produces,
-                        )
-                        .await;
-                    }
-                }
-            } else {
-                // ── Back-pressure ────────────────────────────────────────────
-                // The executor refused to start this for lack of capacity — a
-                // pod a full namespace quota would not admit. Nothing ran, so
-                // it is settled before anything below can treat it as a failed
-                // attempt: there is no attempt to number, no failure text to
-                // classify and no retry budget to spend. The task goes back to
-                // the queue with its attempt given back, or, once it has waited
-                // out `DAGRON_QUOTA_WAIT_MAX_SECS`, fails for good.
-                if result.backpressure {
-                    match quota_wait::settle(
-                        &pool,
-                        &metrics,
-                        &seams,
-                        quota_wait_max_secs,
-                        gangs_on,
-                        &result,
-                    )
-                    .await?
-                    {
-                        // Like a scheduled retry, a requeue unblocks nothing
-                        // now, and a stale fence changed nothing at all.
-                        quota_wait::Settled::Requeued | quota_wait::Settled::Stale => continue,
-                        quota_wait::Settled::Expired => {
-                            newly_terminal = true;
-                            continue;
-                        }
-                        // A task that does not wait (the bound is 0, or it is a
-                        // gang member and gangs are claimed as a unit) fails
-                        // the ordinary way, below.
-                        quota_wait::Settled::NotApplicable => {}
-                    }
-                }
-
-                // attempt + 1 = the attempt number that just ran (claim_ready increments
-                // the counter in the DB, but the snapshot we received is pre-claim).
-                let actual_attempt = result.attempt + 1;
-
-                // ── Fault attribution ────────────────────────────────────────
-                // What broke, decided before whether another attempt is worth
-                // anything. The classifier reads the failure text the executor
-                // already handed back, so this costs one scan of a string that
-                // is in hand — no extra DB read, no log fetch, nothing that can
-                // make the retry path slower or more fallible than it was.
-                //
-                // Classification never *blocks* the transition: an unmatched
-                // failure is `None`, which resolves the budget to
-                // `max_attempts` — exactly the pre-attribution behaviour.
-                let classification = result
-                    .output
-                    .as_deref()
-                    .and_then(dagron_core::fault::classify_text);
-                let fault_class = classification.as_ref().map(|c| c.class);
-                // The class is read off what the task printed, and it can buy
-                // attempts: its default budget stands in for the task's own
-                // `max_attempts`. A task of a run that is not trusted prints
-                // what its author likes, so its class is recorded, and
-                // decides nothing.
-                let deciding_class = if result.confined { None } else { fault_class };
-                // The author's per-class budget, if they wrote one for *this*
-                // class. Read off the spec that already rode the dispatch
-                // payload (B-4) — no re-parse of the row's input JSON.
-                let budget_override = deciding_class.and_then(|c| {
-                    result
-                        .spec
-                        .as_ref()
-                        .and_then(|s| s.retry_budgets.get(c.as_str()).copied())
-                });
-                if let Some(c) = classification.as_ref() {
-                    metrics.inc_fault(c.class);
-                    // Fenced like the transition below it, and best-effort: a
-                    // lost breadcrumb must never cost a state transition, and a
-                    // stale attempt's write is rejected by the fence rather
-                    // than relabelling the newer attempt's failure.
-                    if let Err(e) = db::record_task_fault(
-                        &pool,
-                        &result.task_id,
-                        &result.worker_id,
-                        result.fence,
-                        c.class,
-                        Some(c.evidence.as_str()),
-                        c.confidence,
-                    )
-                    .await
-                    {
-                        tracing::warn!(
-                            error = %e, task_id = %result.task_id,
-                            "recording fault attribution failed (best-effort)"
-                        );
-                    }
-                }
-                // The budget actually in force, resolved once so the log can
-                // say which number it used: "not retrying, budget 1 for
-                // nan-loss" is an answer; "not retrying" is not.
-                let budget = dagron_core::models::effective_budget(
-                    result.max_attempts,
-                    deciding_class,
-                    budget_override,
-                );
-
-                // Normally retry while the budget allows, but a `timeout_secs`
-                // deadline kill on a task with `retry_on_timeout: false` fails at
-                // once — a timeout usually recurs (#24).
-                // Nor a failure whose process was not seen to go (`retryable`): its
-                // next attempt could run beside it.
-                if result.retryable && dagron_core::models::should_retry_failed_with_class(
-                    actual_attempt,
-                    result.max_attempts,
-                    result.timed_out,
-                    result.retry_on_timeout,
-                    deciding_class,
-                    budget_override,
-                ) {
-                    // Exponential backoff: base * 2^(attempt-1), capped at 2^10 doublings
-                    // and clamped to the spec's optional retry_max_delay_secs ceiling.
-                    let shift = (actual_attempt as u32).saturating_sub(1).min(10);
-                    let mut delay_secs = result.retry_delay_secs.saturating_mul(1u64 << shift);
-                    if let Some(cap) = result.retry_max_delay_secs {
-                        delay_secs = delay_secs.min(cap);
-                    }
-                    let delay_i64 = i64::try_from(delay_secs).unwrap_or(i64::MAX);
-                    let retry_at = (chrono::Utc::now()
-                        + chrono::TimeDelta::seconds(delay_i64))
-                    .to_rfc3339();
-                    info!(
-                        task_id = %result.task_id,
-                        attempt = actual_attempt,
-                        max_attempts = result.max_attempts,
-                        budget,
-                        fault_class = fault_class.map(|c| c.as_str()).unwrap_or("unclassified"),
-                        retry_in_secs = delay_secs,
-                        "task failed — scheduling retry"
-                    );
-                    metrics.inc_retried();
-                    db::retry_task(
+                        .filter(|s| s.cache.is_some())
+                        .map(|_| result.output.clone().unwrap_or_default());
+                    let marked = db::mark_task_succeeded(
                         &pool,
                         &result.task_id,
                         &result.worker_id,
                         result.fence,
                         result.output,
-                        retry_at,
-                        // Same overwrite, different reason: without a retained
-                        // tail the attempts that explain the failure are gone
-                        // and only the one that eventually passed is readable.
-                        dagron_core::attempt_log::AttemptEnd::Failed,
                     )
                     .await?;
-                } else {
-                    // Terminal failure. Either attempts are exhausted, or the task
-                    // timed out and opted out of timeout retries (#24) — record
-                    // which so an operator can tell a budget-exhausted task from a
-                    // deliberate no-retry-on-timeout one.
-                    let not_retried_due_to_timeout = result.timed_out && !result.retry_on_timeout;
-                    info!(
-                        task_id = %result.task_id,
-                        attempt = actual_attempt,
-                        max_attempts = result.max_attempts,
-                        // The budget in force and what set it — the difference
-                        // between "we gave up" and "we deliberately did not
-                        // spend eight more GPU-hours reproducing a NaN".
-                        budget,
-                        fault_class = fault_class.map(|c| c.as_str()).unwrap_or("unclassified"),
-                        fault_disposition = fault_class
-                            .map(|c| c.disposition().as_str())
-                            .unwrap_or("unclassified"),
-                        timed_out = result.timed_out,
-                        not_retried_due_to_timeout,
-                        retryable = result.retryable,
-                        "task failed — not retrying"
-                    );
-                    if db::mark_task_failed(
-                        &pool,
-                        &result.task_id,
-                        &result.worker_id,
-                        result.fence,
-                        result.output,
-                    )
-                    .await?
-                    {
-                        task_finished(&metrics, &seams, &result.task_id, false).await;
+                    // Post-success side effects — the memoization write (#22) and the
+                    // `produces:` dataset ledger — run **only when the fence held**.
+                    // A reclaimed attempt's late result gets `marked == false`, and
+                    // must neither poison the cache with a stale output nor fabricate
+                    // lineage. Both are best-effort: a failure here never fails the
+                    // run. Only tasks that use a feature pay for the name lookup.
+                    if marked {
+                        task_finished(&metrics, &seams, &result.task_id, true).await;
                         newly_terminal = true;
+                        let needs_wf = task_spec
+                            .as_ref()
+                            .is_some_and(|s| s.cache.is_some() || !s.produces.is_empty());
+                        let wf = if needs_wf {
+                            db::workflow_name_for_task(&pool, &result.task_id)
+                                .await
+                                .ok()
+                                .flatten()
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        if let (Some(spec), Some(cache), Some(output)) = (
+                            task_spec.as_ref(),
+                            task_spec.as_ref().and_then(|s| s.cache.as_ref()),
+                            memo_output,
+                        ) {
+                            if let Err(e) =
+                                db::memo_store(&pool, &wf, &spec.name, &cache.key, &output).await
+                            {
+                                tracing::warn!(error = %e, task_id = %result.task_id, "memo store failed (best-effort)");
+                            }
+                        }
+                        if let Some(spec) = task_spec.as_ref() {
+                            record_produces(
+                                &pool,
+                                &metrics,
+                                &wf,
+                                &result.task_id,
+                                &spec.name,
+                                &spec.produces,
+                            )
+                            .await;
+                        }
                     }
-                    // Die-together: a failed gang member takes its siblings
-                    // with it (their heartbeats lose the fenced claim and
-                    // abort). The gang retries as a unit via run-level rerun.
-                    if gangs_on {
-                        match db::cancel_gang_siblings(&pool, &result.task_id).await {
-                            Ok(0) => {}
-                            Ok(n) => info!(task_id = %result.task_id, cancelled = n, "gang member failed — siblings cancelled"),
-                            Err(e) => tracing::warn!(error = %e, "gang sibling cancel failed"),
+                } else {
+                    // ── Back-pressure ────────────────────────────────────────────
+                    // The executor refused to start this for lack of capacity — a
+                    // pod a full namespace quota would not admit. Nothing ran, so
+                    // it is settled before anything below can treat it as a failed
+                    // attempt: there is no attempt to number, no failure text to
+                    // classify and no retry budget to spend. The task goes back to
+                    // the queue with its attempt given back, or, once it has waited
+                    // out `DAGRON_QUOTA_WAIT_MAX_SECS`, fails for good.
+                    if result.backpressure {
+                        match quota_wait::settle(
+                            &pool,
+                            &metrics,
+                            &seams,
+                            quota_wait_max_secs,
+                            gangs_on,
+                            &result,
+                        )
+                        .await?
+                        {
+                            // Like a scheduled retry, a requeue unblocks nothing
+                            // now, and a stale fence changed nothing at all.
+                            quota_wait::Settled::Requeued | quota_wait::Settled::Stale => continue,
+                            quota_wait::Settled::Expired => {
+                                newly_terminal = true;
+                                continue;
+                            }
+                            // A task that does not wait (the bound is 0, or it is a
+                            // gang member and gangs are claimed as a unit) fails
+                            // the ordinary way, below.
+                            quota_wait::Settled::NotApplicable => {}
+                        }
+                    }
+
+                    // attempt + 1 = the attempt number that just ran (claim_ready increments
+                    // the counter in the DB, but the snapshot we received is pre-claim).
+                    let actual_attempt = result.attempt + 1;
+
+                    // ── Fault attribution ────────────────────────────────────────
+                    // What broke, decided before whether another attempt is worth
+                    // anything. The classifier reads the failure text the executor
+                    // already handed back, so this costs one scan of a string that
+                    // is in hand — no extra DB read, no log fetch, nothing that can
+                    // make the retry path slower or more fallible than it was.
+                    //
+                    // Classification never *blocks* the transition: an unmatched
+                    // failure is `None`, which resolves the budget to
+                    // `max_attempts` — exactly the pre-attribution behaviour.
+                    let Attribution {
+                        classification,
+                        deciding_class,
+                        budget_override,
+                    } = attribution(&result);
+                    let fault_class = classification.as_ref().map(|c| c.class);
+                    if let Some(c) = classification.as_ref() {
+                        metrics.inc_fault(c.class);
+                        // Fenced like the transition below it, and best-effort: a
+                        // lost breadcrumb must never cost a state transition, and a
+                        // stale attempt's write is rejected by the fence rather
+                        // than relabelling the newer attempt's failure.
+                        if let Err(e) = db::record_task_fault(
+                            &pool,
+                            &result.task_id,
+                            &result.worker_id,
+                            result.fence,
+                            c.class,
+                            Some(c.evidence.as_str()),
+                            c.confidence,
+                        )
+                        .await
+                        {
+                            tracing::warn!(
+                                error = %e, task_id = %result.task_id,
+                                "recording fault attribution failed (best-effort)"
+                            );
+                        }
+                    }
+                    // The budget actually in force, resolved once so the log can
+                    // say which number it used: "not retrying, budget 1 for
+                    // nan-loss" is an answer; "not retrying" is not.
+                    let budget = dagron_core::models::effective_budget(
+                        result.max_attempts,
+                        deciding_class,
+                        budget_override,
+                    );
+
+                    // Normally retry while the budget allows, but a `timeout_secs`
+                    // deadline kill on a task with `retry_on_timeout: false` fails at
+                    // once — a timeout usually recurs (#24).
+                    // Nor a failure whose process was not seen to go (`retryable`): its
+                    // next attempt could run beside it.
+                    if result.retryable && dagron_core::models::should_retry_failed_with_class(
+                        actual_attempt,
+                        result.max_attempts,
+                        result.timed_out,
+                        result.retry_on_timeout,
+                        deciding_class,
+                        budget_override,
+                    ) {
+                        // Exponential backoff: base * 2^(attempt-1), capped at 2^10 doublings
+                        // and clamped to the spec's optional retry_max_delay_secs ceiling.
+                        let shift = (actual_attempt as u32).saturating_sub(1).min(10);
+                        let mut delay_secs = result.retry_delay_secs.saturating_mul(1u64 << shift);
+                        if let Some(cap) = result.retry_max_delay_secs {
+                            delay_secs = delay_secs.min(cap);
+                        }
+                        let delay_i64 = i64::try_from(delay_secs).unwrap_or(i64::MAX);
+                        let retry_at = (chrono::Utc::now()
+                            + chrono::TimeDelta::seconds(delay_i64))
+                        .to_rfc3339();
+                        info!(
+                            task_id = %result.task_id,
+                            attempt = actual_attempt,
+                            max_attempts = result.max_attempts,
+                            budget,
+                            fault_class = fault_class.map(|c| c.as_str()).unwrap_or("unclassified"),
+                            retry_in_secs = delay_secs,
+                            "task failed — scheduling retry"
+                        );
+                        metrics.inc_retried();
+                        db::retry_task(
+                            &pool,
+                            &result.task_id,
+                            &result.worker_id,
+                            result.fence,
+                            result.output,
+                            retry_at,
+                            // Same overwrite, different reason: without a retained
+                            // tail the attempts that explain the failure are gone
+                            // and only the one that eventually passed is readable.
+                            dagron_core::attempt_log::AttemptEnd::Failed,
+                        )
+                        .await?;
+                    } else {
+                        // Terminal failure. Either attempts are exhausted, or the task
+                        // timed out and opted out of timeout retries (#24) — record
+                        // which so an operator can tell a budget-exhausted task from a
+                        // deliberate no-retry-on-timeout one.
+                        let not_retried_due_to_timeout = result.timed_out && !result.retry_on_timeout;
+                        info!(
+                            task_id = %result.task_id,
+                            attempt = actual_attempt,
+                            max_attempts = result.max_attempts,
+                            // The budget in force and what set it — the difference
+                            // between "we gave up" and "we deliberately did not
+                            // spend eight more GPU-hours reproducing a NaN".
+                            budget,
+                            fault_class = fault_class.map(|c| c.as_str()).unwrap_or("unclassified"),
+                            fault_disposition = fault_class
+                                .map(|c| c.disposition().as_str())
+                                .unwrap_or("unclassified"),
+                            timed_out = result.timed_out,
+                            not_retried_due_to_timeout,
+                            retryable = result.retryable,
+                            "task failed — not retrying"
+                        );
+                        // A failure whose process was not seen to go
+                        // (`end_unconfirmed`) is said so, as a stop not confirmed
+                        // is (`unconfirmed_stop_note`), under this attempt's
+                        // fence: what it started may still be running, and a
+                        // recovery of an action's apply run waits on that.
+                        if db::mark_task_failed(
+                            &pool,
+                            &result.task_id,
+                            &result.worker_id,
+                            result.fence,
+                            failure_output(result.end_unconfirmed, result.output),
+                        )
+                        .await?
+                        {
+                            task_finished(&metrics, &seams, &result.task_id, false).await;
+                            newly_terminal = true;
+                        }
+                        // Die-together: a failed gang member takes its siblings
+                        // with it (their heartbeats lose the fenced claim and
+                        // abort). The gang retries as a unit via run-level rerun.
+                        if gangs_on {
+                            match db::cancel_gang_siblings(&pool, &result.task_id).await {
+                                Ok(0) => {}
+                                Ok(n) => info!(task_id = %result.task_id, cancelled = n, "gang member failed — siblings cancelled"),
+                                Err(e) => tracing::warn!(error = %e, "gang sibling cancel failed"),
+                            }
                         }
                     }
                 }
             }
-        }
-        // Applied, each one, or nothing to apply it to: dropped by its fence.
-        // An engine that dies before this leaves them to be taken again once
-        // a minute has gone by, and applying one twice changes nothing.
-        db::drop_runner_results(&pool, &runner_words).await?;
+            // Applied, each one, or nothing to apply it to: dropped by its fence.
+            // An engine that dies before this leaves them to be taken again once
+            // a minute has gone by, and applying one twice changes nothing.
+            db::drop_runner_results(&pool, &runner_words).await?;
 
-        // ── Step 5: finalize any runs whose tasks are all terminal ──────────
-        // Among the runs this loop was told of since it last looked: a
-        // notification names the run a task changed state in, so a run can
-        // have ended only if it was named. That is a question of those runs
-        // by their keys, where it was a join of every running run to all its
-        // tasks, on every tick of every replica. Asked for here and not where
-        // the tick began, so that what this tick's own marks sent is in it.
-        let woken = match waker.take_woken().await {
-            _ if reap_interval.is_zero() => db::Woken::All,
-            woken => woken,
-        };
-        let mut ended = db::reap_woken(&pool, &woken).await?;
-        // The net under a notification nobody took: every running run is
-        // looked at in turn, a slice a pass. A tick that looked at them all
-        // has no need of it. One engine a window takes the slice, from
-        // where the engine before it left off: the slot keeps
-        // the cursor, so the running runs are walked once an installation,
-        // not once an engine. With no slot to keep it (SQLite, or
-        // `SWEEP_SHARE=off`), this engine keeps its own.
-        let reap_now = std::time::Instant::now();
-        if woken == db::Woken::All {
-            // The full reap looked at every run: a window of the slice's, run
-            // here (at a start, after a take that failed, or every tick with
-            // `REAP_INTERVAL_MS=0`).
-            // Stamped as the pass is counted, a window at a time, not each
-            // tick, or no window would ever come due to count.
-            if sweep_clock.due(Sweep::Reap, reap_now) {
-                metrics.sweep_ran(Sweep::Reap, std::time::Duration::ZERO, 0);
-                sweep_clock.ran(Sweep::Reap, reap_now);
-            }
-        } else if sweep_clock.due(Sweep::Reap, reap_now) {
-            let slot = if sweep_clock.share() {
-                let wanted = [(Sweep::Reap.name(), sweep_clock.slot_secs(Sweep::Reap))];
-                db::claim_sweep_slots(&pool, &worker_id, &wanted)
-                    .await?
-                    .pop()
-            } else {
-                Some(db::SweepSlot {
-                    name: Sweep::Reap.name().to_string(),
-                    turn: 0,
-                    cursor: None,
-                })
+            // ── Step 5: finalize any runs whose tasks are all terminal ──────────
+            // Among the runs this loop was told of since it last looked: a
+            // notification names the run a task changed state in, so a run can
+            // have ended only if it was named. That is a question of those runs
+            // by their keys, where it was a join of every running run to all its
+            // tasks, on every tick of every replica. Asked for here and not where
+            // the tick began, so that what this tick's own marks sent is in it.
+            let woken = match waker.take_woken().await {
+                _ if reap_interval.is_zero() => db::Woken::All,
+                woken => woken,
             };
-            // Timed from when the claim came back, as the tick's sweeps are
-            // (`SweepClock::take`).
-            sweep_clock.ran(Sweep::Reap, std::time::Instant::now());
-            match slot {
-                None => metrics.sweep_elsewhere(Sweep::Reap),
-                Some(slot) => {
-                    let pass = std::time::Instant::now();
-                    let after = if slot.turn > 0 {
-                        slot.cursor
-                    } else {
-                        reap_after.take()
-                    };
-                    let (swept, next) = db::reap_slice(&pool, after.as_deref(), REAP_SLICE).await?;
-                    if slot.turn > 0 {
-                        // At the turn it was taken at: an engine that stalled
-                        // since writes nothing over the walk of the one after.
-                        db::set_sweep_cursor(&pool, Sweep::Reap.name(), slot.turn, next.as_deref())
-                            .await?;
-                    }
-                    reap_after = next;
-                    metrics.sweep_ran(Sweep::Reap, pass.elapsed(), swept.len());
-                    if !swept.is_empty() {
-                        // Most often a change that notified nobody. Now and then
-                        // a run whose own notification was still on its way.
-                        tracing::debug!(
-                            runs = swept.len(),
-                            "the sweep ended runs before any notification that named them was taken"
-                        );
-                        metrics.add_reaped_by_sweep(swept.len());
-                        ended.extend(swept);
+            let mut ended = db::reap_woken(&pool, &woken).await?;
+            // The net under a notification nobody took: every running run is
+            // looked at in turn, a slice a pass. A tick that looked at them all
+            // has no need of it. One engine a window takes the slice, from
+            // where the engine before it left off: the slot keeps
+            // the cursor, so the running runs are walked once an installation,
+            // not once an engine. With no slot to keep it (SQLite, or
+            // `SWEEP_SHARE=off`), this engine keeps its own.
+            let reap_now = std::time::Instant::now();
+            if woken == db::Woken::All {
+                // The full reap looked at every run: a window of the slice's, run
+                // here (at a start, after a take that failed, or every tick with
+                // `REAP_INTERVAL_MS=0`).
+                // Stamped as the pass is counted, a window at a time, not each
+                // tick, or no window would ever come due to count.
+                if sweep_clock.due(Sweep::Reap, reap_now) {
+                    metrics.sweep_ran(Sweep::Reap, std::time::Duration::ZERO, 0);
+                    sweep_clock.ran(Sweep::Reap, reap_now);
+                }
+            } else if sweep_clock.due(Sweep::Reap, reap_now) {
+                let slot = if sweep_clock.share() {
+                    let wanted = [(Sweep::Reap.name(), sweep_clock.slot_secs(Sweep::Reap))];
+                    db::claim_sweep_slots(&pool, &worker_id, &wanted)
+                        .await?
+                        .pop()
+                } else {
+                    Some(db::SweepSlot {
+                        name: Sweep::Reap.name().to_string(),
+                        turn: 0,
+                        cursor: None,
+                    })
+                };
+                // Timed from when the claim came back, as the tick's sweeps are
+                // (`SweepClock::take`).
+                sweep_clock.ran(Sweep::Reap, std::time::Instant::now());
+                match slot {
+                    None => metrics.sweep_elsewhere(Sweep::Reap),
+                    Some(slot) => {
+                        let pass = std::time::Instant::now();
+                        let after = if slot.turn > 0 {
+                            slot.cursor
+                        } else {
+                            reap_after.take()
+                        };
+                        let (swept, next) = db::reap_slice(&pool, after.as_deref(), REAP_SLICE).await?;
+                        if slot.turn > 0 {
+                            // At the turn it was taken at: an engine that stalled
+                            // since writes nothing over the walk of the one after.
+                            db::set_sweep_cursor(&pool, Sweep::Reap.name(), slot.turn, next.as_deref())
+                                .await?;
+                        }
+                        reap_after = next;
+                        metrics.sweep_ran(Sweep::Reap, pass.elapsed(), swept.len());
+                        if !swept.is_empty() {
+                            // Most often a change that notified nobody. Now and then
+                            // a run whose own notification was still on its way.
+                            tracing::debug!(
+                                runs = swept.len(),
+                                "the sweep ended runs before any notification that named them was taken"
+                            );
+                            metrics.add_reaped_by_sweep(swept.len());
+                            ended.extend(swept);
+                        }
                     }
                 }
             }
-        }
-        // ── Step 5a: what waited on the runs that just ended ────────────────
-        // A `type: workflow` trigger parked on one of them can be resolved
-        // now. The sub-workflow sweep would find it only when its interval
-        // next came round (`SWEEP_INTERVAL_MS`: 500 ms by default and in the
-        // low-latency profile), and a `repeat:` loop paid that once a turn.
-        // Asked by the runs' keys, as the reap above asked; the sweep stays
-        // the net, for a run that ended where no tick saw it. A trigger
-        // resolved or re-armed is work to claim, so the loop goes round now.
-        // A failure here leaves them to that net rather than failing the tick.
-        if !ended.is_empty() {
-            let runs: Vec<String> = ended.iter().map(|(run_id, _)| run_id.clone()).collect();
-            match db::reconcile_subworkflows_of(&pool, &runs).await {
-                Ok(settled) => {
-                    if !settled.done.is_empty() || settled.again > 0 {
-                        newly_terminal = true;
+            // ── Step 5a: what waited on the runs that just ended ────────────────
+            // A `type: workflow` trigger parked on one of them can be resolved
+            // now. The sub-workflow sweep would find it only when its interval
+            // next came round (`SWEEP_INTERVAL_MS`: 500 ms by default and in the
+            // low-latency profile), and a `repeat:` loop paid that once a turn.
+            // Asked by the runs' keys, as the reap above asked; the sweep stays
+            // the net, for a run that ended where no tick saw it. A trigger
+            // resolved or re-armed is work to claim, so the loop goes round now.
+            // A failure here leaves them to that net rather than failing the tick.
+            if !ended.is_empty() {
+                let runs: Vec<String> = ended.iter().map(|(run_id, _)| run_id.clone()).collect();
+                match db::reconcile_subworkflows_of(&pool, &runs).await {
+                    Ok(settled) => {
+                        if !settled.done.is_empty() || settled.again > 0 {
+                            newly_terminal = true;
+                        }
+                        for (task_id, succeeded) in settled.done {
+                            info!(%task_id, succeeded, "sub-workflow finished — resolved trigger task as its child ended");
+                            task_finished(&metrics, &seams, &task_id, succeeded).await;
+                        }
                     }
-                    for (task_id, succeeded) in settled.done {
-                        info!(%task_id, succeeded, "sub-workflow finished — resolved trigger task as its child ended");
-                        task_finished(&metrics, &seams, &task_id, succeeded).await;
-                    }
-                }
-                Err(e) => tracing::warn!(
-                    error = %e,
-                    "could not resolve the triggers waiting on the runs that ended; the sub-workflow sweep will"
-                ),
-            }
-        }
-
-        // Each end's work is its `run.completed` event's, done by the
-        // end-of-run workers ([`run_end`]); they are told there is some.
-        if !ended.is_empty() {
-            run_ended.notify_waiters();
-        }
-        for (run_id, status) in ended {
-            info!(%run_id, %status, "run complete");
-            // What the executor and the fetch ahead kept for the run alone.
-            executor.forget_run(&run_id);
-            forget_prefetched(&run_id);
-            #[cfg(feature = "ops")]
-            run_finished(
-                &pool,
-                &metrics,
-                &run_id,
-                status == models::RunStatus::Succeeded,
-            )
-            .await;
-        }
-
-        // ── Step 5b: runs a release before the outbox ended outside the reaper
-        // A cancel and the run_timeout_secs sweep used to leave the rest of a
-        // run's end to here (`completion_pending_at`); now its event is owed
-        // to the end-of-run workers like any other's. A run stamped so before
-        // this release came up, whose event was written before its parts were
-        // registered, still has its end done, once: here, by the parts, each
-        // spawned, so that the loop waits on none of them.
-        for (run_id, status) in db::claim_pending_completions(&pool, END_OF_RUN_CLAIM_LIMIT).await?
-        {
-            info!(%run_id, %status, "a run ended before this release: its end is done");
-            run_end::spawn_once(&pool, &end_parts, &run_id, &status.to_string());
-        }
-
-        // ── Step 5c: announce runs that started ─────────────────────────────
-        // A run created with a `notify.git` block owes its commit a `pending`
-        // status, whichever process created it (most runs come through
-        // dagron-api, which holds no forge token). Only an engine that can post
-        // claims; each post is spawned so a slow forge never holds the tick.
-        if let Some(forge) = &forge {
-            for run_id in db::claim_pending_starts(&pool, START_CLAIM_LIMIT).await? {
-                tokio::spawn(announce_start(pool.clone(), forge.clone(), run_id));
-            }
-        }
-
-        // ── Step 6: drain-mode shutdown ─────────────────────────────────────
-        // Only one-shot sources (file) ever set `exhausted`; streaming queue
-        // sources keep it false, so this daemon runs until killed. Once the
-        // source is drained, no task is in flight, and no run is still active,
-        // there is nothing left to do — exit cleanly. UNLESS an ops time-source
-        // (cron / DB schedules) or the management API is active: then the process
-        // is a long-running server and must stay up for future fires.
-        if let Some(until) = shutting_down {
-            if in_flight == 0 {
-                info!("asked to stop: the work this engine ran is stopped — exiting");
-                break;
-            }
-            if tokio::time::Instant::now() >= until {
-                warn!(
-                    in_flight,
-                    "asked to stop: not every worker said its work stopped in time — exiting \
-                     with it unconfirmed"
-                );
-                break;
-            }
-        }
-        if !stay_resident && exhausted.load(Ordering::SeqCst) && in_flight == 0 {
-            let active = db::count_active_runs(&pool).await?;
-            if active == 0 {
-                info!("all runs drained — scheduler exiting");
-                break;
-            }
-        }
-
-        metrics.observe_reconcile_tick(tick_start.elapsed().as_secs_f64());
-
-        // This tick marked something terminal, so dependents' counters just hit
-        // zero: advance/claim them NOW instead of sleeping. Without this, SQLite
-        // (no NOTIFY) parks a ready dependent for a full poll interval, and
-        // Postgres burns a listener round trip on its own self-NOTIFY.
-        if newly_terminal {
-            continue;
-        }
-
-        // ── Wake sources, in priority order (docs/LOW_LATENCY.md A-1) ───────
-        // 1. A worker finished a task — the completion wake. Before this
-        //    existed, a locally-finished task sat undrained in the mpsc channel
-        //    for the remainder of the poll interval (up to 500 ms per
-        //    dependency hop, measured in docs/LOW_LATENCY.md §1); the loop's
-        //    only wake sources were the NOTIFY listener and the timer, and
-        //    nothing NOTIFYs between dispatch and the mark.
-        // 2. The datastore waker: Postgres LISTEN/NOTIFY (a peer changed task
-        //    readiness) with the poll timer as the safety net; on SQLite the
-        //    timer alone. The timer also paces time-based retries and parked
-        //    sensors, and covers the (rare) notification a cancelled listener
-        //    poll could drop — the timer has always been that safety net.
-        //    The waker takes every notification that is waiting, so a burst
-        //    of them is one tick, and the loop does not go on ticking through
-        //    a backlog after the work that sent it is over.
-        // Live-log chunks are deliberately NOT a wake source: tailing has no
-        // latency SLO, and waking per chunk would let one chatty task spin the
-        // loop at its output rate. Chunks are taken at tick cadence, and
-        // written when they have waited (`log_batch`).
-        // Both futures are cancel-safe to drop mid-wait: an mpsc message stays
-        // queued until actually received.
-        tokio::select! {
-            biased;
-            result = rx.recv() => match result {
-                Some(r) => pending_results.push(r),
-                // Unreachable while the loop owns `tx` (it lives to fn end),
-                // but a closed channel must degrade to timer pacing, not spin.
-                None => tokio::time::sleep(poll_interval).await,
-            },
-            taken = waker.wait(poll_interval) => {
-                if let Ok(taken) = taken {
-                    metrics.add_notifications(taken);
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        "could not resolve the triggers waiting on the runs that ended; the sub-workflow sweep will"
+                    ),
                 }
             }
-            _ = shutdown.next() => {
-                if shutting_down.is_some() {
-                    warn!(in_flight, "asked to stop again: exiting now, with work unconfirmed");
+
+            // Each end's work is its `run.completed` event's, done by the
+            // end-of-run workers ([`run_end`]); they are told there is some.
+            if !ended.is_empty() {
+                run_ended.notify_waiters();
+            }
+            for (run_id, status) in ended {
+                info!(%run_id, %status, "run complete");
+                // What the executor and the fetch ahead kept for the run alone.
+                executor.forget_run(&run_id);
+                forget_prefetched(&run_id);
+                #[cfg(feature = "ops")]
+                run_finished(
+                    &pool,
+                    &metrics,
+                    &run_id,
+                    status == models::RunStatus::Succeeded,
+                )
+                .await;
+            }
+
+            // ── Step 5b: runs a release before the outbox ended outside the reaper
+            // A cancel and the run_timeout_secs sweep used to leave the rest of a
+            // run's end to here (`completion_pending_at`); now its event is owed
+            // to the end-of-run workers like any other's. A run stamped so before
+            // this release came up, whose event was written before its parts were
+            // registered, still has its end done, once: here, by the parts, each
+            // spawned, so that the loop waits on none of them.
+            for (run_id, status) in db::claim_pending_completions(&pool, END_OF_RUN_CLAIM_LIMIT).await?
+            {
+                info!(%run_id, %status, "a run ended before this release: its end is done");
+                run_end::spawn_once(&pool, &end_parts, &run_id, &status.to_string());
+            }
+
+            // ── Step 5c: announce runs that started ─────────────────────────────
+            // A run created with a `notify.git` block owes its commit a `pending`
+            // status, whichever process created it (most runs come through
+            // dagron-api, which holds no forge token). Only an engine that can post
+            // claims; each post is spawned so a slow forge never holds the tick.
+            if let Some(forge) = &forge {
+                for run_id in db::claim_pending_starts(&pool, START_CLAIM_LIMIT).await? {
+                    tokio::spawn(announce_start(pool.clone(), forge.clone(), run_id));
+                }
+            }
+
+            // ── Step 6: drain-mode shutdown ─────────────────────────────────────
+            // Only one-shot sources (file) ever set `exhausted`; streaming queue
+            // sources keep it false, so this daemon runs until killed. Once the
+            // source is drained, no task is in flight, and no run is still active,
+            // there is nothing left to do — exit cleanly. UNLESS an ops time-source
+            // (cron / DB schedules) or the management API is active: then the process
+            // is a long-running server and must stay up for future fires.
+            if let Some(until) = shutting_down {
+                if in_flight == 0 {
+                    info!("asked to stop: the work this engine ran is stopped — exiting");
                     break;
                 }
-                shutting_down = Some(tokio::time::Instant::now() + SHUTDOWN_WAIT);
-                for (task_id, (fence, stop)) in &held {
-                    if !stop.is_requested() {
-                        info!(%task_id, fence, "the engine is stopping: stopping the task's work");
-                        stop.request();
+                if tokio::time::Instant::now() >= until {
+                    warn!(
+                        in_flight,
+                        "asked to stop: not every worker said its work stopped in time — exiting \
+                         with it unconfirmed"
+                    );
+                    break;
+                }
+            }
+            if !stay_resident && exhausted.load(Ordering::SeqCst) && in_flight == 0 {
+                let active = db::count_active_runs(&pool).await?;
+                if active == 0 {
+                    info!("all runs drained — scheduler exiting");
+                    break;
+                }
+            }
+
+            metrics.observe_reconcile_tick(tick_start.elapsed().as_secs_f64());
+
+            // This tick marked something terminal, so dependents' counters just hit
+            // zero: advance/claim them NOW instead of sleeping. Without this, SQLite
+            // (no NOTIFY) parks a ready dependent for a full poll interval, and
+            // Postgres burns a listener round trip on its own self-NOTIFY.
+            if newly_terminal {
+                continue;
+            }
+
+            // ── Wake sources, in priority order (docs/LOW_LATENCY.md A-1) ───────
+            // 1. A worker finished a task — the completion wake. Before this
+            //    existed, a locally-finished task sat undrained in the mpsc channel
+            //    for the remainder of the poll interval (up to 500 ms per
+            //    dependency hop, measured in docs/LOW_LATENCY.md §1); the loop's
+            //    only wake sources were the NOTIFY listener and the timer, and
+            //    nothing NOTIFYs between dispatch and the mark.
+            // 2. The datastore waker: Postgres LISTEN/NOTIFY (a peer changed task
+            //    readiness) with the poll timer as the safety net; on SQLite the
+            //    timer alone. The timer also paces time-based retries and parked
+            //    sensors, and covers the (rare) notification a cancelled listener
+            //    poll could drop — the timer has always been that safety net.
+            //    The waker takes every notification that is waiting, so a burst
+            //    of them is one tick, and the loop does not go on ticking through
+            //    a backlog after the work that sent it is over.
+            // Live-log chunks are deliberately NOT a wake source: tailing has no
+            // latency SLO, and waking per chunk would let one chatty task spin the
+            // loop at its output rate. Chunks are taken at tick cadence, and
+            // written when they have waited (`log_batch`).
+            // Both futures are cancel-safe to drop mid-wait: an mpsc message stays
+            // queued until actually received.
+            tokio::select! {
+                biased;
+                result = rx.recv() => match result {
+                    Some(r) => pending_results.push(r),
+                    // Unreachable while the loop owns `tx` (it lives to fn end),
+                    // but a closed channel must degrade to timer pacing, not spin.
+                    None => tokio::time::sleep(poll_interval).await,
+                },
+                taken = waker.wait(poll_interval) => {
+                    if let Ok(taken) = taken {
+                        metrics.add_notifications(taken);
                     }
                 }
-                info!(
-                    in_flight,
-                    "asked to stop: claiming nothing more, and stopping the work in flight \
-                     (a second signal exits at once)"
-                );
+                _ = shutdown.next() => {
+                    if shutting_down.is_some() {
+                        warn!(in_flight, "asked to stop again: exiting now, with work unconfirmed");
+                        break;
+                    }
+                    shutting_down = Some(tokio::time::Instant::now() + SHUTDOWN_WAIT);
+                    // No longer up for dagron-api. The row is lapsed, not deleted:
+                    // an engine with a floor that is restarting still keeps runs
+                    // that are not trusted taken while it is down.
+                    if let Err(e) = db::lapse_engine_presence(&pool, &worker_id).await {
+                        warn!(error = %e, "could not lapse this engine's engine_presence row: it lapses by itself");
+                    }
+                    for (task_id, (fence, stop)) in &held {
+                        if !stop.is_requested() {
+                            info!(%task_id, fence, "the engine is stopping: stopping the task's work");
+                            stop.request();
+                        }
+                    }
+                    info!(
+                        in_flight,
+                        "asked to stop: claiming nothing more, and stopping the work in flight \
+                         (a second signal stops waiting for the work at once; \
+                         the logs that wait still get up to 5 s)"
+                    );
+                }
             }
         }
+        Ok(())
+    }
+    .await;
+
+    // The waker goes first. On Postgres without `DATABASE_LISTEN_URL` its
+    // listener holds a connection of `pool`, and `pool.close()` waits for every
+    // connection to come back, so with the waker alive it would never return.
+    drop(waker);
+
+    // What waits of the logs is written before the engine goes, however the
+    // loop ended: its work confirmed stopped, the wait for that run out, a
+    // second signal, its work drained, or an error. Each append is fenced
+    // and guarded by the row's status, so a row another claim took refuses
+    // it. Bounded, so that a datastore that does not answer does not hold the
+    // exit.
+    logs.take(&mut log_rx);
+    match tokio::time::timeout(LAST_LOG_WRITE, logs.write_all(&pool)).await {
+        Ok(written) if written > 0 => info!(written, "the logs that waited are written"),
+        Ok(_) => {}
+        Err(_) => warn!(
+            secs = LAST_LOG_WRITE.as_secs(),
+            "the logs that waited were not written in time: the end of them is lost"
+        ),
     }
 
+    // An error leaves as it always did: at once, with nothing more asked of
+    // the datastore (which may be what failed), so that the process exits
+    // and its supervisor starts it again. Its engine_presence row lapses by
+    // itself.
+    ended?;
+
+    // Again, for an exit that came another way than the first signal.
+    if let Err(e) = db::lapse_engine_presence(&pool, &worker_id).await {
+        warn!(error = %e, "could not lapse this engine's engine_presence row: it lapses by itself");
+    }
+    // The end-of-run work this engine's runs owe is done before the pool
+    // closes: a one-shot run's ends would otherwise be left in the outbox,
+    // owed to an engine that may never come, and its workers would go on
+    // draining against a closed pool. Each worker finishes its own part, so
+    // there is one drainer of each. Bounded, as the logs are. Best effort:
+    // the error exit above (`ended?`) does not wait for it, and a pod's
+    // termination grace (Kubernetes' default is 30 s, which `SHUTDOWN_WAIT`
+    // alone can pass) may kill the engine first. Either way nothing is lost:
+    // an end not done stays in the outbox for the next engine, as it did
+    // before this wait.
+    if !end_workers.finish(LAST_END_OF_RUN_WORK).await {
+        warn!(
+            secs = LAST_END_OF_RUN_WORK.as_secs(),
+            "the end-of-run work owed was not all done in time: what is left is done by the \
+             next engine to run"
+        );
+    }
     pool.close().await;
     // Flush any spans the OTLP batch exporter is still holding (no-op unless the
     // `otel` feature is built in and an endpoint was configured).
@@ -6614,8 +7169,384 @@ async fn resume_from(
     (!uri.is_empty()).then_some((uri, None))
 }
 
+/// What broke a failed attempt, and the part of it that decides how often
+/// the task is tried.
+struct Attribution {
+    classification: Option<dagron_core::fault::Classification>,
+    /// The class the retry budget reads: `None` where the attempt is of a run
+    /// that is not trusted.
+    deciding_class: Option<dagron_core::fault::FaultClass>,
+    /// The author's `retry_budgets` entry for that class, where they wrote one.
+    budget_override: Option<u32>,
+}
+
+/// The fault attribution of a failed attempt.
+///
+/// The executor's own word first: a Kubernetes end (OOMKilled, evicted, node
+/// lost, unschedulable) is read off the pod's status, not off what the task
+/// printed. Else the class is read off the task's output, which also classes
+/// a runner's Kubernetes end: the runner protocol carries only the output,
+/// where its executor wrote the same line.
+///
+/// The class can buy attempts: its default budget stands in for the task's
+/// own `max_attempts`. A task of a run that is not trusted prints what its
+/// author likes, so its class is recorded, and decides nothing. A class the
+/// cluster reported cannot be forged by what the task prints, but the task can
+/// still provoke one (no limits set, the node's memory filled until it is
+/// evicted), so those decide nothing for such a run either.
+fn attribution(result: &worker::TaskResult) -> Attribution {
+    let classification = result.fault.clone().or_else(|| {
+        result
+            .output
+            .as_deref()
+            .and_then(dagron_core::fault::classify_text)
+    });
+    let deciding_class = if result.confined {
+        None
+    } else {
+        classification.as_ref().map(|c| c.class)
+    };
+    // The author's per-class budget, if they wrote one for *this* class.
+    // Read off the spec that already rode the dispatch payload (B-4) — no
+    // re-parse of the row's input JSON.
+    let budget_override = deciding_class.and_then(|c| {
+        result
+            .spec
+            .as_ref()
+            .and_then(|s| s.retry_budgets.get(c.as_str()).copied())
+    });
+    Attribution {
+        classification,
+        deciding_class,
+        budget_override,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::runner_classes_warning;
+
+    /// An engine with no RUNNER_CLASSES is told which runners' classes it
+    /// claims too, and of no `agent-*` label: those serve conversations.
+    #[test]
+    fn runner_classes_warning_names_the_classes_and_not_agents() {
+        let labels = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(runner_classes_warning(&[]), None);
+        assert_eq!(runner_classes_warning(&labels(&["agent-triage"])), None);
+        let said = runner_classes_warning(&labels(&["agent-triage", "cpu", "gpu"])).expect("a warning");
+        assert!(said.contains("cpu, gpu"), "{said}");
+        assert!(said.contains("RUNNER_CLASSES"), "{said}");
+        assert!(!said.contains("agent-triage"), "{said}");
+    }
+
+    /// A compiled action task reaches the Kubernetes executor with none of
+    /// what its pod check refuses (`check_action_account`): no resources, not
+    /// privileged, no workspace, no services. The dispatch copies each from
+    /// the task's spec as it is (read here from this file), and no setting
+    /// fills them in: no knob gives a task resources, a workspace or
+    /// services, and `DAGRON_TASK_PRIVILEGED` only allows a task that asks.
+    /// So each compiled task, as a run's graph expands it, has none.
+    #[test]
+    fn a_compiled_action_task_dispatches_with_nothing_its_pod_check_refuses() {
+        let src = include_str!("lib.rs");
+        for copied in [
+            "resources: spec.resources,",
+            "privileged: spec.privileged,",
+            "workspace: spec.workspace,",
+        ] {
+            assert!(src.contains(copied), "the dispatch no longer copies `{copied}` from the spec");
+        }
+        let digest = "a".repeat(64);
+        let p = |kv: &[(&str, &str)]| -> std::collections::BTreeMap<String, String> {
+            kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        };
+        let applied = [("plan_run", "r"), ("plan_digest", digest.as_str())];
+        for (example, inputs) in [
+            (
+                include_str!("../../../examples/actions/k8s_scale.yaml"),
+                p(&[
+                    ("namespace", "shop"),
+                    ("kind", "Deployment"),
+                    ("name", "web"),
+                    ("replicas", "6"),
+                    ("intent_id", "i-1"),
+                ]),
+            ),
+            (
+                include_str!("../../../examples/actions/k8s_cordon_drain.yaml"),
+                p(&[("intent_id", "i-1"), ("node", "n1")]),
+            ),
+        ] {
+            let wf = dagron_core::action::parse(example).unwrap().unwrap();
+            let mut apply_params = inputs.clone();
+            apply_params.extend(p(&applied));
+            for (run, params) in [
+                (wf.plan_run().unwrap(), &inputs),
+                (wf.apply_run(Some(&wf.action.approval)).unwrap(), &apply_params),
+            ] {
+                let g = dagron_core::dag::DagGraph::from_compiled_yaml_with_params(&run, params).unwrap();
+                let mut accounts = 0;
+                for t in g.spec.tasks.iter().filter(|t| {
+                    t.service_account
+                        .as_deref()
+                        .is_some_and(|sa| sa.starts_with(dagron_core::steps::ACTION_ACCOUNT_PREFIX))
+                }) {
+                    accounts += 1;
+                    assert!(t.resources.is_none(), "{}: resources", t.name);
+                    assert!(!t.privileged, "{}: privileged", t.name);
+                    assert!(t.workspace.is_none(), "{}: workspace", t.name);
+                    assert!(t.services.is_empty() && !t.docker_daemon, "{}: services", t.name);
+                }
+                assert!(accounts > 0, "{}: no task runs as the class's account", g.spec.name);
+            }
+        }
+    }
+
+    /// A task that names an action class's account runs only in a run an
+    /// action intent made, as its provenance mark says. This datastore makes
+    /// none (actions are Postgres's), so here every such task is refused,
+    /// whatever its run, and the reason names the account and the run; any
+    /// other account, or none, is not this check's.
+    #[tokio::test]
+    async fn an_action_account_runs_only_in_an_intent_s_run() {
+        let path =
+            std::env::temp_dir().join(format!("module54_action_mark_{}.db", uuid::Uuid::new_v4()));
+        let pool = crate::db::init_pool(path.to_str().unwrap()).await.unwrap();
+        let yaml = "name: by-hand\ntasks:\n  - { name: t, command: [\"true\"] }\n";
+        let run = crate::db::create_run(
+            &pool,
+            &dagron_core::dag::DagGraph::from_yaml(yaml).unwrap(),
+            yaml,
+        )
+        .await
+        .unwrap();
+        for sa in [None, Some("etl-irsa"), Some("dagron-actions")] {
+            assert_eq!(
+                super::action_account_intent(&pool, &run, sa).await.unwrap(),
+                Ok(None),
+                "{sa:?}"
+            );
+        }
+        for sa in ["dagron-action-k8s-scale", " dagron-action-k8s-restart "] {
+            let why = super::action_account_intent(&pool, &run, Some(sa))
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(why.contains(sa.trim()) && why.contains(&run), "{why}");
+            assert!(why.contains("no action intent made"), "{why}");
+        }
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A mark that cannot be read is handed back at most
+    /// `MARK_HAND_BACKS_MAX - 1` times in a row; the next fails the task.
+    /// A read between forgets the count, and each task is counted on its
+    /// own. (The datastore error itself cannot be made on SQLite, whose
+    /// `action_run_intent` never reads; the count is what bounds the loop,
+    /// and is tested here.)
+    #[test]
+    fn a_mark_that_never_reads_fails_its_task_after_the_bound() {
+        let mut counts = super::MarkHandBacks::default();
+        for _ in 1..super::MARK_HAND_BACKS_MAX {
+            assert!(!counts.failed("t1"), "handed back");
+        }
+        assert!(counts.failed("t1"), "failed at the bound");
+        // Forgotten once failed: a later run of it starts afresh.
+        assert!(!counts.failed("t1"));
+        // A read between resets it; another task is its own.
+        for _ in 1..super::MARK_HAND_BACKS_MAX {
+            assert!(!counts.failed("t2"));
+        }
+        counts.read("t2");
+        assert!(!counts.failed("t2"), "counted afresh after a read");
+        assert!(!counts.failed("t3"));
+        counts.read("t1");
+        counts.read("t3");
+        assert_eq!(counts.0.len(), 1, "only t2 is held");
+        // A task not seen again is forgotten once its count is stale: t2's
+        // count, left, is gone at the next hand-back past the time, which
+        // counts afresh.
+        let later = std::time::Instant::now() + super::MARK_HAND_BACKS_FORGET;
+        assert!(!counts.failed_at("t4", later));
+        assert!(!counts.0.contains_key("t2"), "t2 forgotten");
+        assert_eq!(counts.0["t4"].0, 1);
+        // Never more than the cap: the stalest is let go for a new one.
+        let mut many = super::MarkHandBacks::default();
+        let start = std::time::Instant::now();
+        for i in 0..super::MARK_HAND_BACKS_HELD {
+            let at = start + std::time::Duration::from_millis(i as u64);
+            many.0.insert(format!("t{i}"), (1, at));
+        }
+        assert_eq!(many.0.len(), super::MARK_HAND_BACKS_HELD);
+        many.failed_at("newest", start + std::time::Duration::from_secs(20));
+        assert_eq!(many.0.len(), super::MARK_HAND_BACKS_HELD);
+        assert!(!many.0.contains_key("t0"), "the stalest let go");
+        assert!(many.0.contains_key("newest"));
+    }
+
+    /// A task handed back before anything of it started (the mark check's
+    /// datastore error) is ready again at the time given, its claim's
+    /// attempt given back, so a blip spends none of its `max_attempts`; a
+    /// claim that is no longer this one's changes nothing.
+    #[tokio::test]
+    async fn a_task_handed_back_unstarted_spends_no_attempt() {
+        let path =
+            std::env::temp_dir().join(format!("module54_hand_back_{}.db", uuid::Uuid::new_v4()));
+        let pool = crate::db::init_pool(path.to_str().unwrap()).await.unwrap();
+        let yaml = "name: handed\ntasks:\n  - { name: t, command: [\"true\"] }\n";
+        let run = crate::db::create_run(
+            &pool,
+            &dagron_core::dag::DagGraph::from_yaml(yaml).unwrap(),
+            yaml,
+        )
+        .await
+        .unwrap();
+        crate::db::advance_ready_tasks(&pool).await.unwrap();
+        let attempt_of = |pool: crate::db::Pool, run: String| async move {
+            sqlx::query_as::<_, (String, i64, Option<String>)>(
+                "SELECT status, attempt, claimed_by FROM task_runs WHERE run_id = ?",
+            )
+            .bind(&run)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        let (_, before, _) = attempt_of(pool.clone(), run.clone()).await;
+        let claimed = crate::db::claim_ready(&pool, "w", 10).await.unwrap();
+        let task = claimed.into_iter().find(|t| t.run_id == run).unwrap();
+        let fence = task.version.saturating_add(1);
+        let later = dagron_core::dag::delayed_retry_at(super::ACTION_MARK_RETRY_SECS);
+        // Another claim's fence: nothing.
+        assert!(
+            !crate::db::hand_back_unstarted(&pool, &task.id, "w", fence + 1, &later)
+                .await
+                .unwrap()
+        );
+        assert!(
+            crate::db::hand_back_unstarted(&pool, &task.id, "w", fence, &later)
+                .await
+                .unwrap()
+        );
+        let (status, after, claimed_by) = attempt_of(pool.clone(), run.clone()).await;
+        assert_eq!(
+            (status.as_str(), after, claimed_by),
+            ("ready", before, None)
+        );
+        // Not claimable before its time.
+        assert!(crate::db::claim_ready(&pool, "w", 10)
+            .await
+            .unwrap()
+            .iter()
+            .all(|t| t.run_id != run));
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Every variable this engine's dispatch gives a task is either one
+    /// `dagron_core::steps::ACTION_TASK_ENGINE_ENV` lets beside an action
+    /// task's `with:` at the pod, or one said here never to be given a task
+    /// as an action workflow compiles it, and why. Read from this file's
+    /// dispatch as written: a variable added there, and in neither list,
+    /// fails here (and, given to an action task, fails its pod).
+    #[test]
+    fn an_action_task_is_given_only_the_engine_env_the_pod_check_allows() {
+        let src = include_str!("lib.rs");
+        let start = src
+            .find("let (mut ctx, max_attempts, retry_delay_secs")
+            .expect("the dispatch's start");
+        let end = start + src[start..].find("async fn resume_from(").expect("the dispatch's end");
+        let lines: Vec<&str> = src[start..end].lines().map(str::trim).collect();
+        // Each place the dispatch puts a variable in the task's env, as the
+        // name's expression is written.
+        let mut given = std::collections::BTreeSet::new();
+        let unquote = |s: &str| s.trim().trim_end_matches(',').trim_matches('"').to_string();
+        let mut i = 0;
+        while i < lines.len() {
+            let l = lines[i];
+            if l == "for (name, value) in [" {
+                i += 1;
+                while !lines[i].starts_with("] {") {
+                    if lines[i] == "(" {
+                        given.insert(unquote(lines[i + 1]));
+                        i += 1;
+                    } else if let Some(t) = lines[i].strip_prefix('(') {
+                        given.insert(unquote(t.split(',').next().unwrap()));
+                    }
+                    i += 1;
+                }
+            } else if let Some(rest) = l.strip_prefix("for (name, value) in ") {
+                given.insert(rest.trim_end_matches(" {").to_string());
+            } else if let Some(rest) = l
+                .strip_prefix("name: ")
+                .filter(|_| i > 0 && lines[i - 1].ends_with("EnvVar {"))
+            {
+                let expr = rest.trim_end_matches(',').trim_end_matches(".to_string()");
+                if expr != "name" {
+                    given.insert(unquote(expr));
+                }
+            } else if l.contains("EnvVar { name, value") {
+                given.insert("an `input:` key".to_string());
+            } else if l.contains("ctx.env.extend(") {
+                given.insert("`env_from:`".to_string());
+            }
+            i += 1;
+        }
+        // Given an action task: each is in the pod check's list.
+        let allowed = [
+            ("DAGRON_RUN_ID", "DAGRON_RUN_ID"),
+            ("DAGRON_TASK", "DAGRON_TASK"),
+            ("DAGRON_TASK_ID", "DAGRON_TASK_ID"),
+            ("DAGRON_TASK_TIMEOUT_SECS", "DAGRON_TASK_TIMEOUT_SECS"),
+            ("dagron_core::models::IDEMPOTENCY_KEY_ENV", dagron_core::models::IDEMPOTENCY_KEY_ENV),
+            ("DAGRON_ARTIFACTS", "DAGRON_ARTIFACTS"),
+            ("DAGRON_CHECKPOINT_DIR", "DAGRON_CHECKPOINT_DIR"),
+            ("DAGRON_ARTIFACTS_URL", "DAGRON_ARTIFACTS_URL"),
+            ("DAGRON_CHECKPOINT_URL", "DAGRON_CHECKPOINT_URL"),
+            ("dagron_core::artifact_api::ENV_API", dagron_core::artifact_api::ENV_API),
+            ("dagron_core::artifact_api::ENV_TOKEN", dagron_core::artifact_api::ENV_TOKEN),
+            ("TRACEPARENT", "TRACEPARENT"),
+        ];
+        // Never given one: what gives them is a field no compiled action
+        // task has, or (`input:`, `env_from:`) one refused on a task that
+        // names an action account, at save and on a rerun's `params`.
+        // Each is keyed as the dispatch writes the name: a constant by the
+        // path it is named by there (`ENV_HOST` is
+        // `dagron_core::docker_daemon::ENV_HOST`, imported so at its push).
+        assert_eq!(dagron_core::docker_daemon::ENV_HOST, "DOCKER_HOST");
+        let never = [
+            ("ENV_HOST", "`docker_daemon: true` (DOCKER_HOST)"),
+            ("an `input:` key", "`input:`, refused"),
+            ("DAGRON_EXTERNAL_EPOCH", "`defer:`"),
+            ("DAGRON_GANG_ID", "a gang"),
+            ("DAGRON_GANG_RANK", "a gang"),
+            ("DAGRON_GANG_SIZE", "a gang"),
+            ("path_cache::ENV", "`workspace.cache`"),
+            ("given.into_iter().flatten()", "a workspace (the actions cache)"),
+            ("DAGRON_OIDC_REQUEST_URL", "`identity:`"),
+            ("DAGRON_OIDC_REQUEST_TOKEN", "`identity:`"),
+            ("DAGRON_OIDC_AUDIENCE", "`identity:`"),
+            ("DAGRON_RESUME_FROM", "a retry after a checkpoint the step never commits"),
+            ("DAGRON_RESUME_MARKER", "a retry after a checkpoint the step never commits"),
+            ("`env_from:`", "`env_from:`, refused"),
+        ];
+        let said: std::collections::BTreeSet<String> = allowed
+            .iter()
+            .map(|(e, _)| e.to_string())
+            .chain(never.iter().map(|(e, _)| e.to_string()))
+            .collect();
+        assert_eq!(
+            given, said,
+            "the dispatch gives a task variables this test does not sort: put each in `allowed` \
+             (and dagron_core::steps::ACTION_TASK_ENGINE_ENV) or in `never`, with its reason"
+        );
+        let mut list: Vec<&str> = allowed.iter().map(|(_, v)| *v).collect();
+        list.sort_unstable();
+        let mut pod: Vec<&str> = dagron_core::steps::ACTION_TASK_ENGINE_ENV.to_vec();
+        pod.sort_unstable();
+        assert_eq!(list, pod, "the pod check's list is the variables an action task is given");
+    }
+
     use super::{
         dag, full_batch, git_target, new_traceparent, parse_max_inflight_runs,
         report_invalid_indexes, run_images, starts_without_a_run, DatasetTriggerWork,
@@ -7060,6 +7991,7 @@ mod tests {
         for step in [
             concat!("let actual_", "attempt = result.attempt + 1;"),
             concat!("fault::", "classify_text"),
+            concat!("} = attribution", "(&result);"),
             concat!("metrics.inc_", "fault("),
             concat!("db::record_task_", "fault("),
             concat!("should_retry_failed_", "with_class("),
@@ -7901,5 +8833,100 @@ mod child_run_tests {
 
         drop(pool);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A failed attempt of a task with `max_attempts: 3`, whose executor
+    /// said what broke it (`fault`) and whose output says `output`.
+    fn failed_with(
+        fault: Option<dagron_core::fault::FaultClass>,
+        output: &str,
+        budgets: &str,
+    ) -> super::worker::TaskResult {
+        use dagron_core::fault::{Classification, Confidence};
+        let spec: dag::TaskSpec = serde_json::from_str(&format!(
+            r#"{{"name":"a","command":["true"],"max_attempts":3,"retry_budgets":{budgets}}}"#
+        ))
+        .expect("a task spec");
+        super::worker::TaskResult {
+            task_id: "t".into(),
+            worker_id: "w".into(),
+            success: false,
+            timed_out: false,
+            backpressure: false,
+            output: Some(output.to_string()),
+            attempt: 0,
+            max_attempts: 3,
+            retry_delay_secs: 0,
+            retry_max_delay_secs: None,
+            retry_on_timeout: true,
+            retryable: true,
+            end_unconfirmed: false,
+            fence: 1,
+            finished: std::time::Instant::now(),
+            spec: Some(Box::new(spec)),
+            stopped: super::worker::Stopped::No,
+            teardown: false,
+            confined: false,
+            fenced: false,
+            fault: fault.map(|class| Classification::new(class, Confidence::High, "the pod said")),
+        }
+    }
+
+    /// Whether the engine tries again after `attempt`, as its result branch
+    /// decides it.
+    fn retried_after(result: &super::worker::TaskResult, attempt: i64) -> bool {
+        use dagron_core::models::should_retry_failed_with_class as retried;
+        let a = super::attribution(result);
+        retried(
+            attempt,
+            result.max_attempts,
+            result.timed_out,
+            result.retry_on_timeout,
+            a.deciding_class,
+            a.budget_override,
+        )
+    }
+
+    /// A Kubernetes end the executor named is the attempt's class, whatever
+    /// the task printed: an OOM-killed task whose log ends on a stale file
+    /// handle is `host-oom`, and is not tried again at the same memory even
+    /// with `max_attempts: 3`, unless `retry_budgets` says so. A node lost
+    /// under the task is tried again.
+    #[test]
+    fn the_executor_s_class_comes_before_the_task_s_text() {
+        use dagron_core::fault::FaultClass;
+        let oom = failed_with(Some(FaultClass::HostOom), "stale file handle\n", "{}");
+        let a = super::attribution(&oom);
+        assert_eq!(a.classification.map(|c| c.class), Some(FaultClass::HostOom));
+        assert!(!retried_after(&oom, 1), "host-oom: one attempt, the one spent");
+
+        let silent = failed_with(Some(FaultClass::HostOom), "", "{}");
+        assert_eq!(
+            super::attribution(&silent).classification.map(|c| c.class),
+            Some(FaultClass::HostOom),
+            "a task that printed nothing is classed all the same"
+        );
+
+        let asked = failed_with(Some(FaultClass::HostOom), "", r#"{"host-oom":2}"#);
+        assert!(retried_after(&asked, 1), "retry_budgets buys the second attempt");
+        assert!(!retried_after(&asked, 2), "and no third");
+
+        let lost = failed_with(Some(FaultClass::NodeFail), "", "{}");
+        assert!(retried_after(&lost, 1) && retried_after(&lost, 2));
+
+        // Nothing from the executor: the output is read, as before.
+        let printed = failed_with(None, "stale file handle\n", "{}");
+        assert_eq!(
+            super::attribution(&printed).classification.map(|c| c.class),
+            Some(FaultClass::Storage)
+        );
+
+        // A run that is not trusted: recorded, and deciding nothing.
+        let mut confined = failed_with(Some(FaultClass::NodeFail), "", "{}");
+        confined.confined = true;
+        let a = super::attribution(&confined);
+        assert_eq!(a.classification.map(|c| c.class), Some(FaultClass::NodeFail));
+        assert_eq!(a.deciding_class, None);
+        assert_eq!(a.budget_override, None);
     }
 }

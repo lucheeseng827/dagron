@@ -7,6 +7,12 @@
 - **Runtime:** spawns an MCP server as a child process and speaks stdio JSON-RPC (protocol `2024-11-05`) to it · **no ports**
 - **Website:** dagron.dev · **Source / full docs:** github.com/lucheeseng827/dagron · Apache-2.0
 
+## Where it fits
+
+This image is one of the steps inside a task: it starts an MCP server and calls one of its tools.
+
+![Where each dagron image runs. Browsers and scripts use dagron-api. An AI agent drives it through dagron-mcp. dagron-ci turns a Git forge's events into runs through dagron-api and reports statuses back; dagron-gitops syncs workflow files from Git into Postgres. dagron-api and dagron-engine share that Postgres. The engine runs each task as a subprocess, container or pod, and dagron-runner takes tasks for other machines by dialling dagron-api. Inside tasks, dagron-ci-exec runs a CI job's steps and the dagron-step images do one job each: sql, spark, mcp, http, fetch, csv and tf.](https://mancube.net/assets/dockerhub/dagron-images.svg)
+
 ## This is a step, not a service
 
 The mirror image of [`mancube/dagron-mcp`](https://hub.docker.com/r/mancube/dagron-mcp). That one is a **server**: it lets an agent drive dagron. This one is a **task**: it lets a dagron DAG drive an agent's tools.
@@ -17,7 +23,7 @@ So you usually do **not** deploy this image. You copy the binary into whatever i
 
 ```dockerfile
 FROM your-task-image:1.2.3
-COPY --from=mancube/dagron-step-mcp:0.12 \
+COPY --from=mancube/dagron-step-mcp:0.13 \
      /usr/local/bin/dagron-step-mcp /usr/local/bin/dagron-step-mcp
 ```
 
@@ -35,7 +41,7 @@ Entirely by environment, like every other dagron step:
 | `DAGRON_MCP_STEP_ARGS` | JSON object of tool arguments (default `{}`) |
 | `DAGRON_MCP_STEP_ARGS_FILE` | read them from a file instead (`-` = stdin) |
 | `DAGRON_MCP_STEP_OUTPUT` | write the result here instead of stdout |
-| `DAGRON_MCP_STEP_TIMEOUT_SECS` | whole-exchange deadline (default 300) |
+| `DAGRON_MCP_STEP_TIMEOUT_SECS` | whole-exchange deadline (default: the task's clock where it is 300 s or longer, else 300) |
 | `LOG_LEVEL` / `RUST_LOG` | how much the step logs, to stderr (default `warn`: stdout is the task's output, and the Docker and Kubernetes executors keep stderr in it too, a warning included). A spawned server's own stderr is the step's, and is there too, whatever the level |
 
 ## Use it in a DAG
@@ -62,7 +68,7 @@ Secrets resolve at dispatch and are masked in task output.
 | Tag | Notes |
 |---|---|
 | `latest` | newest release |
-| `0.12` | floating minor — newest `0.12.x` |
+| `0.13` | floating minor — newest `0.13.x` |
 
 Pin in production — pick the newest published tag rather than copying a version from this page, which ages.
 

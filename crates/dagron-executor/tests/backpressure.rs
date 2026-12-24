@@ -41,7 +41,7 @@ struct Refusing;
 impl Executor for Refusing {
     async fn execute(&self, ctx: &ExecContext) -> Result<ExecOutput> {
         Err(match ctx.command[0].as_str() {
-            "quota" => anyhow::Error::new(Backpressure { reason: REASON.into() }),
+            "quota" => anyhow::Error::new(Backpressure::quota(REASON)),
             "deadline" => anyhow::Error::new(TimeoutError { secs: 5 }),
             other => anyhow::anyhow!("create pod 'sched-x': {other}"),
         })
@@ -63,6 +63,7 @@ async fn dispatch(pool: &WorkerPool, command: &str) -> (TaskResult, Vec<LogChunk
         retry_max_delay_secs: None,
         retry_on_timeout: true,
         fence: 7,
+        lease_from: None,
         spec: None,
         teardown: false,
         result_tx,
@@ -141,7 +142,7 @@ async fn the_worker_reports_backpressure_only_for_the_marker_type() {
 /// the message this one writes, so the two are pinned together here.
 #[test]
 fn the_backpressure_text_is_not_a_classified_fault() {
-    let text = Backpressure { reason: REASON.into() }.to_string();
+    let text = Backpressure::quota(REASON).to_string();
     let class = dagron_core::fault::classify_text(&text).map(|c| c.class);
     assert_eq!(class, None, "{text:?} is classified");
     // What the failure path does with that verdict. A `max_attempts` of 2 is a

@@ -10,7 +10,7 @@ use uuid::Uuid;
 use super::Pool;
 use crate::agent::{AgentDispatch, AgentTask};
 use crate::conversation::{
-    check_agent, check_key, check_name, json_text, Activation, Appended, Completion, Conversation, ConversationRow,
+    loop_turn, check_agent, check_key, check_name, json_text, Activation, Appended, Completion, Conversation, ConversationRow,
     Ended, Event, EventRow, JournalEntry, JournalRow, NewStep, Recorded, CONVERSATION_COLUMNS,
     EVENT_COLUMNS, JOURNAL_COLUMNS, OPEN, PAYLOAD_MAX_BYTES, STATE_MAX_BYTES, WAITING, WAKE_PREFIX,
 };
@@ -36,6 +36,7 @@ pub async fn create_conversation(
     created_by: Option<&str>,
 ) -> Result<(Conversation, bool)> {
     check_agent(agent)?;
+    loop_turn::refuse_callers(agent)?;
     if let Some(k) = key {
         check_key("a conversation's key", k)?;
     }
@@ -92,6 +93,7 @@ pub async fn append_event(
         check_key("an event's idempotency key", k)?;
     }
     let payload = json_text("an event's payload", payload, PAYLOAD_MAX_BYTES)?;
+    refuse_loop(pool, conversation_id).await?;
     let mut tx = pool.begin().await?;
     let appended = append_in(&mut tx, conversation_id, kind, &payload, idempotency_key, sender, None).await?;
     tx.commit().await?;
@@ -181,7 +183,12 @@ pub async fn dispatch_agent_task(
     }
     let payload = json_text("agent.message", &call.message, PAYLOAD_MAX_BYTES)?;
     let sender = task.sender();
-    let now = chrono::Utc::now().to_rfc3339();
+    let now_dt = chrono::Utc::now();
+    let now = now_dt.to_rfc3339();
+    // Its wait for the answer ends here (the `agent_deadlines` sweep). Held
+    // to a year, so that no `timeout_secs` overflows the date.
+    let wait = i64::try_from(task.deadline_secs).unwrap_or(i64::MAX).min(365 * 24 * 3600);
+    let deadline_at = (now_dt + chrono::TimeDelta::seconds(wait)).to_rfc3339();
     let mut tx = pool.begin().await?;
     let status = admission(&mut tx, &call.name).await?;
     let made: Option<String> = sqlx::query_scalar(
@@ -217,12 +224,14 @@ pub async fn dispatch_agent_task(
         Appended::Missing => anyhow::bail!("conversation {conversation_id} went missing as it was messaged"),
     };
     let parked = sqlx::query(
-        "UPDATE task_runs SET agent_conversation = $1, claimed_by = NULL, lease_expires_at = NULL
+        "UPDATE task_runs SET agent_conversation = $1, agent_deadline_at = $4,
+                              claimed_by = NULL, lease_expires_at = NULL
          WHERE id = $2 AND status = 'running' AND version = $3 AND stop_requested_at IS NULL",
     )
     .bind(&conversation_id)
     .bind(task.id)
     .bind(task.fence)
+    .bind(&deadline_at)
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -265,7 +274,8 @@ async fn resolve_agent_task(
 ) -> Result<bool> {
     let run: Option<String> = sqlx::query_scalar(
         "UPDATE task_runs
-         SET status = $1, output = $2, finished_at = $3, agent_conversation = NULL
+         SET status = $1, output = $2, finished_at = $3, agent_conversation = NULL,
+             agent_deadline_at = NULL
          WHERE id = $4 AND status = 'running' AND agent_conversation = $5
          RETURNING run_id",
     )
@@ -684,6 +694,7 @@ pub async fn activation_holder(pool: &Pool, conversation_id: &str) -> Result<Opt
 /// An activation in flight may still record its steps and complete. `false`
 /// when it was not open.
 pub async fn close_conversation(pool: &Pool, conversation_id: &str) -> Result<bool> {
+    refuse_loop(pool, conversation_id).await?;
     let now = chrono::Utc::now().to_rfc3339();
     let mut tx = pool.begin().await?;
     let agent: Option<String> = sqlx::query_scalar(
@@ -707,6 +718,257 @@ pub async fn close_conversation(pool: &Pool, conversation_id: &str) -> Result<bo
     }
     tx.commit().await?;
     Ok(true)
+}
+
+/// A caller's write to a loop's conversation refused
+/// ([`loop_turn::refuse_callers`]); nothing for any other, or none.
+async fn refuse_loop(pool: &Pool, conversation_id: &str) -> Result<()> {
+    let agent: Option<String> = sqlx::query_scalar("SELECT agent FROM conversations WHERE id = $1")
+        .bind(conversation_id)
+        .fetch_optional(pool)
+        .await?;
+    agent.map_or(Ok(()), |a| loop_turn::refuse_callers(&a))
+}
+
+/// Park a `repeat:` loop's trigger on its turn's child run, and record the
+/// turn in the loop's conversation, in one transaction
+/// ([`crate::conversation::loop_turn`]): the conversation made where the task
+/// has none (or opened again, where a rerun finds it closed), the turn's
+/// message appended and read at once, and its `workflow` step `started`.
+/// `false`, and nothing written, where the trigger could not be parked (as
+/// [`super::park_subworkflow`]).
+pub async fn park_loop_turn(pool: &Pool, turn: &loop_turn::Turn<'_>) -> Result<bool> {
+    let now = chrono::Utc::now().to_rfc3339();
+    let sender = format!("run:{}/{}", turn.run_id, turn.task_name);
+    let mut tx = pool.begin().await?;
+    // The task's row first, then the conversation's: the order a stop takes
+    // them in ([`stop_loops`]), so that a stop and a park wait on each other
+    // rather than deadlock, and a stop that waited sees the turn parked.
+    let parkable: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM task_runs
+         WHERE id = $1 AND status = 'running' AND version = $2 AND stop_requested_at IS NULL
+         FOR UPDATE",
+    )
+    .bind(turn.task_id)
+    .bind(turn.fence)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if parkable.is_none() {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    // Never past a cap: a loop is held by its `max_iterations` and its
+    // workflow's `max_active_runs`, not by a worker's room.
+    sqlx::query(
+        "INSERT INTO conversations (id, agent, conversation_key, state, created_by, created_at, updated_at, status)
+         VALUES ($1, $2, $3, '{}', $4, $5, $5, $6)
+         ON CONFLICT (agent, conversation_key) WHERE conversation_key IS NOT NULL DO NOTHING",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(loop_turn::AGENT)
+    .bind(loop_turn::key(turn.run_id, turn.task_name))
+    .bind(&sender)
+    .bind(&now)
+    .bind(OPEN)
+    .execute(&mut *tx)
+    .await?;
+    let conversation_id: String = sqlx::query_scalar(
+        "UPDATE conversations SET status = $3, updated_at = $4
+         WHERE agent = $1 AND conversation_key = $2
+         RETURNING id",
+    )
+    .bind(loop_turn::AGENT)
+    .bind(loop_turn::key(turn.run_id, turn.task_name))
+    .bind(OPEN)
+    .bind(&now)
+    .fetch_one(&mut *tx)
+    .await?;
+    let parked = sqlx::query(
+        "UPDATE task_runs SET sub_run_id = $1, loop_conversation = $2,
+                              claimed_by = NULL, lease_expires_at = NULL
+         WHERE id = $3 AND status = 'running' AND version = $4 AND stop_requested_at IS NULL",
+    )
+    .bind(turn.child_run_id)
+    .bind(&conversation_id)
+    .bind(turn.task_id)
+    .bind(turn.fence)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if parked == 0 {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    let message = loop_turn::message(turn.iteration, turn.workflow);
+    let idempotency = loop_turn::idempotency_key(turn.task_id, turn.logical_attempt);
+    let seq = match append_in(&mut tx, &conversation_id, "message", &message, Some(&idempotency), Some(&sender), Some(turn.task_id))
+        .await?
+    {
+        Appended::New { seq } | Appended::Duplicate { seq } => seq,
+        Appended::Closed | Appended::Missing => {
+            anyhow::bail!("loop conversation {conversation_id} could not take its turn")
+        }
+    };
+    // The engine reads its own message as it sends it: nothing is left for a
+    // worker to claim.
+    sqlx::query(
+        "UPDATE conversations SET read_seq = GREATEST(read_seq, $2), seen_seq = GREATEST(seen_seq, $2) WHERE id = $1",
+    )
+    .bind(&conversation_id)
+    .bind(seq)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO conversation_journal
+             (conversation_id, seq, step_key, turn, kind, status, output, fence, started_at)
+         SELECT $1, COALESCE(MAX(seq), 0) + 1, $2, $3, $4, 'started', $5, $6, $7
+         FROM conversation_journal WHERE conversation_id = $1
+         ON CONFLICT (conversation_id, step_key) DO NOTHING",
+    )
+    .bind(&conversation_id)
+    .bind(loop_turn::step_key(seq))
+    .bind(seq)
+    .bind(loop_turn::STEP)
+    .bind(loop_turn::started(turn.child_run_id, turn.iteration))
+    .bind(turn.fence)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Finish the loop turn that `task_id` was parked on `child_run_id` for, in
+/// the transaction that decided its trigger: its step and its message's
+/// answer the child's end and output, and, where the loop is over (`close`),
+/// its conversation closed. Nothing for a trigger that is not a loop, or a
+/// turn already finished.
+pub(crate) async fn end_loop_turn(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    task_id: &str,
+    child_run_id: &str,
+    close: bool,
+) -> Result<()> {
+    let Some(conversation_id): Option<String> =
+        sqlx::query_scalar("SELECT loop_conversation FROM task_runs WHERE id = $1")
+            .bind(task_id)
+            .fetch_optional(&mut **tx)
+            .await?
+            .flatten()
+    else {
+        return Ok(());
+    };
+    let child: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT status, output FROM workflow_runs WHERE id = $1")
+            .bind(child_run_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let (status, output) = child.unwrap_or_else(|| ("failed".to_string(), None));
+    let now = chrono::Utc::now().to_rfc3339();
+    let open: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT turn, COALESCE((output::jsonb ->> 'iteration')::bigint, 0) FROM conversation_journal
+         WHERE conversation_id = $1 AND kind = $2 AND status = 'started'
+           AND output::jsonb ->> 'run_id' = $3",
+    )
+    .bind(&conversation_id)
+    .bind(loop_turn::STEP)
+    .bind(child_run_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some((turn, iteration)) = open {
+        let (doc, error) = loop_turn::ended(child_run_id, iteration, &status, output.as_deref());
+        finish_turn(tx, &conversation_id, turn, &doc, error.as_deref(), output.as_deref(), &now).await?;
+    }
+    if close {
+        close_loop(tx, &conversation_id, &now).await?;
+    }
+    Ok(())
+}
+
+/// A loop turn's step and its message's answer, as its run ended.
+async fn finish_turn(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    conversation_id: &str,
+    turn: i64,
+    doc: &str,
+    error: Option<&str>,
+    answer: Option<&str>,
+    now: &str,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE conversation_journal SET status = $3, output = $4, error = $5, ended_at = $6
+         WHERE conversation_id = $1 AND step_key = $2 AND status = 'started'",
+    )
+    .bind(conversation_id)
+    .bind(loop_turn::step_key(turn))
+    .bind(if error.is_some() { "failed" } else { "succeeded" })
+    .bind(doc)
+    .bind(error)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "UPDATE conversation_events SET answer = $3, answer_error = $4, answered_at = $5
+         WHERE conversation_id = $1 AND seq = $2 AND answered_at IS NULL",
+    )
+    .bind(conversation_id)
+    .bind(turn)
+    .bind(if error.is_some() { None } else { Some(answer.unwrap_or_default()) })
+    .bind(error)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Close a loop's conversation, its loop over.
+async fn close_loop(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, conversation_id: &str, now: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE conversations SET status = 'closed', ready_at = NULL, wake_at = NULL, updated_at = $2
+         WHERE id = $1 AND status = $3",
+    )
+    .bind(conversation_id)
+    .bind(now)
+    .bind(OPEN)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// As a run is stopped, the loops of the tasks it stopped (`loops`, as its
+/// cancel and its ask to stop returned them): a turn still waiting on its
+/// run failed `cancelled`, and the loop's conversation closed. In the stop's
+/// transaction, after the task rows it took: [`park_loop_turn`] takes the
+/// task's row before the conversation's too, so a park that the stop waited
+/// on is among them, and one that waited on the stop finds the task stopped.
+/// A trigger a claim holds between two turns is among them: asked to stop,
+/// it never parks its next turn ([`park_loop_turn`] is guarded on
+/// `stop_requested_at`), so nothing else would close its loop.
+pub(crate) async fn stop_loops(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    mut loops: Vec<String>,
+    now: &str,
+) -> Result<()> {
+    loops.sort();
+    loops.dedup();
+    for conversation_id in loops {
+        let open: Vec<(i64, String, i64)> = sqlx::query_as(
+            "SELECT turn, COALESCE(output::jsonb ->> 'run_id', ''),
+                    COALESCE((output::jsonb ->> 'iteration')::bigint, 0)
+             FROM conversation_journal
+             WHERE conversation_id = $1 AND kind = $2 AND status = 'started'",
+        )
+        .bind(&conversation_id)
+        .bind(loop_turn::STEP)
+        .fetch_all(&mut **tx)
+        .await?;
+        for (turn, child, iteration) in open {
+            let (doc, error) = loop_turn::ended(&child, iteration, "cancelled", None);
+            finish_turn(tx, &conversation_id, turn, &doc, error.as_deref(), None, now).await?;
+        }
+        close_loop(tx, &conversation_id, now).await?;
+    }
+    Ok(())
 }
 
 /// A conversation, as it stands.
@@ -791,3 +1053,8 @@ pub(crate) async fn admit_waiting(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>
 #[cfg(test)]
 #[path = "../conversation_gates.rs"]
 mod conversation_tests;
+
+/// The loop-as-conversation gates (A2), the same file on both backends.
+#[cfg(all(test, feature = "ops"))]
+#[path = "../loop_gates.rs"]
+mod loop_tests;

@@ -222,6 +222,38 @@ fn a_compiled_move_parses_and_validates_in_dagron() {
     assert!(script.contains("\nATTACH '' AS freshet_pg (TYPE postgres, READ_ONLY);\n"), "the script survives YAML: {script}");
 }
 
+/// A compiled check: a model's whole SQL in the env, in brackets and with a comment in
+/// it, and secrets by name. dagron's own parser has to take it, or a check compiles here
+/// and is refused at submit, once the rebuild it is for has run.
+#[test]
+fn a_compiled_check_parses_and_validates_in_dagron() {
+    use dagron_state::checks::{compile_check, Check, CheckEnvelope, CheckOptions};
+
+    let check: Check = serde_json::from_str(include_str!("fixtures/freshet_check_v1.json")).unwrap();
+    let options = CheckOptions {
+        env: BTreeMap::from([("PARITY_SOURCE_DSN".into(), "postgresql://reader@warehouse/analytics".into())]),
+        secret_env: BTreeMap::from([("PARITY_SOURCE_PASSWORD".into(), "WAREHOUSE_READER".into())]),
+        max_attempts: Some(2),
+        artifact_api: true,
+        ..CheckOptions::default()
+    };
+    let yaml = compile_check(&CheckEnvelope { check: check.clone(), options }).unwrap().to_yaml().unwrap();
+    let graph = DagGraph::from_yaml(&yaml).unwrap_or_else(|e| panic!("dagron refused the check: {e}\n{yaml}"));
+    assert_eq!(graph.spec.tasks.len(), check.units.len(), "{yaml}");
+    for unit in &check.units {
+        let task = graph.task_spec(&format!("{}__check", unit.model)).expect("a task for each unit");
+        let value = |name: &str| task.env.iter().find(|e| e.name == name).map(|e| e.value.as_str());
+        assert_eq!(value("PARITY_SOURCE_RELATION"), Some(unit.computed.relation.as_str()), "the SQL survives YAML");
+        assert_eq!(value("PARITY_TARGET_WHERE"), unit.built.predicate.as_deref());
+        let password = task.env.iter().find(|e| e.name == "PARITY_SOURCE_PASSWORD").unwrap();
+        assert_eq!(password.value_from.as_ref().map(|s| s.secret.as_str()), Some("WAREHOUSE_READER"));
+        assert_eq!(task.input.as_ref().unwrap()["checked_model"], unit.model.as_str());
+        assert!(task.artifact_api, "the step can keep its parity.json from a container");
+    }
+    let first = graph.spec.tasks[0].input.as_ref().unwrap();
+    assert_eq!(first["not_checked"].as_array().unwrap().len(), check.not_checked.len(), "{yaml}");
+}
+
 /// The shipped target manifest, compiled — its probe and a real plan joined
 /// with it — is a workflow dagron accepts, tags and all. The tags matter most:
 /// `target.prod` and `sha.<commit>` are dagron's spelling, and a colon would be
@@ -251,10 +283,17 @@ fn the_example_target_compiles_to_workflows_dagron_accepts() {
             ci_run: Some("0190f0a0-0000-7000-8000-000000000009".into()),
             ..Default::default()
         },
+        // Where the plan is shown: each task carries its model's place in it, and
+        // dagron takes the variable as any other.
+        Some(dagron_state::compile::PlanLinks {
+            url: Some("https://review.example.com/#/plans/p7".into()),
+            model_url: Some("https://review.example.com/#/plans/p7/{model}".into()),
+        }),
     )
     .expect("the sample plan assembles");
     let envelope: PlanEnvelope = serde_json::from_value(envelope).unwrap();
     let yaml = compile_yaml(&envelope);
+    assert!(yaml.contains("FRESHET_PLAN_URL"), "{yaml}");
     let graph = DagGraph::from_yaml(&yaml).unwrap_or_else(|e| panic!("dagron refused the plan: {e}\n{yaml}"));
     assert_eq!(graph.spec.tasks.len(), 2, "{yaml}");
     // The provenance travels on each task's input, through dagron's own parse.
@@ -289,4 +328,52 @@ fn the_tag_rule_is_dagrons() {
             "dagron-state and dagron disagree on the tag {tag:?}"
         );
     }
+}
+
+/// A rebuild dagron ran reads back through `costs`: its tasks are the names
+/// the plan compiled to, and each carries the start dagron's claim stamped and
+/// the end its finish did, under the names the run's detail gives them.
+#[tokio::test]
+async fn a_rebuild_dagron_ran_reads_back_into_runs_of_its_models() {
+    use dagron_core::db;
+    use dagron_state::costs::{run_costs, RunDetail};
+
+    let path = std::env::temp_dir().join(format!("dagron-state-costs-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let pool = db::init_pool(path.to_str().unwrap()).await.unwrap();
+
+    let mut fct = direct("fct.events");
+    fct.unit = Unit::Partitions(vec!["2026-09-01".into(), "2026-09-02".into()]);
+    let env = PlanEnvelope { provenance: None, plan: plan_of(vec![direct("stg_orders"), fct]), graph: None, options: options() };
+    let yaml = compile_yaml(&env);
+    let run_id = db::create_run(&pool, &DagGraph::from_yaml(&yaml).unwrap(), &yaml).await.unwrap();
+    // Each task claimed and finished, as a worker does.
+    loop {
+        db::advance_ready_tasks(&pool).await.unwrap();
+        let claimed = db::claim_ready(&pool, "w", 10).await.unwrap();
+        if claimed.is_empty() {
+            break;
+        }
+        for t in claimed {
+            assert!(db::mark_task_succeeded(&pool, &t.id, "w", t.version + 1, None).await.unwrap());
+        }
+    }
+    // The run's end, as the reap that ends it says it.
+    let ended = db::reap_completed_runs(&pool).await.unwrap();
+    let (_, status) = ended.iter().find(|(id, _)| *id == run_id).expect("the run ended");
+
+    let detail = serde_json::json!({
+        "status": status,
+        "tasks": db::list_tasks(&pool, &run_id).await.unwrap(),
+    });
+    let detail: RunDetail = serde_json::from_value(detail).unwrap();
+    let costs = run_costs(&env, &detail).unwrap();
+    assert!(costs.not_recorded.is_empty(), "{:?}", costs.not_recorded);
+    let got: Vec<(&str, &str, Option<usize>)> =
+        costs.records.iter().map(|r| (r.model.as_str(), r.task.as_str(), r.partitions)).collect();
+    assert_eq!(got, vec![("stg_orders", "stg_orders", None), ("fct.events", "fct_events", Some(2))]);
+    assert!(costs.records.iter().all(|r| (0.0..60.0).contains(&r.seconds)), "{:?}", costs.records);
+
+    pool.close().await;
+    let _ = std::fs::remove_file(&path);
 }

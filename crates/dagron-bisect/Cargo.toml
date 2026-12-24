@@ -1,0 +1,13 @@
+[package]
+name = "dagron-bisect"
+version = "0.1.0"
+edition = "2021"
+# MSRV — see the root Cargo.toml for how 1.88 was measured.
+rust-version = "1.88"
+license = "Apache-2.0"
+description = "Which rows differ between two tables: a walk over key ranges that reads digests, never rows. No I/O."
+
+[dependencies]
+# The spec, under the name the copied source calls it by. SQL rendering only: no
+# dependency of its own.
+row_digest_spec = { package = "dagron-digest", path = "../dagron-digest" }

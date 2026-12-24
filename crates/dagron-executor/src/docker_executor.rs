@@ -2335,7 +2335,7 @@ impl Executor for DockerExecutor {
                  ({ENV_WORKDIR})"
             );
         }
-        let secs = crate::executor::effective_timeout_secs(ctx.timeout_secs);
+        let secs = ctx.wall_clock_secs();
         // Short unique name — stays well within Docker's 64-char limit.
         let name = format!("sched-{}", Uuid::new_v4().simple());
         // Its checkout, settled before anything is made: into a workspace of
@@ -3011,6 +3011,28 @@ impl DockerExecutor {
         self.kill_running(name).await;
     }
 
+    /// Whether the container `name` is seen stopped (or gone) within
+    /// [`CLEANUP_TIMEOUT_SECS`]: `Err` says why not.
+    async fn seen_stopped(&self, name: &str) -> std::result::Result<(), String> {
+        let looking = async {
+            loop {
+                match self.docker.inspect_container(name, None).await {
+                    Err(bollard::errors::Error::DockerResponseServerError {
+                        status_code: 404,
+                        ..
+                    }) => return,
+                    Ok(c) if c.state.as_ref().and_then(|s| s.running) == Some(false) => return,
+                    _ => tokio::time::sleep(Duration::from_millis(250)).await,
+                }
+            }
+        };
+        timeout(Duration::from_secs(CLEANUP_TIMEOUT_SECS), looking)
+            .await
+            .map_err(|_| {
+                format!("container {name} was not seen stopped within {CLEANUP_TIMEOUT_SECS} s of its kill")
+            })
+    }
+
     /// [`Self::kill`], saying whether the container was running: not where
     /// the daemon says it was not (409), or that it is not there (404).
     async fn kill_running(&self, name: &str) -> bool {
@@ -3542,6 +3564,19 @@ impl DockerExecutor {
             Ok(_) => false,
             Err(_) => reading(self.kill_running(name), &mut follow, &mut taken).await,
         };
+        // One killed is not said ended until it is seen stopped: a kill is a
+        // request, and what it runs may still write meanwhile. Where it is
+        // not seen stopped, its end is said not seen
+        // ([`crate::executor::EndUnconfirmed`]), which a recovery waits on.
+        let ended = match ended {
+            Err(e) if ran_on => {
+                match reading(self.seen_stopped(name), &mut follow, &mut taken).await {
+                    Ok(()) => Err(e),
+                    Err(why) => Err(e.context(crate::executor::EndUnconfirmed(why))),
+                }
+            }
+            ended => ended,
+        };
         // The task is over, however it went: so is every step of it, once it
         // has been ended above.
         let _ = reading(self.take_back(name), &mut follow, &mut taken).await;
@@ -3582,6 +3617,7 @@ impl DockerExecutor {
             success: ended? == 0,
             output,
             dropped,
+            fault: None,
         })
     }
 
@@ -3612,9 +3648,7 @@ impl DockerExecutor {
     ) -> std::result::Result<(), crate::executor::Backpressure> {
         let Some(id) = &ctx.identity else { return Ok(()) };
         let Some(task) = crate::executor::label_value(&id.task_id) else { return Ok(()) };
-        let still_there = |why: String| crate::executor::Backpressure {
-            reason: format!("an earlier attempt of this task may still be running: {why}"),
-        };
+        let still_there = crate::executor::Backpressure::still_running;
         // The whole reap runs inside one deadline, so a wedged daemon costs a
         // bounded dispatch delay rather than one per leftover.
         let budget = tokio::time::Instant::now() + Duration::from_secs(REAP_BUDGET_SECS);
@@ -3823,12 +3857,27 @@ impl DockerExecutor {
         ctx: &ExecContext,
         name: &str,
     ) -> std::result::Result<(), String> {
-        let grace = ctx.stop_grace_secs() + STOP_MARGIN_SECS;
-        let stopped = timeout(
-            Duration::from_secs(grace + CLEANUP_TIMEOUT_SECS),
-            self.docker.stop_container(name, Some(StopContainerOptions { t: grace as i64 })),
-        )
-        .await;
+        let task_grace = ctx.stop_grace_secs();
+        let grace = task_grace + STOP_MARGIN_SECS;
+        // A budget set while the daemon gives the container its grace cuts
+        // it there ([`crate::executor::Stop::cut_short`]): the container is
+        // killed, and the removals below go on as after any stop.
+        let cut_short = ctx.stop.cut_short(Duration::from_secs(task_grace));
+        let stopped = tokio::select! {
+            stopped = timeout(
+                Duration::from_secs(grace + CLEANUP_TIMEOUT_SECS),
+                self.docker.stop_container(name, Some(StopContainerOptions { t: grace as i64 })),
+            ) => Some(stopped),
+            _ = cut_short => None,
+        };
+        let Some(stopped) = stopped else {
+            tracing::info!(
+                container = %name,
+                "the task's grace was cut short by a stop asked within a budget: killing it"
+            );
+            self.kill(name).await;
+            return self.remove_stopped(ctx, name).await;
+        };
         match stopped {
             Ok(Ok(())) => tracing::info!(container = %name, "stopped: the task's claim was lost"),
             // Not made yet, or gone already: nothing to stop.
@@ -3840,6 +3889,16 @@ impl DockerExecutor {
                 tracing::warn!(container = %name, "stopping a container whose claim was lost timed out; removing it")
             }
         }
+        self.remove_stopped(ctx, name).await
+    }
+
+    /// The removals of [`Self::stop_and_remove`], once its container was
+    /// stopped or killed, or the daemon would not say.
+    async fn remove_stopped(
+        &self,
+        ctx: &ExecContext,
+        name: &str,
+    ) -> std::result::Result<(), String> {
         let mut unseen = Vec::new();
         let lost = |made: &str, why: String| {
             tracing::warn!(

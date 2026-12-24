@@ -252,7 +252,8 @@ sees them gone**. A predecessor is told to stop and given the task's grace,
 as its own worker would have given it.
 
 While one is still there, the dispatch creates nothing. It returns
-`Backpressure` ("an earlier attempt of this task may still be running"), so
+`Backpressure` ("waiting on the executor's API: an earlier attempt of this
+task may still be running"), so
 the engine puts the task back in its queue with no attempt spent and tries
 again in a few seconds. So does a dispatch that cannot ask: a daemon or an
 apiserver that will not list the task's workloads has not said they are gone.

@@ -18,7 +18,7 @@ import { errMsg } from "@/lib/err";
 import { commitUrl, forgeRepoOf, repoUrl } from "@/lib/forge";
 import { useForgeKind } from "@/lib/forge-prefs";
 import { absTime, timeAgo } from "@/lib/time";
-import { appliedByRun, approvalOf, approvalWords, PLAN_SOURCE, type AppliedPlan, type Approval } from "@/lib/state-applied";
+import { appliedByRun, approvalOf, approvalWords, isCheckSpec, PLAN_SOURCE, type AppliedPlan, type Approval } from "@/lib/state-applied";
 import type { RunSummary } from "@/types/dagron";
 
 /// Rows a page adds.
@@ -27,6 +27,8 @@ const PAGE = 25;
 export function AppliedList() {
   const [runs, setRuns] = useState<RunSummary[] | null>(null);
   const [plans, setPlans] = useState<Map<string, AppliedPlan>>(() => new Map());
+  // The runs that check what a plan rebuilt: listed with the rebuilds, and none of them.
+  const [checks, setChecks] = useState<Set<string>>(() => new Set());
   const [shown, setShown] = useState(PAGE);
   const [older, setOlder] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -46,8 +48,11 @@ export function AppliedList() {
       if (missing.length > 0) {
         missing.forEach((id) => asked.current.add(id));
         try {
-          const found = appliedByRun(await getRunSpecs(missing));
+          const specs = await getRunSpecs(missing);
+          const found = appliedByRun(specs);
           setPlans((had) => new Map([...had, ...found]));
+          const checking = specs.filter((g) => isCheckSpec(g.yaml)).flatMap((g) => g.run_ids);
+          setChecks((had) => new Set([...had, ...checking]));
         } catch {
           // Asked again on the next load.
           missing.forEach((id) => asked.current.delete(id));
@@ -87,9 +92,11 @@ export function AppliedList() {
   }
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-      {runs.map((r) => (
-        <AppliedRow key={r.id} run={r} plan={plans.get(r.id)} />
-      ))}
+      {runs
+        .filter((r) => !checks.has(r.id))
+        .map((r) => (
+          <AppliedRow key={r.id} run={r} plan={plans.get(r.id)} />
+        ))}
       {older && (
         <button type="button" className="dy-btn" style={{ alignSelf: "center" }} onClick={() => setShown((n) => n + PAGE)}>
           Show older

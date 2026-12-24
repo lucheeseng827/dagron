@@ -26,6 +26,9 @@ import type {
   NotificationSettings,
   NotifyTestResult,
   PendingApproval,
+  ActionIntent,
+  IntentPage,
+  QuarantineRow,
   RefRuns,
   RunDetail,
   RunLogs,
@@ -47,7 +50,7 @@ import type {
   Workflow,
   WorkflowRow,
 } from "@/types/dagron";
-import { errorBody } from "@/lib/err";
+import { errorBody, HttpStatusError } from "@/lib/err";
 import { toParams, type LogFilterState } from "@/lib/log-filter";
 import type { RunOrder } from "@/lib/run-order";
 
@@ -371,6 +374,62 @@ export const getHealth = (): Promise<HealthResponse> => apiFetch(`/health`);
 /// Every approval gate parked in `awaiting_approval`, oldest first.
 export const listApprovals = (): Promise<PendingApproval[]> => apiFetch(`/approvals`);
 
+// ── actions (A4.4) ───────────────────────────────────────────────────────────
+
+/// A page of the intents this caller reads, newest first.
+export const listIntents = (params?: { state?: string; cursor?: string | null }): Promise<IntentPage> => {
+  const q = new URLSearchParams();
+  if (params?.state) q.set("state", params.state);
+  if (params?.cursor) q.set("cursor", params.cursor);
+  const s = q.toString();
+  return apiFetch(`/actions/intents${s ? `?${s}` : ""}`);
+};
+
+/// One intent, with what this caller may ask of it (`may`).
+export const getIntent = (id: string): Promise<ActionIntent> =>
+  apiFetch(`/actions/intents/${encodeURIComponent(id)}`);
+
+const json = (body: unknown): RequestInit => ({ method: "POST", body: JSON.stringify(body) });
+
+export const withdrawIntent = (id: string): Promise<ActionIntent> =>
+  apiFetch(`/actions/intents/${encodeURIComponent(id)}/withdraw`, { method: "POST" });
+
+/// Execute an intent on the plan this page showed (its digest).
+export const executeIntent = (id: string, planDigest: string): Promise<ActionIntent> =>
+  apiFetch(`/actions/intents/${encodeURIComponent(id)}/execute`, json({ plan_digest: planDigest }));
+
+/// Propose a rollback of a succeeded intent: a new intent, planned back.
+export const rollbackIntent = (id: string, reason: string): Promise<ActionIntent> =>
+  apiFetch(`/actions/intents/${encodeURIComponent(id)}/rollback`, json({ reason }));
+
+/// An admin's word that an intent's runs' old work is gone.
+export const confirmStopped = (id: string, reason: string): Promise<ActionIntent> =>
+  apiFetch(`/actions/intents/${encodeURIComponent(id)}/confirm-stopped`, json({ reason }));
+
+/// The plan an intent was decided on, as its decision kept it: for when its
+/// plan run's artifact is gone. Its bytes; the caller checks their digest.
+export async function getIntentPlan(id: string): Promise<Uint8Array> {
+  const res = await fetch(`${BASE}/actions/intents/${encodeURIComponent(id)}/plan`, { credentials: "same-origin" });
+  if (!res.ok) throw new HttpStatusError(res.status, `${res.status}: ${await errorBody(res)}`);
+  return new Uint8Array(await res.arrayBuffer());
+}
+
+/// The quarantined targets (an admin's), and the cleared ones with `cleared`.
+export const listQuarantine = (cleared = false): Promise<{ quarantine: QuarantineRow[]; truncated: boolean }> =>
+  apiFetch(`/actions/quarantine${cleared ? "?cleared=true" : ""}`);
+
+/// Clear a target's quarantine, as reviewed: its quarantining intent and revision.
+export const clearQuarantine = (
+  target: string,
+  intentId: string,
+  revision: number,
+  reason: string,
+): Promise<QuarantineRow> =>
+  apiFetch(
+    `/actions/quarantine/${encodeURIComponent(target)}/clear`,
+    json({ intent_id: intentId, revision, reason }),
+  );
+
 export const listDeadLetters = (limit = 100): Promise<DeadLetter[]> =>
   apiFetch(`/dead-letters?limit=${limit}`);
 
@@ -459,12 +518,18 @@ export const runWorkflow = (
     ...(parameters && Object.keys(parameters).length ? { body: JSON.stringify({ parameters }) } : {}),
   });
 
-/// Open a pull request that commits this workflow's raw DAG spec to the
-/// configured GitOps repo. Returns the PR URL and branch.
+/// Open a pull request that commits a workflow's raw DAG spec to the
+/// configured GitOps repo: `spec`, the edit proposed, when given (it is not
+/// saved here, so a git-managed workflow can be changed by pull request), else
+/// the stored spec. Returns the PR URL and branch.
 export const syncWorkflowToGit = (
   id: string,
+  spec?: string,
 ): Promise<{ pr_url: string; branch: string; path: string }> =>
-  apiFetch(`/workflows/${encodeURIComponent(id)}/sync-to-git`, { method: "POST" });
+  apiFetch(`/workflows/${encodeURIComponent(id)}/sync-to-git`, {
+    method: "POST",
+    ...(spec !== undefined ? { body: JSON.stringify({ spec }) } : {}),
+  });
 
 // ── schedules ────────────────────────────────────────────────────────────────
 export const listSchedules = (workflowId?: string): Promise<Schedule[]> =>
@@ -756,7 +821,7 @@ export async function getArtifactBytes(url: string, signal?: AbortSignal): Promi
   // listing is not a reason to send this session's cookie anywhere else.
   if (!url.startsWith(`${BASE}/runs/`)) throw new Error(`not an artifact of this API: ${url}`);
   const res = await fetch(url, { credentials: "same-origin", signal });
-  if (!res.ok) throw new Error(`${res.status}: ${await errorBody(res)}`);
+  if (!res.ok) throw new HttpStatusError(res.status, `${res.status}: ${await errorBody(res)}`);
   return new Uint8Array(await res.arrayBuffer());
 }
 

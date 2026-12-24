@@ -7,6 +7,12 @@
 - **Runtime:** submits and exits · **no ports** · built with the `k8s` feature, so all three backends are present
 - **Website:** dagron.dev · **Source / full docs:** github.com/lucheeseng827/dagron · Apache-2.0
 
+## Where it fits
+
+This image is one of the steps inside a task: it submits a Spark job and hands its id back to the engine, which follows it.
+
+![Where each dagron image runs. Browsers and scripts use dagron-api. An AI agent drives it through dagron-mcp. dagron-ci turns a Git forge's events into runs through dagron-api and reports statuses back; dagron-gitops syncs workflow files from Git into Postgres. dagron-api and dagron-engine share that Postgres. The engine runs each task as a subprocess, container or pod, and dagron-runner takes tasks for other machines by dialling dagron-api. Inside tasks, dagron-ci-exec runs a CI job's steps and the dagron-step images do one job each: sql, spark, mcp, http, fetch, csv and tf.](https://mancube.net/assets/dockerhub/dagron-images.svg)
+
 ## This is a step, not a service
 
 The task's `command` is the **submit**, and nothing else. This binary starts a Spark job, prints `dagron::handle=<id>`, and exits 0. The engine parks the task row on that id, and a reconcile sweep polls it — so the job runs for as long as it runs while holding no worker, and if every scheduler dies mid-job the row is untouched and whichever replica comes back resumes the poll.
@@ -15,7 +21,7 @@ You usually do **not** deploy this image. You copy the binary into whatever imag
 
 ```dockerfile
 FROM your-task-image:1.2.3
-COPY --from=mancube/dagron-step-spark:0.12 \
+COPY --from=mancube/dagron-step-spark:0.13 \
      /usr/local/bin/dagron-step-spark /usr/local/bin/dagron-step-spark
 ```
 
@@ -87,7 +93,7 @@ tasks:
 | Tag | Notes |
 |---|---|
 | `latest` | newest release |
-| `0.12` | floating minor — newest `0.12.x` |
+| `0.13` | floating minor — newest `0.13.x` |
 
 Pin in production — pick the newest published tag rather than copying a version from this page, which ages.
 

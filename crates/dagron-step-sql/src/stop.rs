@@ -30,7 +30,10 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 /// The longest one cancel may take. They run at once, so this is about the longest
-/// a stop takes: well inside dagron's default grace of 10 s.
+/// a stop takes, and `parity` may take 2 s more to send its report: inside dagron's
+/// default grace of 10 s. One stopped as it sends its receipt has no statement to cancel,
+/// and takes 2 s for each of four things: the receipt, its signature, the word that there
+/// is none, and the report.
 pub const CANCEL_BOUND: Duration = Duration::from_secs(5);
 
 type Cancel = Pin<Box<dyn Future<Output = ()> + Send>>;

@@ -128,7 +128,7 @@ pending while it waits or runs, then its outcome (below).
 macOS arm64 and Windows x86_64, beside `dagron`, which `dagron-ci run` needs.
 0.11.0 shipped it in the `mancube/dagron-ci` image alone; with that release, a command
 that needs no server is
-`docker run --rm -v "$PWD:/repo" -w /repo docker.io/mancube/dagron-ci:0.11.0 validate`.
+`docker run --rm -v "$PWD:/repo" -w /repo docker.io/mancube/dagron-ci:0.13.0 validate`.
 
 ### Trust classes
 

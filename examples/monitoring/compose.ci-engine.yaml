@@ -41,9 +41,9 @@ services:
         i=0
         until nc -z ${DAGRON_METRICS_ADDR:-172.31.250.10} 8787 2>/dev/null; do
           i=$$((i+1))
-          if [ $$i -ge 120 ]; then
-            echo "schema-gate: the engine did not open :8787 within 60s; starting dagron-api anyway" >&2
-            exit 0
+          if [ $$i -ge 600 ]; then
+            echo "schema-gate: the engine did not open :8787 in 5 min, so dagron-api is not started; read the engine's log, then run up again" >&2
+            exit 1
           fi
           sleep 0.5
         done

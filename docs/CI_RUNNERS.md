@@ -134,7 +134,11 @@ this is what an operator does with it.
 
 1. **Choose the class**, say `mac-arm64`, and **leave it to the runners**:
    no engine's `RUNNER_CLASSES` lists it, and every engine has a
-   `RUNNER_CLASSES` (one with none serves every class, this one too).
+   `RUNNER_CLASSES` (one with none serves every class, this one too, and
+   says so as it starts, naming the classes of the runners registered).
+   A job of a class that no engine and no runner serves waits ready; where
+   the engines set `DAGRON_UNSERVED_SECS` ([CONFIG.md](CONFIG.md)), it fails
+   once its class has had nothing serving it for that long, naming the class.
 2. **Mint a join token** for it, as an admin, signed in:
    `POST /api/runners/join-tokens {"labels": ["mac-arm64"], "max_uses": 1}`.
    It is shown once, and lives a day unless `ttl_secs` says otherwise.
@@ -178,6 +182,20 @@ this is what an operator does with it.
 - **Refused, and the job failed saying so**: a job of a run that is not
   trusted (a fork's pull request); one with a `forge_token`. A private
   repository's checkout is fetched with no credential, so it fails there.
+- **Never an action's task.** A task that names an action class's
+  ServiceAccount (`dagron-action-*`, an action intent's plan or apply run)
+  runs as it only where the engine's dispatch has found its run's provenance
+  mark and told the executor that it found one. A runner's job does not pass
+  through that dispatch (dagron-api hands it to the runner), and
+  `dagron-runner` runs every job with no mark: on a runner whose executor
+  is Kubernetes (`DAGRON_RUNNER_EXECUTOR=k8s`), that executor's own check
+  refuses the pod, and the job fails; a Docker or local executor has no
+  ServiceAccount mechanism (a task's `service_account` is read by the
+  Kubernetes executor alone: `ExecContext::service_account`, "KubeExecutor
+  only"), so the class's Kubernetes verbs are never available to the step
+  there, and its operations fail. Either way it does not do the action. Give no runner class the action workflows' tasks: keep
+  `action-plan` and `action-apply` runs on the engines' own Kubernetes
+  executor.
 
 ### Its life
 
@@ -381,7 +399,13 @@ lines of dagron-ci's log that begin `fleet:`.
 a worker (`scheduler_queue_depth`, and by class
 `scheduler_ready_oldest_age_seconds`, where a class no engine serves only
 ever grows), what waits on a quota (`scheduler_tasks_waiting_on_quota`),
-and how tasks end. Nothing there is labelled by a job's name, and a job's
+and how tasks end. With `DAGRON_UNSERVED_SECS` set, the jobs of a class
+nothing served for that long are failed and counted on
+`scheduler_unserved_failures_total{runner_class}`. A busy pool is not
+failed: a runner session open with the class keeps it served, and so does a
+scaler that asks `GET /runner/v1/queue` for it, for as long as it asks. A
+scaler pointed at a pool whose machines never boot therefore keeps that
+pool's jobs waiting, not failed. Nothing there is labelled by a job's name, and a job's
 own use of memory and CPU is the cluster's exporters' to measure.
 
 From a terminal, `dagron-ci events` lists the newest events with why each
@@ -399,7 +423,8 @@ fails at its checkout. Beside it:
 | A job fails before its first step, at its checkout | the engine has no `DAGRON_CHECKOUT_IMAGE`; or the repository is private and the App is not installed on it; or, on the chart, dagron-ci has a Deployment of its own | set the image; install the App; keep dagron-ci in the engine's pod |
 | A job's steps run, and its report or summary is not there | the job has no step runner, and a shell ran its steps | set `DAGRON_CI_EXEC_IMAGE` |
 | A job is stopped sooner than its `timeout_secs` | the engine's ceiling on every task's time, or a deadline on its pods | `DAGRON_MAX_TASK_TIMEOUT_SECS`, `DAGRON_TASK_ACTIVE_DEADLINE_SECS` |
-| Jobs sit ready | no engine serves their `runner_class`, their pool is full, or the namespace's quota is | `RUNNER_CLASSES`, `POOLS`; raise the quota or lower `resources` |
+| Jobs sit ready | no engine or runner serves their `runner_class`, their pool is full, or the namespace's quota is | `RUNNER_CLASSES`, `POOLS`, a runner labelled with the class; raise the quota or lower `resources`. `DAGRON_UNSERVED_SECS` fails the jobs of a class nothing serves; a full pool, or a scaler that asks for the class, keeps them waiting |
+| A job fails with `no engine or runner serves its runner_class` | `DAGRON_UNSERVED_SECS` is set, and for that long no engine listed the class (nor had no `RUNNER_CLASSES`), no runner session had it, and no scaler asked for it | start an engine or a runner for the class; fix a typo in `runner_class`, or drop it so the job runs in `default`; then rerun |
 | A status stays `pending` | its job was skipped, and a skipped job waits for its run; or its event waits behind a concurrency key | read the run; `dagron-ci events` |
 | No status at all | no App and no token, or GitHub refused: why is on the run's row (`ci_runs.report_error`) | give dagron-ci the App, or a token that may write statuses |
 | A job ran twice | an engine stopped while it held the job, and another took it over | make a job safe to run twice: delivery is at least once |

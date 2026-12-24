@@ -6,6 +6,11 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use dagron_artifact::log_segments::{is_moved, kept_logs, Moved, SegmentStore, TaskRow, READS};
+#[cfg(feature = "ops")]
+use {
+    dagron_artifact::log_segments::kept_tails,
+    dagron_core::models::{LogTail, TaskLogEnd},
+};
 
 use crate::db;
 
@@ -51,24 +56,68 @@ async fn logs_of(
         .collect())
 }
 
-/// Each task's log of `run_id`, by task id: its streamed log, else its
-/// `output`, as `db::task_logs` gives them, or what the store keeps of it.
+/// Each task's log of `run_id`, by task id, for the run-wide view: its
+/// streamed log, else its `output`, or what the store keeps of it; whole
+/// where it is at most `max_chars` characters, else its end, starting on a
+/// line ([`dagron_core::models::LogTail`]). Cut in the query, and of a kept
+/// log only the segments its end reaches are read, so no task's log is held
+/// whole. Of the tasks `only` names where it names some: the others' logs
+/// are not read, and are not in the map.
 #[cfg(feature = "ops")]
 pub(crate) async fn run_logs(
     pool: &db::Pool,
     run_id: &str,
-) -> anyhow::Result<HashMap<String, String>> {
+    only: Option<&[String]>,
+    max_chars: usize,
+) -> anyhow::Result<HashMap<String, TaskLogEnd>> {
     let Some(store) = store() else {
-        return db::task_logs(pool, run_id).await;
+        return db::task_log_tails(pool, run_id, only, max_chars).await;
     };
     // Read again where a log moved on while it was read.
     for _ in 0..READS {
-        match logs_of(store, db::task_log_rows(pool, run_id).await?).await {
+        let rows = db::task_log_tail_rows(pool, run_id, only, max_chars).await?;
+        match tails_of(store, rows, max_chars).await {
             Err(e) if is_moved(&e) => continue,
             done => return done,
         }
     }
     Err(Moved.into())
+}
+
+/// `rows`' logs' ends, as [`run_logs`] reads them where a store keeps logs:
+/// each the end of its log as the store keeps it, else of its row, with the
+/// status and attempt of the row it was read with.
+#[cfg(feature = "ops")]
+async fn tails_of(
+    store: &SegmentStore,
+    rows: Vec<db::TaskLogTailRow>,
+    max_chars: usize,
+) -> anyhow::Result<HashMap<String, TaskLogEnd>> {
+    let tasks: Vec<TaskRow<'_>> = rows
+        .iter()
+        .map(|(id, fence, gen, log_state, shown, segments, ..)| TaskRow {
+            task_id: id,
+            fence: *fence,
+            gen: *gen,
+            // The row's `log`, whose end is the end shown where it has one.
+            log: dagron_core::models::row_log_of(*log_state, shown.as_deref()),
+            segments: *segments,
+        })
+        .collect();
+    let mut kept = kept_tails(store, &tasks, max_chars).await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, _, _, _, shown, _, size, status, attempt)| {
+            let log = match kept.remove(&id) {
+                Some((text, cut)) => LogTail::from_end(text, cut, None),
+                None => {
+                    let size = size.and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+                    LogTail::from_end(shown.unwrap_or_default(), size > max_chars, Some(size))
+                }
+            };
+            (id, TaskLogEnd { status, attempt, log })
+        })
+        .collect())
 }
 
 /// One task's log of `run_id`, as [`run_logs`] reads it, and of that task
@@ -92,4 +141,24 @@ pub(crate) async fn task_log(
         }
     }
     Err(Moved.into())
+}
+
+/// One task's log of `run_id` from the character `offset` on, and the whole
+/// log's length in characters, cut in the query where the row holds the log
+/// ([`db::task_log_from`]). `Ok(None)` where a log store is kept: the caller
+/// reads the log whole ([`task_log`]). `Ok(Some(None))` where the run has no
+/// such task.
+#[cfg(feature = "ops")]
+pub(crate) async fn task_log_from(
+    pool: &db::Pool,
+    run_id: &str,
+    task_id: &str,
+    offset: usize,
+) -> anyhow::Result<Option<Option<(String, usize)>>> {
+    if store().is_some() {
+        return Ok(None);
+    }
+    Ok(Some(
+        db::task_log_from(pool, run_id, task_id, offset).await?,
+    ))
 }

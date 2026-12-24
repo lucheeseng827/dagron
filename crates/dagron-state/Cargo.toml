@@ -35,6 +35,8 @@ serde_json = "1"
 serde_yaml = "0.9"
 axum = { version = "0.8", optional = true }
 anyhow = "1"
+# The run detail's RFC 3339 times, for what a rebuild's tasks took (`costs`).
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 
 [features]
 default = ["http"]

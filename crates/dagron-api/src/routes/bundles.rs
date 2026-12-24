@@ -286,6 +286,7 @@ pub async fn apply_bundle(
                 .map_err(internal)?;
         let id = match existing {
             Some(id) => {
+                crate::routes::workflows::refuse_action_with_schedules(&mut tx, &id, yaml).await?;
                 sqlx::query("UPDATE workflows SET spec = $1, updated_at = $2 WHERE id = $3")
                     .bind(yaml)
                     .bind(&now)

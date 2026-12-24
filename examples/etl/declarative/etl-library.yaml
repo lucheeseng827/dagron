@@ -33,7 +33,7 @@ templates:
       recipe: ""
       # where the dropped rows go, with the step and the reason; "" for none
       rejects: ""
-      image: mancube/dagron-step-csv:0.12
+      image: mancube/dagron-step-csv:0.13
     tasks:
       - name: step
         docker_image: "{{ image }}"

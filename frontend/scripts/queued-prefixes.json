@@ -1,0 +1,5 @@
+{
+  "NOT_STARTED": "not started: ",
+  "SENTINEL_WAIT": "waiting on the namespace's network sentinel",
+  "API_WAIT": "waiting on the executor's API"
+}

@@ -125,11 +125,24 @@ impl TaskChild {
         KILL_WAIT
     }
 
+    /// [`Self::stop_or_cut`] with nothing to cut its grace.
+    #[cfg(test)]
+    pub(crate) async fn stop(&mut self, grace: Duration) -> Result<(), String> {
+        self.stop_or_cut(grace, std::future::pending()).await
+    }
+
     /// Stop the task's processes, and see them gone: SIGTERM to the group,
     /// `grace` for the leader to end, then SIGKILL to the group, the leader
     /// reaped and the group seen empty, within [`KILL_WAIT`]. `Ok` once all
-    /// of that is so. `Err` says what was not seen to go.
-    pub(crate) async fn stop(&mut self, grace: Duration) -> Result<(), String> {
+    /// of that is so. `Err` says what was not seen to go. The grace ends
+    /// early, with the SIGKILL, where `cut` resolves first: a stop asked
+    /// within a budget after this one began
+    /// ([`crate::executor::Stop::cut_short`]).
+    pub(crate) async fn stop_or_cut(
+        &mut self,
+        grace: Duration,
+        cut: impl std::future::Future<Output = ()>,
+    ) -> Result<(), String> {
         if self.reaped {
             return Ok(());
         }
@@ -138,19 +151,30 @@ impl TaskChild {
         // Where there is no group to signal: the process itself, at once.
         #[cfg(not(unix))]
         let _ = self.child.start_kill();
-        let ended = match tokio::time::timeout(grace, self.child.wait()).await {
-            Ok(Ok(_)) => {
+        // `None`: the grace ran out, or was cut.
+        let waited = tokio::select! {
+            waited = tokio::time::timeout(grace, self.child.wait()) => waited.ok(),
+            _ = cut => {
+                tracing::info!(
+                    pid = %pid,
+                    "the task's grace was cut short by a stop asked within a budget"
+                );
+                None
+            }
+        };
+        let ended = match waited {
+            Some(Ok(_)) => {
                 self.reaped = true;
                 true
             }
-            Ok(Err(e)) => {
+            Some(Err(e)) => {
                 // Nothing more can be known of the leader here; what it
                 // started is killed all the same, and the stop is said not to
                 // be seen through.
                 self.signal(Signal::Kill);
                 return Err(format!("its process {pid} could not be waited for: {e}"));
             }
-            Err(_) => false,
+            None => false,
         };
         if !ended {
             tracing::info!(
@@ -228,7 +252,7 @@ impl TaskChild {
         0
     }
 
-    /// Hand a child that [`Self::stop`] could not see go to a task that goes
+    /// Hand a child that [`Self::stop_or_cut`] could not see go to a task that goes
     /// on waiting for it, and says when it is reaped.
     pub(crate) fn reap_in_background(mut self) {
         if self.reaped {

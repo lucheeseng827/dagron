@@ -14,7 +14,7 @@
 #    hygiene job is important; it is never urgent.
 #
 # Run the report first:
-#   curl -sS -b cookies.txt -X POST http://localhost:8080/api/runs \
+#   curl -sS -b cookies.txt -H 'Origin: http://localhost:8080' -X POST http://localhost:8080/api/runs \
 #     -H 'content-type: application/json' \
 #     -d "$(jq -Rn --arg y "$(cat 12_crm_hygiene_dedupe.yaml)" \
 #            '{yaml:$y, parameters:{dry_run:"true"}}')"

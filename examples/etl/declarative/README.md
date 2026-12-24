@@ -364,5 +364,5 @@ out/                   what the pipelines write (not committed)
   the latest. Logic a recipe cannot express belongs in a task of its own in the
   same workflow.
 - **`make etl-quickstart` builds the step from source** until the image is
-  published. Afterwards, `STEP_CSV_IMAGE=mancube/dagron-step-csv:0.12` and no
+  published. Afterwards, `STEP_CSV_IMAGE=mancube/dagron-step-csv:0.13` and no
   build.

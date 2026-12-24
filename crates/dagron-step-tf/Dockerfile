@@ -5,7 +5,7 @@
 #
 # No terraform and no tofu in it: the plan is made by the task's own binary, in
 # the task's own image, with its providers and credentials. Copy this one in:
-#   COPY --from=mancube/dagron-step-tf:0.12 \
+#   COPY --from=mancube/dagron-step-tf:0.13 \
 #        /usr/local/bin/dagron-step-tf /usr/local/bin/dagron-step-tf
 FROM rust:1.94-slim-bookworm AS builder
 WORKDIR /app/crates/dagron-step-tf

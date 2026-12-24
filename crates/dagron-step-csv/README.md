@@ -9,7 +9,7 @@ JSON lines and Parquet too, compressed or not, with the same recipe
 
 ```yaml
 - name: clean
-  docker_image: mancube/dagron-step-csv:0.12
+  docker_image: mancube/dagron-step-csv:0.13
   command: ["dagron-step-csv"]
   env:
     - { name: CSV_INPUT,  value: "/data/orders_raw.csv" }
@@ -237,7 +237,7 @@ the parser refuses (quote it).
 
 ```bash
 docker run --rm -v "$PWD:/w" -e CSV_RECIPE_FILE=/w/recipe.yaml \
-  -e CSV_INPUT=/w/sample.csv mancube/dagron-step-csv:0.12 dagron-step-csv --check
+  -e CSV_INPUT=/w/sample.csv mancube/dagron-step-csv:0.13 dagron-step-csv --check
 ```
 
 ```text

@@ -48,3 +48,19 @@ pub fn split_password(url: &str) -> (String, Option<String>) {
     (format!("{scheme}://{user}@{host}"), Some(String::from_utf8_lossy(&raw).into_owned()))
 }
 
+
+/// What base64 stands for. The crate's own tests are to need no crate for it.
+#[allow(dead_code)]
+pub fn unbase64(text: &str) -> Vec<u8> {
+    const OF: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let (mut out, mut held, mut bits) = (Vec::new(), 0u32, 0);
+    for c in text.bytes().filter(|c| *c != b'=') {
+        held = held << 6 | OF.iter().position(|o| *o == c).expect("base64") as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((held >> bits) as u8);
+        }
+    }
+    out
+}

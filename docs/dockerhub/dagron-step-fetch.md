@@ -7,6 +7,12 @@
 - **Runtime:** fetches one file, lands it and exits · **no ports**
 - **Website:** dagron.dev · **Source / full docs:** github.com/lucheeseng827/dagron (`crates/dagron-step-fetch`) · Apache-2.0
 
+## Where it fits
+
+This image is one of the steps inside a task: it brings a partner's files over SFTP, FTPS or HTTPS to where the next task reads them.
+
+![Where each dagron image runs. Browsers and scripts use dagron-api. An AI agent drives it through dagron-mcp. dagron-ci turns a Git forge's events into runs through dagron-api and reports statuses back; dagron-gitops syncs workflow files from Git into Postgres. dagron-api and dagron-engine share that Postgres. The engine runs each task as a subprocess, container or pod, and dagron-runner takes tasks for other machines by dialling dagron-api. Inside tasks, dagron-ci-exec runs a CI job's steps and the dagron-step images do one job each: sql, spark, mcp, http, fetch, csv and tf.](https://mancube.net/assets/dockerhub/dagron-images.svg)
+
 ## Use it
 
 As a step dagron knows, `step: file-fetch`: dagron supplies this image and the command, and checks `with:` when the workflow is saved. The credential comes from a dagron secret; the server's key is pinned:

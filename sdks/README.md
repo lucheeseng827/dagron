@@ -8,8 +8,8 @@ Both cover the same ground, method for method: a builder over the engine's autho
 `TaskSpec` — every task kind, fan-out, sensors, approval gates, templates — and a
 `Client` over the client-facing `dagron-api` surface (runs, workflows and their
 lifecycle, schedules and backfills, environments and secrets, datasets,
-artifacts, archive, triage, access tokens, dead-letters, GitOps, settings,
-metrics). Their versions track the API version they speak to, so `0.12.x` in both
+artifacts, archive, triage, access tokens, dead-letters, GitOps, remote runners'
+join tokens, drain and revoke, settings, metrics). Their versions track the API version they speak to, so `0.12.x` in both
 means "covers the 0.12 gateway".
 
 - [`python/`](python) — `dagron-sdk` (standard-library only). See

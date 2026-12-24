@@ -64,6 +64,10 @@ tracing = "0.1"
 libc = "0.2"
 # Whole-value matching for `param_schema` patterns (linear-time engine).
 regex = "1"
+# The same patterns read as an expression, not run: an action's target key is
+# bounded by its inputs' longest match and the characters they can hold
+# (`action`). The parser `regex` itself is built on, so nothing new is linked.
+regex-syntax = "0.8"
 # Decrypting an environment's stored secrets (`secrets`), for the engine and
 # for dagron-api alike. Free of sqlx and of this crate, so no cycle.
 dagron-crypto = { path = "../dagron-crypto" }

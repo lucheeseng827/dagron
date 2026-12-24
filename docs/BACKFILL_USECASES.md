@@ -9,6 +9,9 @@ the first time." dagron treats this the same way it treats everything else — a
 not a special bolt-on: it is the normal create-run / rerun path, gated by a dedup
 ledger and an admission valve so it is **safe, idempotent, and bounded**.
 
+> Choosing between a window, a cursor, a batch source, a long-running task
+> and a conversation for a stateful job: [STATEFUL.md](STATEFUL.md).
+
 ---
 
 ## Mechanism cheat-sheet

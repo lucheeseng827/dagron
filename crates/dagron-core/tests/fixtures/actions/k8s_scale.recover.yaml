@@ -1,0 +1,114 @@
+name: action-recover
+parameters:
+  apply_run: ''
+  intent_id: ''
+  kind: ''
+  name: ''
+  namespace: ''
+  plan_digest: ''
+  plan_run: ''
+  replicas: ''
+param_schema:
+  apply_run:
+    required: true
+    pattern: '[A-Za-z0-9-]{1,64}'
+    description: The apply run whose write logs the recovery reads
+  intent_id:
+    required: true
+    pattern: '[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}'
+    description: The intent this run is for
+  kind:
+    required: true
+    enum:
+    - Deployment
+    - StatefulSet
+  name:
+    required: true
+    pattern: '[a-z0-9]([a-z0-9.-]{0,61}[a-z0-9])?'
+    description: Name of the workload
+  namespace:
+    required: true
+    pattern: '[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+    description: Namespace of the workload
+  plan_digest:
+    required: true
+    pattern: '[0-9a-f]{64}'
+    description: The sha256 of the plan, as the intent recorded it
+  plan_run:
+    required: true
+    pattern: '[A-Za-z0-9-]{1,64}'
+    description: The plan run whose plan/plan.json the apply run applied
+  replicas:
+    required: true
+    description: Replicas to set
+    type: int
+    min: 0
+    max: 200
+concurrency_key: k8s:{{ namespace }}/{{ kind }}/{{ name }}
+templates: []
+tags:
+- action
+- k8s.scale
+- kubernetes
+run_timeout_secs: 720
+max_active_runs: 1
+when_full: refuse
+tasks:
+- name: plan
+  depends_on: []
+  input: null
+  step: kube-action@1
+  with:
+    class: k8s.scale
+    intent: '{{ intent_id }}'
+    op: load-plan
+    plan:
+      digest: '{{ plan_digest }}'
+      run: '{{ plan_run }}'
+    target: k8s:{{ namespace }}/{{ kind }}/{{ name }}
+  max_attempts: 1
+  retry_delay_secs: 0
+  timeout_secs: 120
+  docker_image: null
+  env: []
+  resources: null
+  service_account: null
+  priority: 0
+  isolation:
+    network: allow:dagron-action
+  artifact_api: true
+- name: recover
+  depends_on:
+  - plan
+  input: null
+  step: kube-action@1
+  with:
+    apply_run: '{{ apply_run }}'
+    checks:
+    - rollout_complete
+    - ready_replicas_eq_target
+    class: k8s.scale
+    inputs:
+      kind: '{{ kind }}'
+      name: '{{ name }}'
+      namespace: '{{ namespace }}'
+      replicas: '{{ replicas }}'
+    intent: '{{ intent_id }}'
+    op: recover
+    plan:
+      digest: '{{ plan_digest }}'
+      run: '{{ plan_run }}'
+    rollback: restore_snapshot
+    target: k8s:{{ namespace }}/{{ kind }}/{{ name }}
+    timeout_secs: 300
+  max_attempts: 1
+  retry_delay_secs: 0
+  timeout_secs: 480
+  docker_image: null
+  env: []
+  resources: null
+  service_account: dagron-action-k8s-scale
+  priority: 0
+  isolation:
+    network: allow:dagron-action
+  artifact_api: true

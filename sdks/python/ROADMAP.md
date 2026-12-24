@@ -176,7 +176,7 @@ Legend: ✅ shipped · 🔜 planned (milestone) · ➖ intentionally out of scop
 | `GET  /api/steps` | `Client.list_steps` ✅ |
 | `POST /api/steps/check` | `Client.check_step` ✅ |
 
-### Dead letters, GitOps & observability
+### Dead letters, GitOps, remote runners & observability
 | Endpoint | SDK |
 |---|---|
 | `GET    /api/dead-letters` | `Client.list_dead_letters` ✅ |
@@ -188,6 +188,13 @@ Legend: ✅ shipped · 🔜 planned (milestone) · ➖ intentionally out of scop
 | `DELETE /api/git-repos/{id}/auth` | `Client.clear_git_repo_auth` ✅ |
 | `POST   /api/git-repos/{id}/sync` | `Client.sync_git_repo` ✅ |
 | `DELETE /api/git-repos/{id}` | `Client.disconnect_git_repo` ✅ |
+| `GET    /api/runners` | `Client.list_runners` ✅ |
+| `GET    /api/runners/queue` | `Client.runner_queue` (incl. `labels=`) ✅ |
+| `POST   /api/runners/{id}/drain` | `Client.drain_runner` ✅ |
+| `POST   /api/runners/{id}/revoke` | `Client.revoke_runner` ✅ |
+| `POST   /api/runners/join-tokens` | `Client.create_join_token` (incl. `max_uses=`, `ttl_secs=`) ✅ |
+| `GET    /api/runners/join-tokens` | `Client.list_join_tokens` ✅ |
+| `POST   /api/runners/join-tokens/{id}/revoke` | `Client.revoke_join_token` ✅ |
 | `GET    /api/metrics` | `Client.metrics` ✅ |
 | `GET    /api/metrics/timeseries` | `Client.metrics_timeseries` ✅ |
 | `GET    /api/search` | `Client.search` ✅ |
@@ -195,11 +202,16 @@ Legend: ✅ shipped · 🔜 planned (milestone) · ➖ intentionally out of scop
 | `GET    /healthz` | `Client.healthz` ✅ |
 | `GET    /readyz` | `Client.readyz` ✅ |
 
+The remote-runner routes are served by the Postgres build only: a one-node
+(SQLite) gateway answers them `501`, which the SDK raises as
+`DagronError(status=501)`. Draining, revoking and the join tokens need the
+`admin` group, and minting a join token needs a password session (`login`), not
+an API token.
+
 ### Not wrapped
 | Endpoint | Why |
 |---|---|
 | `GET /api/audit`, `GET /api/fleet`, `GET/POST /api/link*`, `POST /api/artifacts/rotate` | ➖ Build-gated: absent, or answering a signpost, in this build. The SDK wraps what this gateway actually serves. |
-| `GET /api/runners*`, `POST /api/runners/{id}/drain`, `POST /api/runners/{id}/revoke` | ➖ Remote runners' operator surface, for 0.13. |
 | `GET /api/runs/specs`, `/sources`, `/refs`; `/api/ci/*`, `/api/outbox/ci/*` | ➖ The console's and dagron-ci's own reads, not a client's. |
 
 ## Spec coverage (`Dag` builder)

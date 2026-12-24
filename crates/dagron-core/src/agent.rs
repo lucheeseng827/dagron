@@ -234,6 +234,10 @@ pub struct AgentTask<'a> {
     pub fence: i64,
     /// Which attempt this is: the message is sent once per attempt.
     pub attempt: i64,
+    /// How long the task waits for its answer, from its park: the engine's
+    /// [`crate::dag::LONG_CALL_TIMEOUT_SECS`] or its `timeout_secs`, already
+    /// clamped.
+    pub deadline_secs: u64,
 }
 
 impl AgentTask<'_> {
@@ -247,6 +251,17 @@ impl AgentTask<'_> {
     pub fn idempotency_key(&self) -> String {
         format!("task:{}:{}", self.id, self.attempt)
     }
+}
+
+/// What a `type: agent` task past its deadline fails with.
+pub fn deadline_passed(conversation_id: &str) -> String {
+    format!(
+        "agent conversation {conversation_id} did not answer this task's message by its \
+         deadline: its `timeout_secs`, or 15 minutes where it names none (under \
+         DAGRON_MAX_TASK_TIMEOUT_SECS). Set `timeout_secs` on the task for an answer that takes \
+         longer. It is not retried by itself: the message stays in the conversation, and an \
+         answer that comes late changes nothing"
+    )
 }
 
 /// What dispatching a `type: agent` task did.
@@ -343,6 +358,15 @@ mod tests {
         assert_eq!(parse_run_source("run:r/t"), None);
         assert_eq!(run_ended_key("r1"), "run:r1");
         assert_eq!(principal("triage"), "agent:triage");
+    }
+
+    #[test]
+    fn a_task_past_its_deadline_says_which_clock_and_how_to_lengthen_it() {
+        let m = deadline_passed("c-42");
+        assert!(m.contains("agent conversation c-42"), "{m}");
+        assert!(m.contains("`timeout_secs`"), "{m}");
+        assert!(m.contains("15 minutes"), "{m}");
+        assert!(m.contains("not retried"), "{m}");
     }
 
     #[test]

@@ -23,6 +23,7 @@ use crate::{
 /// endpoint — a lean engine build never constructs one.
 #[cfg(feature = "ops")]
 use crate::models::TaskAttempt;
+use super::{RunnerResultRecorded, SessionLogKept, SessionRenewed};
 
 // Conversations, their inbox and their step journal (`crate::conversation`).
 mod conversation;
@@ -392,6 +393,9 @@ async fn create_run_full(
     // leave nothing behind — no definition row, no moved source cursor, no
     // consumed dead letter.
     check_disk_floor(pool, floor)?;
+    // A name only a compiled action run may bear (its key is the drain
+    // lock's).
+    dag.refuse_reserved_name()?;
     // A run that is not trusted is confined (`crate::confine`). What such a
     // run may not use is refused here, where every run is made, before
     // anything of it is written; and its rows are written from a copy of the
@@ -541,13 +545,16 @@ async fn create_run_full(
                 runs_in_flight(&mut tx, &dag.spec.name, dag.spec.concurrency_key.as_deref(), None).await?;
             if active >= i64::from(max) {
                 if !when_full.waits() || waiting >= crate::dag::max_waiting_runs() {
-                    return Err(anyhow::Error::new(crate::models::MaxActiveRunsReached {
-                        name: dag.spec.name.clone(),
-                        max,
-                        active,
-                        waiting: if when_full.waits() { waiting } else { 0 },
-                        key: dag.spec.concurrency_key.clone(),
-                    }));
+                    let holders =
+                        runs_holding(&mut tx, &dag.spec.name, dag.spec.concurrency_key.as_deref(), None)
+                            .await?;
+                    // Each argument a named local: `active` and `waiting`
+                    // are both counts, side by side.
+                    let (name, key) = (dag.spec.name.clone(), dag.spec.concurrency_key.clone());
+                    let waiting = if when_full.waits() { waiting } else { 0 };
+                    return Err(anyhow::Error::new(crate::models::MaxActiveRunsReached::new(
+                        name, max, active, waiting, key, holders,
+                    )));
                 }
                 waits = true;
             }
@@ -559,6 +566,14 @@ async fn create_run_full(
     // the write transaction, as the workflow's cap is.
     if let Some(cap) = dag.team_cap() {
         hold_to_team_cap(&mut tx, dag.spec.team(), cap).await?;
+    }
+    // And the installation's own cap on the runs running at once, where it
+    // has one: over it, the run waits as it would for its workflow's. It
+    // waits behind the runs that wait already, so a place a run's end frees
+    // is the sweep's to give the oldest, not the newest's to take. Read in the
+    // write transaction, so on single-writer SQLite it is race-free.
+    if !waits && installation_room(&mut tx, Behind::Waiting).await?.is_some_and(|room| room <= 0) {
+        waits = true;
     }
     // The dependency a waiting run's tasks are held by, which none of them has.
     let held_by = i64::from(waits);
@@ -1075,21 +1090,103 @@ pub async fn release_source_partitions(
 /// The lease sweep's statement ([`recover_expired_leases`]). A const, as each
 /// sweep's read is here, so the plan tests read the text it runs.
 pub(crate) const EXPIRED_LEASES: &str = "UPDATE task_runs
-         SET status = 'ready', claimed_by = NULL, lease_expires_at = NULL
+         SET status = 'ready', claimed_by = NULL, lease_expires_at = NULL,
+             lost_workers = lost_workers + 1
          WHERE status = 'running'
            AND lease_expires_at IS NOT NULL
-           AND lease_expires_at < ?
+           AND lease_expires_at < ?1
            AND stop_requested_at IS NULL
-           AND session_id IS NULL";
+           AND session_id IS NULL
+           AND lost_workers + 1 < ?2";
+
+/// The lapsed leases whose loss is the task's last ([`super::lost_worker_limit`]):
+/// [`EXPIRED_LEASES`]' rows it leaves, which [`fail_lost_tasks`] fails.
+const LAST_LOST_LEASES: &str = "SELECT id, claimed_by, version FROM task_runs
+         WHERE status = 'running'
+           AND lease_expires_at IS NOT NULL
+           AND lease_expires_at < ?1
+           AND stop_requested_at IS NULL
+           AND session_id IS NULL
+           AND lost_workers + 1 >= ?2";
 
 /// Reclaim tasks whose worker lease expired — the core crash-recovery primitive.
+/// Each counts a lost worker; a task at [`super::lost_worker_limit`] is failed
+/// instead of handed out again (R2), so one that kills its worker every time
+/// does not loop for ever.
 ///
 /// A task that was asked to stop is not one of them: it must not run again.
 /// Its lapsed lease is [`claim_teardowns`]'s to take.
 pub async fn recover_expired_leases(pool: &Pool) -> Result<u64> {
     let now = chrono::Utc::now().to_rfc3339();
-    let r = sqlx::query(EXPIRED_LEASES).bind(&now).execute(pool).await?;
-    Ok(r.rows_affected())
+    let limit = super::lost_worker_limit();
+    let last: Vec<(String, String, i64)> = sqlx::query_as(LAST_LOST_LEASES)
+        .bind(&now)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?;
+    let failed = fail_lost_tasks(pool, &last, LostBy::Lease, &now).await?;
+    let r = sqlx::query(EXPIRED_LEASES).bind(&now).bind(limit).execute(pool).await?;
+    Ok(r.rows_affected() + failed)
+}
+
+/// Whose lapse lost a task its worker: its own lease, or its runner's session.
+#[derive(Clone, Copy)]
+enum LostBy {
+    Lease,
+    Session,
+}
+
+/// Fail each `(task, holder, fence)` whose lost worker was its last
+/// ([`super::lost_worker_limit`]), saying so in its output and in its log
+/// where it has one, and queue its end to be counted: no engine marks it.
+/// Each in a transaction of its own, and only while its lease (or its
+/// session's) is still lapsed at `now` and nothing has moved it on: a holder
+/// that came back and renewed in between keeps its task. Returns how many it
+/// failed.
+async fn fail_lost_tasks(
+    pool: &Pool,
+    tasks: &[(String, String, i64)],
+    by: LostBy,
+    now: &str,
+) -> Result<u64> {
+    let lapsed = match by {
+        LostBy::Lease => "lease_expires_at IS NOT NULL AND lease_expires_at < ?3",
+        LostBy::Session => {
+            "EXISTS (SELECT 1 FROM runner_sessions s
+                      WHERE s.id = task_runs.session_id AND s.holder = task_runs.claimed_by
+                        AND s.lease_expires_at < ?3)"
+        }
+    };
+    let mut failed = 0u64;
+    for (task_id, holder, fence) in tasks {
+        let mut tx = pool.begin().await?;
+        let lost: Option<i64> = sqlx::query_scalar(&format!(
+            "UPDATE task_runs SET lost_workers = lost_workers + 1
+             WHERE id = ?1 AND version = ?2 AND status = 'running' AND {lapsed}
+             RETURNING lost_workers"
+        ))
+        .bind(task_id)
+        .bind(fence)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(lost) = lost else { continue };
+        let reason = super::lost_worker_reason(lost);
+        // The log the views prefer gets the reason too, as the engine's own
+        // failures do; it goes with the transaction if the failure does not.
+        note_log_in(&mut *tx, task_id, *fence, &reason).await?;
+        if fail_in(&mut tx, task_id, holder, *fence, Some(reason)).await? {
+            sqlx::query("UPDATE task_runs SET session_id = NULL WHERE id = ?1")
+                .bind(task_id)
+                .execute(&mut *tx)
+                .await?;
+            queue_finish(&mut *tx, task_id, false).await?;
+            tx.commit().await?;
+            tracing::warn!(task_id, lost, "task lost its worker too many times: failed");
+            failed += 1;
+        }
+    }
+    Ok(failed)
 }
 
 /// Advance pending tasks whose dependencies are all terminal
@@ -1459,7 +1556,8 @@ pub async fn claim_ready_classes(
 pub(crate) const READY_CANDIDATES: &str =
     "SELECT id, run_id, name, status, attempt, remaining_deps,
                 input, output, claimed_by, lease_expires_at, version,
-                scheduled_at, finished_at, pool, external_epoch
+                scheduled_at, finished_at, pool, external_epoch,
+                attempt_base + attempt + 1 - lost_workers AS logical_attempt
          FROM task_runs
          WHERE status = 'ready'
            AND (scheduled_at IS NULL OR scheduled_at <= ?1)
@@ -1561,6 +1659,7 @@ async fn claim_ready_filtered(
              SET status = 'running',
                  claimed_by = ?,
                  lease_expires_at = ?,
+                 started_at = ?,
                  attempt = attempt + 1,
                  log = NULL, log_fence = NULL, log_gen = NULL,
                  version = version + 1,
@@ -1569,6 +1668,7 @@ async fn claim_ready_filtered(
         )
         .bind(worker_id)
         .bind(&lease_exp)
+        .bind(&now)
         .bind(&task.id)
         .bind(task.version)
         .execute(&mut *tx)
@@ -1672,6 +1772,7 @@ pub async fn claim_ready_gang(
          SET status = 'running',
              claimed_by = ?,
              lease_expires_at = ?,
+             started_at = ?,
              attempt = attempt + 1,
              log = NULL, log_fence = NULL, log_gen = NULL,
              version = version + 1,
@@ -1680,10 +1781,12 @@ pub async fn claim_ready_gang(
          RETURNING id, run_id, name, status,
                    attempt - 1 AS attempt, remaining_deps,
                    input, output, claimed_by, lease_expires_at,
-                   version - 1 AS version, scheduled_at, finished_at, pool",
+                   version - 1 AS version, scheduled_at, finished_at, pool,
+                   external_epoch, attempt_base + attempt - lost_workers AS logical_attempt",
     )
     .bind(worker_id)
     .bind(&lease_exp)
+    .bind(&now)
     .bind(&gang_id)
     .fetch_all(&mut *tx)
     .await?;
@@ -2054,6 +2157,15 @@ async fn fail_in(
 /// when a log exists: a task with none already shows `output`, and starting a
 /// log with just the reason would hide the rest of it.
 pub async fn note_task_log(pool: &Pool, task_id: &str, fence: i64, note: &str) -> Result<()> {
+    note_log_in(pool, task_id, fence, note).await
+}
+
+/// [`note_task_log`]'s write, on any executor so it can join a caller's
+/// transaction.
+async fn note_log_in<'e, E>(ex: E, task_id: &str, fence: i64, note: &str) -> Result<()>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
     sqlx::query(
         "UPDATE task_runs SET log = log || ?
          WHERE id = ? AND version = ? AND status = 'running' AND log IS NOT NULL",
@@ -2062,7 +2174,7 @@ pub async fn note_task_log(pool: &Pool, task_id: &str, fence: i64, note: &str) -
 ", note.trim_end()))
     .bind(task_id)
     .bind(fence)
-    .execute(pool)
+    .execute(ex)
     .await?;
     Ok(())
 }
@@ -2475,6 +2587,44 @@ pub async fn task_log_row(pool: &Pool, run_id: &str, task_id: &str) -> Result<Op
     .bind(run_id)
     .bind(task_id)
     .fetch_optional(pool)
+    .await?)
+}
+
+/// A task row as the run-wide log view reads it: its id, [`LOG_FENCE`],
+/// [`LOG_GEN`], its `log` as [`crate::models::SQL_LOG_STATE`] says it is
+/// (the row's `log` is [`crate::models::row_log_of`] that and the end
+/// read), the end of the log it shows (`log`, else `output`) cut in the
+/// query ([`crate::models::sql_log_tail`]), its closed segments, and that
+/// log's whole length in characters. One end is read a row, not two.
+/// The row's status and attempt close it: of the same moment as its log.
+pub type TaskLogTailRow = (String, i64, i64, i64, Option<String>, i64, Option<i64>, String, i64);
+
+/// Each task row of a run as the run-wide log view reads it
+/// ([`TaskLogTailRow`]), of the tasks `only` names where it names some (the
+/// others' logs are not read): no more than `max_chars` characters (and the
+/// one before them) of a task's log are sent. Each log is counted once, in a
+/// fenced subquery (`LIMIT -1 OFFSET 0` keeps SQLite from flattening it).
+pub async fn task_log_tail_rows(
+    pool: &Pool,
+    run_id: &str,
+    only: Option<&[String]>,
+    max_chars: usize,
+) -> Result<Vec<TaskLogTailRow>> {
+    let body = "COALESCE(NULLIF(log, ''), output)";
+    let only = only.map(|ids| serde_json::to_string(ids).expect("a list of strings is JSON"));
+    Ok(sqlx::query_as(&format!(
+        "SELECT id, fence, gen, log_state, {}, segments, len, status, attempt FROM \
+           (SELECT id, CAST(status AS TEXT) AS status, CAST(attempt AS BIGINT) AS attempt, {LOG_FENCE} AS fence, {LOG_GEN} AS gen, {} AS log_state, {body} AS body, \
+                   CAST(length({body}) AS BIGINT) AS len, {SEGMENTS_COLUMN} AS segments \
+            FROM task_runs \
+            WHERE run_id = ?1 AND (?2 IS NULL OR id IN (SELECT value FROM json_each(?2))) \
+            LIMIT -1 OFFSET 0) t",
+        crate::models::sql_log_tail("body", "len", max_chars),
+        crate::models::SQL_LOG_STATE,
+    ))
+    .bind(run_id)
+    .bind(only)
+    .fetch_all(pool)
     .await?)
 }
 
@@ -3177,7 +3327,8 @@ pub async fn resolve_expired_approvals(pool: &Pool) -> Result<Vec<(String, bool,
             "approval_timeout_secs ({timeout}s) elapsed; defaulted to {}",
             if approve { "approve" } else { "reject" }
         );
-        if resolve_approval(pool, &run_id, &id, approve, Some("timeout"), Some(&note)).await? {
+        let decider = Some(crate::models::APPROVAL_TIMEOUT_DECIDER);
+        if resolve_approval(pool, &run_id, &id, approve, decider, Some(&note)).await? {
             resolved.push((id, approve, deadline.to_rfc3339()));
         }
     }
@@ -3334,6 +3485,8 @@ pub async fn resolve_subworkflow(
         tx.commit().await?;
         return Ok(false);
     }
+    // A loop's last turn (A2): its step finished, its conversation closed.
+    conversation::end_loop_turn(&mut tx, task_id, child_run_id, true).await?;
     sqlx::query(
         "UPDATE task_runs SET remaining_deps = remaining_deps - 1
          WHERE id IN (
@@ -3386,6 +3539,7 @@ pub async fn requeue_parked_subworkflow(
     output: Option<&str>,
     retry_at: &str,
 ) -> Result<bool> {
+    let mut tx = pool.begin().await?;
     let rows = sqlx::query(
         "UPDATE task_runs
          SET status = 'ready',
@@ -3394,6 +3548,7 @@ pub async fn requeue_parked_subworkflow(
              claimed_by = NULL,
              lease_expires_at = NULL,
              finished_at = NULL,
+             started_at = NULL,
              output = ?,
              version = version + 1
          WHERE id = ? AND status = 'running' AND sub_run_id = ?",
@@ -3402,9 +3557,14 @@ pub async fn requeue_parked_subworkflow(
     .bind(output)
     .bind(task_id)
     .bind(child_run_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?
     .rows_affected();
+    if rows > 0 {
+        // The turn is over and the loop goes on (A2): its step finished.
+        conversation::end_loop_turn(&mut tx, task_id, child_run_id, false).await?;
+    }
+    tx.commit().await?;
     Ok(rows > 0)
 }
 
@@ -3442,6 +3602,9 @@ pub async fn fail_parked_subworkflow(
         tx.commit().await?;
         return Ok(false);
     }
+    // The loop ran out of turns (A2): its last step finished, its
+    // conversation closed.
+    conversation::end_loop_turn(&mut tx, task_id, child_run_id, true).await?;
     sqlx::query(
         "UPDATE task_runs SET remaining_deps = remaining_deps - 1
          WHERE id IN (
@@ -3713,6 +3876,90 @@ pub async fn reconcile_waits(pool: &Pool) -> Result<super::Pass<(String, String)
         done: resolved,
         full,
     })
+}
+
+/// The agent-deadline sweep's read, for its index (migrations_pg/125,
+/// migrations/095): the longest overdue first, a batch at a time.
+pub(crate) const DUE_AGENT_DEADLINES: &str = "SELECT id, agent_conversation, agent_deadline_at FROM task_runs
+         WHERE status = 'running' AND agent_deadline_at IS NOT NULL AND agent_deadline_at <= ?1
+         ORDER BY agent_deadline_at
+         LIMIT ?2";
+
+/// Fail every `type: agent` task still parked on its conversation past its
+/// deadline: `walltime-exceeded`, with [`crate::agent::deadline_passed`] as its
+/// output; its dependents are released as any failure's are, its end queued to
+/// be counted ([`queue_finish`]), and its run told. The file's triggers wake its run
+/// (migrations/079). Guarded on the parked
+/// shape it was read in, so an answer that lands first wins, and one that
+/// lands later resolves nothing (`resolve_agent_task`'s guard). Not retried:
+/// the row is failed here, not handed to the retry decision. Returns each
+/// `(task_id, agent_deadline_at)`.
+///
+/// Reads up to [`super::SWEEP_BATCH`] a pass, the longest overdue first, and
+/// says when it read that many.
+pub async fn fail_overdue_agent_tasks(pool: &Pool) -> Result<super::Pass<(String, String)>> {
+    let now = chrono::Utc::now().to_rfc3339();
+    // A parked row has its conversation; one without is not this sweep's.
+    let due: Vec<(String, Option<String>, String)> = sqlx::query_as(DUE_AGENT_DEADLINES)
+        .bind(&now)
+        .bind(super::SWEEP_BATCH)
+        .fetch_all(pool)
+        .await?;
+    let full = due.len() as i64 >= super::SWEEP_BATCH;
+
+    let mut failed = Vec::new();
+    for (task_id, conversation, deadline_at) in due {
+        let Some(conversation) = conversation else { continue };
+        let why = crate::agent::deadline_passed(&conversation);
+        let mut tx = pool.begin().await?;
+        let run: Option<String> = sqlx::query_scalar(
+            "UPDATE task_runs
+             SET status = 'failed', finished_at = ?1, output = ?2,
+                 agent_conversation = NULL, agent_deadline_at = NULL,
+                 fault_class = ?6, fault_detail = ?2, fault_confidence = ?7
+             WHERE id = ?3 AND status = 'running' AND agent_conversation = ?4
+               AND agent_deadline_at = ?5 AND stop_requested_at IS NULL
+               -- A message to the agent for this task newer than the
+               -- deadline means the deadline is an earlier park's: an engine
+               -- from before deadlines parked the task again and wrote none of
+               -- its own (a rolling upgrade). Such a row is left to wait.
+               AND NOT EXISTS (
+                   SELECT 1 FROM conversation_events e
+                   WHERE e.conversation_id = ?4 AND e.reply_to = ?3
+                     AND e.kind = 'message' AND e.created_at > ?5
+               )
+             RETURNING run_id",
+        )
+        .bind(&now)
+        .bind(&why)
+        .bind(&task_id)
+        .bind(&conversation)
+        .bind(&deadline_at)
+        .bind(crate::fault::FaultClass::WalltimeExceeded.as_str())
+        .bind(crate::fault::Confidence::High.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(_run_id) = run else {
+            // Answered, stopped or rerun since it was read.
+            tx.commit().await?;
+            continue;
+        };
+        sqlx::query(
+            "UPDATE task_runs SET remaining_deps = remaining_deps - 1
+             WHERE id IN (
+                 SELECT dependent_id FROM task_dependencies WHERE dependency_id = ?1
+             ) AND status = 'pending'",
+        )
+        .bind(&task_id)
+        .execute(&mut *tx)
+        .await?;
+        // Ended outside an engine's own completion: counted by the
+        // `finishes` sweep, once.
+        queue_finish(&mut *tx, &task_id, false).await?;
+        tx.commit().await?;
+        failed.push((task_id, deadline_at));
+    }
+    Ok(super::Pass { done: failed, full })
 }
 
 /// Park a claimed `type: wait` HTTP sensor (#27 follow-on): keep it `running`
@@ -4787,6 +5034,12 @@ pub async fn retry_task(
         // wide infra budget exists to create, so the metric would be most
         // wrong exactly where it is most load-bearing. The `inc_fault` counter
         // already recorded the attempt when it happened; nothing is lost.
+        //
+        // Its lost workers are set back too: a reported end proves the worker
+        // lived to say how the attempt came out, so the losses before it are
+        // not the task taking its worker down every time
+        // ([`super::lost_worker_limit`]). A renewal does not set them back: a
+        // task that kills its worker after running a while renews first.
         "UPDATE task_runs
          SET status = 'ready',
              scheduled_at = ?,
@@ -4795,7 +5048,8 @@ pub async fn retry_task(
              output = ?,
              fault_class = NULL,
              fault_detail = NULL,
-             fault_confidence = NULL
+             fault_confidence = NULL,
+             lost_workers = 0
          WHERE id = ? AND claimed_by = ? AND version = ? AND stop_requested_at IS NULL
          RETURNING attempt_base + attempt",
     )
@@ -5041,6 +5295,36 @@ pub async fn requeue_quota_wait(
         waited_secs: (now - since).num_seconds().max(0),
         retry_in_secs: (retry_at - now).num_seconds().max(0),
     })
+}
+
+/// The Postgres twin's `hand_back_unstarted`: a claimed task handed back to
+/// its queue before anything of it was started, claimable again at
+/// `retry_at`, its claim's attempt given back.
+pub async fn hand_back_unstarted(
+    pool: &Pool,
+    task_id: &str,
+    worker_id: &str,
+    fence: i64,
+    retry_at: &str,
+) -> Result<bool> {
+    let rows = sqlx::query(
+        "UPDATE task_runs
+         SET status = 'ready',
+             scheduled_at = ?,
+             claimed_by = NULL,
+             lease_expires_at = NULL,
+             attempt = MAX(attempt - 1, 0)
+         WHERE id = ? AND claimed_by = ? AND version = ? AND status = 'running'
+           AND stop_requested_at IS NULL",
+    )
+    .bind(retry_at)
+    .bind(task_id)
+    .bind(worker_id)
+    .bind(fence)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(rows == 1)
 }
 
 /// Tasks waiting on quota right now, and when the longest-waiting one was first
@@ -5524,13 +5808,12 @@ async fn refuse_if_full(
 ) -> Result<()> {
     let (active, _) = runs_in_flight(tx, &cap.name, cap.key.as_deref(), Some(run_id)).await?;
     if active >= i64::from(cap.max) {
-        return Err(anyhow::Error::new(crate::models::MaxActiveRunsReached {
-            name: cap.name.clone(),
-            max: cap.max,
-            active,
-            waiting: 0,
-            key: cap.key.clone(),
-        }));
+        let holders = runs_holding(tx, &cap.name, cap.key.as_deref(), Some(run_id)).await?;
+        // A run set running again never waits: none of `active` is waiting.
+        let (name, max, key, waiting) = (cap.name.clone(), cap.max, cap.key.clone(), 0);
+        return Err(anyhow::Error::new(crate::models::MaxActiveRunsReached::new(
+            name, max, active, waiting, key, holders,
+        )));
     }
     Ok(())
 }
@@ -5582,6 +5865,35 @@ async fn runs_in_flight(
         .bind(except)
         .fetch_one(&mut **tx)
         .await?)
+}
+
+/// The oldest of the runs [`runs_in_flight`] counts that are admitted (a run
+/// still waiting its turn holds nothing to answer) (at most
+/// [`crate::models::MAX_HOLDERS_NAMED`]), for a refusal to name. Read only
+/// on the way to a refusal.
+async fn runs_holding(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    name: &str,
+    key: Option<&str>,
+    except: Option<&str>,
+) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT wr.id
+         FROM workflow_runs wr
+         JOIN workflow_definitions d ON d.id = wr.definition_id
+         WHERE wr.status = 'running' AND d.name = ?1
+           AND wr.concurrency_key IS ?2
+           AND wr.id IS NOT ?3
+           AND NOT (wr.queued_at IS NOT NULL AND wr.admitted_at IS NULL)
+         ORDER BY wr.created_at, wr.id
+         LIMIT ?4",
+    )
+    .bind(name)
+    .bind(key)
+    .bind(except)
+    .bind(crate::models::MAX_HOLDERS_NAMED)
+    .fetch_all(&mut **tx)
+    .await?)
 }
 
 /// [`runs_in_flight`]' statement.
@@ -5746,6 +6058,7 @@ pub async fn retry_task_from_ui_by(pool: &Pool, task_id: &str, who: Option<&str>
              lease_expires_at = NULL,
              scheduled_at = ?3,
              finished_at = NULL,
+             started_at = NULL,
              output = NULL,
              log = NULL, log_fence = NULL, log_gen = NULL,
              -- As a worker's own retry clears them: the verdict says why the
@@ -5756,10 +6069,12 @@ pub async fn retry_task_from_ui_by(pool: &Pool, task_id: &str, who: Option<&str>
              -- A rejected gate's decision is kept as an attempt of its
              -- (`DECIDED_GATE`), and the gate asks again from nothing; what
              -- parked a row last time goes as a rerun's reset has it go.
+             lost_workers = 0,
              attempt_base = attempt_base
                  + CASE WHEN attempt = 0 AND is_approval = 1 AND status IN ('succeeded', 'failed')
                         THEN 1 ELSE 0 END,
              sub_run_id = NULL, wake_at = NULL, wait_url = NULL, agent_conversation = NULL,
+             agent_deadline_at = NULL,
              wait_dataset = NULL, wait_dataset_cursor = NULL,
              decided_by = NULL, decision_comment = NULL, cache_hit = 0,
              reset_by = ?2,
@@ -5791,6 +6106,7 @@ pub async fn retry_task_from_ui_by(pool: &Pool, task_id: &str, who: Option<&str>
         if let Some(cap) = &cap {
             refuse_if_full(&mut tx, &run_id, cap).await?;
         }
+        refuse_if_installation_full(&mut tx).await?;
         rearm_deadlines(&mut tx, &run_id).await?;
     }
 
@@ -5880,6 +6196,7 @@ pub async fn rerun_from_failed_in(
     if let Some(cap) = &cap {
         refuse_if_full(tx, run_id, cap).await?;
     }
+    refuse_if_installation_full(tx).await?;
     rearm_deadlines(tx, run_id).await?;
     keep_replaced(tx, Reset::BrokenCone { run_id }, by.reason(), &now).await?;
 
@@ -5895,6 +6212,7 @@ pub async fn rerun_from_failed_in(
              -- is what its kept attempts are numbered by, and the round starts
              -- again from none: the task has its `max_attempts` once more. A
              -- rejected gate's decision counts as one (`DECIDED_GATE`).
+             lost_workers = 0,
              attempt_base = attempt_base
                  + CASE WHEN attempt = 0 AND is_approval = 1 AND status IN ('succeeded', 'failed')
                         THEN 1 ELSE attempt END,
@@ -5904,6 +6222,7 @@ pub async fn rerun_from_failed_in(
              output = NULL,
              log = NULL, log_fence = NULL, log_gen = NULL,
              finished_at = NULL,
+             started_at = NULL,
              -- The fault verdict describes why this row is *currently* failed.
              -- A row being reset to run again is not failed, so the previous
              -- attempt's attribution goes with the rest of its result. Missed
@@ -5930,6 +6249,7 @@ pub async fn rerun_from_failed_in(
              -- What parked the row last time, and who decided it, as a whole
              -- rerun's reset has them go (see there).
              sub_run_id = NULL, wake_at = NULL, wait_url = NULL, agent_conversation = NULL,
+             agent_deadline_at = NULL,
              wait_dataset = NULL, wait_dataset_cursor = NULL,
              decided_by = NULL, decision_comment = NULL, cache_hit = 0,
              reset_by = ?3,
@@ -6011,6 +6331,7 @@ pub async fn rerun_all_in(
     if let Some(cap) = &cap {
         refuse_if_full(tx, run_id, cap).await?;
     }
+    refuse_if_installation_full(tx).await?;
     refuse_if_teardown_owed(tx, run_id).await?;
     rearm_deadlines(tx, run_id).await?;
     keep_replaced(tx, Reset::Whole { run_id }, by.reason(), &now).await?;
@@ -6037,18 +6358,20 @@ pub async fn rerun_all_in(
     let reset = sqlx::query(
         "UPDATE task_runs
          SET status = 'pending',
+             lost_workers = 0,
              attempt_base = attempt_base
                  + CASE WHEN attempt = 0 AND is_approval = 1 AND status IN ('succeeded', 'failed')
                         THEN 1 ELSE attempt END,
              attempt = 0,
              claimed_by = NULL, lease_expires_at = NULL,
-             output = NULL, log = NULL, log_fence = NULL, log_gen = NULL, finished_at = NULL, scheduled_at = ?1, version = version + 1,
+             output = NULL, log = NULL, log_fence = NULL, log_gen = NULL, finished_at = NULL, started_at = NULL, scheduled_at = ?1, version = version + 1,
              checkpoint_uri = NULL, checkpoint_marker = NULL,
              external_kind = NULL, external_handle = NULL, external_endpoint = NULL,
              external_deadline_at = NULL, next_poll_at = NULL,
              external_epoch = external_epoch + 1,
              fault_class = NULL, fault_detail = NULL, fault_confidence = NULL,
              sub_run_id = NULL, wake_at = NULL, wait_url = NULL, agent_conversation = NULL,
+             agent_deadline_at = NULL,
              wait_dataset = NULL, wait_dataset_cursor = NULL,
              decided_by = NULL, decision_comment = NULL, cache_hit = 0,
              reset_by = ?3
@@ -6159,12 +6482,13 @@ pub async fn clear_task_with_downstream_by(
          UPDATE task_runs
          SET status = 'pending',
              -- A decided gate's decision counts as an attempt (`DECIDED_GATE`).
+             lost_workers = 0,
              attempt_base = attempt_base
                  + CASE WHEN attempt = 0 AND is_approval = 1 AND status IN ('succeeded', 'failed')
                         THEN 1 ELSE attempt END,
              attempt = 0,
              claimed_by = NULL, lease_expires_at = NULL,
-             output = NULL, log = NULL, log_fence = NULL, log_gen = NULL, finished_at = NULL, scheduled_at = ?3, version = version + 1,
+             output = NULL, log = NULL, log_fence = NULL, log_gen = NULL, finished_at = NULL, started_at = NULL, scheduled_at = ?3, version = version + 1,
              checkpoint_uri = NULL, checkpoint_marker = NULL,
              -- …and for the same reason a cleared deferred row drops its remote
              -- handle and takes a fresh epoch: the next submit must start a new
@@ -6181,6 +6505,7 @@ pub async fn clear_task_with_downstream_by(
              -- a sweep could resolve the row from its last child run or its
              -- last deadline between its claim and its park.
              sub_run_id = NULL, wake_at = NULL, wait_url = NULL, agent_conversation = NULL,
+             agent_deadline_at = NULL,
              wait_dataset = NULL, wait_dataset_cursor = NULL,
              decided_by = NULL, decision_comment = NULL, cache_hit = 0,
              reset_by = ?4
@@ -6228,6 +6553,7 @@ pub async fn clear_task_with_downstream_by(
         if let Some(cap) = &cap {
             refuse_if_full(&mut tx, run_id, cap).await?;
         }
+        refuse_if_installation_full(&mut tx).await?;
         rearm_deadlines(&mut tx, run_id).await?;
     }
 
@@ -6990,6 +7316,15 @@ pub async fn workflow_name_for_run(pool: &Pool, run_id: &str) -> Result<Option<S
     .fetch_optional(pool)
     .await?;
     Ok(row.map(|r| r.0))
+}
+
+/// The intent a run belongs to by its provenance mark (the Postgres twin's
+/// `action_run_intent`). A SQLite datastore makes no action run and keeps
+/// no intents (actions are Postgres's), so no run here is one: `None`, and
+/// this engine runs no task as an action class's account.
+pub async fn action_run_intent(pool: &Pool, run_id: &str) -> Result<Option<String>> {
+    let _ = (pool, run_id);
+    Ok(None)
 }
 
 /// Workflow (definition) name for a task by its id — the context a memo write
@@ -8888,28 +9223,69 @@ pub async fn task_log(pool: &Pool, run_id: &str, task_id: &str) -> Result<Option
     Ok(row.map(|(log,)| log.unwrap_or_default()))
 }
 
-/// Each task's log for the log views: stdout and stderr as streamed
-/// (`task_runs.log`), else its `output` for rows with no streamed log.
+/// One task's log for the log views, as [`task_log`] reads it, from the
+/// character `offset` on, cut in the query (`substr`, characters on both
+/// datastores), with the whole log's length in characters: the database
+/// sends nothing of the log before `offset`. `None` when no such task is in
+/// the run.
 #[cfg(feature = "ops")]
-pub async fn task_logs(pool: &Pool, run_id: &str) -> Result<std::collections::HashMap<String, String>> {
-    let rows: Vec<(String, Option<String>)> =
-        sqlx::query_as("SELECT id, COALESCE(NULLIF(log, ''), output) FROM task_runs WHERE run_id = ?")
-            .bind(run_id)
-            .fetch_all(pool)
-            .await?;
-    Ok(rows.into_iter().map(|(id, log)| (id, log.unwrap_or_default())).collect())
+pub async fn task_log_from(
+    pool: &Pool,
+    run_id: &str,
+    task_id: &str,
+    offset: usize,
+) -> Result<Option<(String, usize)>> {
+    let from = i64::try_from(offset).unwrap_or(i64::MAX).min(i64::from(i32::MAX) / 2) + 1;
+    let row: Option<(Option<String>, Option<i64>)> = sqlx::query_as(
+        "SELECT substr(COALESCE(NULLIF(log, ''), output), CAST(?3 AS INTEGER)), \
+                CAST(length(COALESCE(NULLIF(log, ''), output)) AS BIGINT) \
+         FROM task_runs WHERE run_id = ?1 AND id = ?2",
+    )
+    .bind(run_id)
+    .bind(task_id)
+    .bind(from)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(text, size)| {
+        let size = size.and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+        (text.unwrap_or_default(), size)
+    }))
 }
 
-/// All task rows of a run, ordered by name. Backs `GET /runs/:id`, and the
-/// engine's fetch ahead of a run's images, in every build.
-pub async fn list_tasks(pool: &Pool, run_id: &str) -> Result<Vec<TaskRun>> {
-    let rows = sqlx::query_as::<_, TaskRun>(
-        // The quota columns are never cleared, so they are projected through
-        // the waiting rule: set while the row waits, NULL / 0 on any other.
+/// Each task's log for the run-wide log view, by task id: stdout and stderr
+/// as streamed (`task_runs.log`), else its `output` for rows with no streamed
+/// log, read whole where it is at most `max_chars` characters and else its
+/// end, cut in the query ([`task_log_tail_rows`]), so the database sends no
+/// more than that of it. Of the tasks `only` names where it names some: the
+/// others' logs are not read, and are not in the map.
+#[cfg(feature = "ops")]
+pub async fn task_log_tails(
+    pool: &Pool,
+    run_id: &str,
+    only: Option<&[String]>,
+    max_chars: usize,
+) -> Result<std::collections::HashMap<String, crate::models::TaskLogEnd>> {
+    let rows = task_log_tail_rows(pool, run_id, only, max_chars).await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, _, _, _, text, _, size, status, attempt)| {
+            let size = size.and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+            let text = text.unwrap_or_default();
+            let log = crate::models::LogTail::from_end(text, size > max_chars, Some(size));
+            (id, crate::models::TaskLogEnd { status, attempt, log })
+        })
+        .collect())
+}
+
+/// [`list_tasks`]' statement, with `io` for its `input` and `output`.
+fn list_tasks_sql(io: &str) -> String {
+    // The quota columns are never cleared, so they are projected through
+    // the waiting rule: set while the row waits, NULL / 0 on any other.
+    format!(
         "SELECT id, run_id, name, status, attempt, remaining_deps,
-                input, output, claimed_by, lease_expires_at, version,
-                scheduled_at, finished_at, pool, priority, cache_hit,
-                wake_at, wait_url, wait_dataset, sub_run_id,
+                {io}, claimed_by, lease_expires_at, version,
+                scheduled_at, started_at, finished_at, pool, priority, cache_hit,
+                wake_at, wait_url, wait_dataset, sub_run_id, loop_conversation,
                 decided_by, decision_comment, stop_requested_at,
                 CASE WHEN status = 'ready' AND quota_wait_version = version
                      THEN quota_wait_since END AS quota_wait_since,
@@ -8917,8 +9293,27 @@ pub async fn list_tasks(pool: &Pool, run_id: &str) -> Result<Vec<TaskRun>> {
                      THEN quota_wait_detail END AS quota_wait_detail,
                 CASE WHEN status = 'ready' AND quota_wait_version = version
                      THEN quota_waits ELSE 0 END AS quota_waits
-         FROM task_runs WHERE run_id = ? ORDER BY name",
+         FROM task_runs WHERE run_id = ? ORDER BY name"
     )
+}
+
+/// A run's task rows as [`list_tasks`] reads them, without their `input`
+/// and `output` (both `None`): what a view that lists the tasks needs, and
+/// no task's output read to give it.
+#[cfg(feature = "ops")]
+pub async fn list_task_heads(pool: &Pool, run_id: &str) -> Result<Vec<TaskRun>> {
+    let sql = list_tasks_sql("NULL AS input, NULL AS output");
+    let rows = sqlx::query_as::<_, TaskRun>(&sql)
+    .bind(run_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// All task rows of a run, ordered by name. Backs `GET /runs/:id`, and the
+/// engine's fetch ahead of a run's images, in every build.
+pub async fn list_tasks(pool: &Pool, run_id: &str) -> Result<Vec<TaskRun>> {
+    let rows = sqlx::query_as::<_, TaskRun>(&list_tasks_sql("input, output"))
     .bind(run_id)
     .fetch_all(pool)
     .await?;
@@ -9049,7 +9444,14 @@ pub async fn admit_waiting_runs(pool: &Pool) -> Result<Vec<String>> {
 
     let mut admitted = Vec::new();
     let mut tx = pool.begin().await?;
+    // What the installation's cap leaves, for the whole sweep: one write
+    // transaction, the only writer there is.
+    let mut room = installation_room(&mut tx, Behind::Running).await?;
     for (name, key) in &keys {
+        // The installation full: no key behind this one has room either.
+        if room.is_some_and(|room| room <= 0) {
+            break;
+        }
         let (in_flight, waiting) = runs_in_flight(&mut tx, name, key.as_deref(), None).await?;
         let mut running = in_flight - waiting;
         let next: Vec<(String, String, String, Option<String>)> = sqlx::query_as(ADMISSION_NEXT)
@@ -9064,7 +9466,7 @@ pub async fn admit_waiting_runs(pool: &Pool) -> Result<Vec<String>> {
             // A definition with no cap now reads as one that holds nothing
             // back, which only a row written by hand could be.
             let cap = crate::dag::DagGraph::stored_max_active_runs(spec).map_or(i64::MAX, i64::from);
-            if running >= cap {
+            if running >= cap || room.is_some_and(|room| room <= 0) {
                 break;
             }
             let let_in = sqlx::query(
@@ -9090,6 +9492,7 @@ pub async fn admit_waiting_runs(pool: &Pool) -> Result<Vec<String>> {
             .execute(&mut *tx)
             .await?;
             running += 1;
+            room = room.map(|room| room - 1);
             admitted.push(run_id.clone());
         }
     }
@@ -9100,6 +9503,92 @@ pub async fn admit_waiting_runs(pool: &Pool) -> Result<Vec<String>> {
 /// How many waiting runs of one key a pass of [`admit_waiting_runs`] reads.
 /// More than any cap lets in at once; what is left is the next pass's.
 const ADMIT_AT_ONCE: i64 = 64;
+
+/// What [`installation_room`] counts as taking the installation's room.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "enterprise"), allow(dead_code))]
+enum Behind {
+    /// The runs running and not waiting: the sweep's, letting the waiting in.
+    Running,
+    /// Those, and the runs that wait (for any cap): a submit's, which comes
+    /// after every one of them. One that waits for its workflow's cap alone
+    /// makes a new run wait a sweep at most.
+    Waiting,
+}
+
+/// The room the installation's cap on runs running at once leaves: its
+/// number less the runs `behind` counts ([`installation_load`]).
+async fn installation_room(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    behind: Behind,
+) -> Result<Option<i64>> {
+    Ok(installation_load(tx, behind)
+        .await?
+        .map(|(cap, taken)| cap - taken))
+}
+
+/// The installation's cap on runs running at once (the `run_admission_cap`
+/// row, a build that holds one writes it: dagron-api's enterprise build, from
+/// the licence) and the runs `behind` counts against it, read in the write
+/// transaction, which on SQLite no other admission comes between. `None`
+/// where the installation has no cap, as it has none but in a build that sets
+/// one. As the Postgres build's.
+#[cfg(feature = "enterprise")]
+async fn installation_load(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    behind: Behind,
+) -> Result<Option<(i64, i64)>> {
+    let cap: Option<i64> =
+        sqlx::query_scalar("SELECT max_active_runs FROM run_admission_cap WHERE id = 1")
+            .fetch_optional(&mut **tx)
+            .await?;
+    let Some(cap) = cap else {
+        return Ok(None);
+    };
+    let taken: i64 = sqlx::query_scalar(match behind {
+        Behind::Running => {
+            "SELECT COUNT(*) FROM workflow_runs
+              WHERE status = 'running' AND (queued_at IS NULL OR admitted_at IS NOT NULL)"
+        }
+        // A run that waits and is asked to stop is no longer in line.
+        Behind::Waiting => {
+            "SELECT COUNT(*) FROM workflow_runs
+              WHERE status = 'running'
+                AND (queued_at IS NULL OR admitted_at IS NOT NULL OR stopping_as IS NULL)"
+        }
+    })
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(Some((cap, taken)))
+}
+
+#[cfg(not(feature = "enterprise"))]
+async fn installation_load(
+    _tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    _behind: Behind,
+) -> Result<Option<(i64, i64)>> {
+    Ok(None)
+}
+
+/// Refuse to set a run running again while the installation's cap on runs
+/// running at once is full without it:
+/// [`InstallationFull`](crate::models::InstallationFull), as
+/// [`refuse_if_full`] refuses at a full key and for the same reasons. A run
+/// set running again does not wait, and goes ahead of no run that waits: the
+/// runs that wait take room here as they do from a submit. Called once the
+/// run reads `running` in this transaction, so it is one of those counted.
+#[cfg(feature = "ops")]
+async fn refuse_if_installation_full(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<()> {
+    if let Some((max, taken)) = installation_load(tx, Behind::Waiting).await? {
+        if taken > max {
+            return Err(anyhow::Error::new(crate::models::InstallationFull {
+                max,
+                active: taken - 1,
+            }));
+        }
+    }
+    Ok(())
+}
 
 /// [`admit_waiting_runs`]' read of the next runs of one key to let in.
 pub(crate) const ADMISSION_NEXT: &str = "SELECT wr.id, d.spec, wr.queued_at, wr.deadline_at
@@ -9113,11 +9602,13 @@ pub(crate) const ADMISSION_NEXT: &str = "SELECT wr.id, d.spec, wr.queued_at, wr.
 
 /// The admission sweep's read of the keys that have runs waiting
 /// ([`admit_waiting_runs`]).
-pub(crate) const WAITING_RUN_KEYS: &str = "SELECT DISTINCT d.name, wr.concurrency_key
+pub(crate) const WAITING_RUN_KEYS: &str = "SELECT d.name, wr.concurrency_key
          FROM workflow_runs wr
          JOIN workflow_definitions d ON d.id = wr.definition_id
          WHERE wr.queued_at IS NOT NULL AND wr.admitted_at IS NULL
-           AND wr.status = 'running' AND wr.stopping_as IS NULL";
+           AND wr.status = 'running' AND wr.stopping_as IS NULL
+         GROUP BY d.name, wr.concurrency_key
+         ORDER BY MIN(wr.queued_at)";
 
 /// The read of the stopped runs [`end_stopped_runs`] ends.
 pub(crate) const STRANDED_STOPPED_RUNS: &str = "SELECT id FROM workflow_runs
@@ -9254,34 +9745,46 @@ async fn stop_own_tasks(
     run_id: &str,
     now: &str,
 ) -> Result<(crate::models::Cancelled, Vec<String>)> {
-    let children = parked_children(tx, run_id).await?;
+    let mut children = parked_children(tx, run_id).await?;
     let lease = stop_lease();
-    let cancelled = sqlx::query(
+    let cancelled: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
         "UPDATE task_runs
          SET status = 'cancelled', finished_at = ?, claimed_by = NULL, lease_expires_at = NULL
          WHERE run_id = ?
            AND (status IN ('pending', 'ready', 'awaiting_approval')
-                OR (status = 'running' AND claimed_by IS NULL))",
+                OR (status = 'running' AND claimed_by IS NULL))
+         RETURNING loop_conversation, sub_run_id",
     )
     .bind(now)
     .bind(run_id)
-    .execute(&mut **tx)
-    .await?
-    .rows_affected();
-    let stopping = sqlx::query(
+    .fetch_all(&mut **tx)
+    .await?;
+    let stopping: Vec<Option<String>> = sqlx::query_scalar(
         "UPDATE task_runs
          SET lease_expires_at = CASE WHEN stop_requested_at IS NULL THEN ?3
                                      ELSE lease_expires_at END,
              stop_requested_at = COALESCE(stop_requested_at, ?1)
-         WHERE run_id = ?2 AND status = 'running' AND claimed_by IS NOT NULL",
+         WHERE run_id = ?2 AND status = 'running' AND claimed_by IS NOT NULL
+         RETURNING loop_conversation",
     )
     .bind(now)
     .bind(run_id)
     .bind(&lease)
-    .execute(&mut **tx)
-    .await?
-    .rows_affected();
-    Ok((crate::models::Cancelled { cancelled, stopping }, children))
+    .fetch_all(&mut **tx)
+    .await?;
+    let counts = crate::models::Cancelled { cancelled: cancelled.len() as u64, stopping: stopping.len() as u64 };
+    // The loops of the tasks it stopped (A2), as the rows it took returned
+    // them: a turn that parked while the stop waited on its task is among them.
+    // And their children: a trigger that parked while the stop waited on its
+    // row was not parked as the stop read them. A stale child (a loop's
+    // turn before this one, a rerun's) has ended, and stopping it is nothing.
+    let (loops, parked): (Vec<_>, Vec<_>) = cancelled.into_iter().unzip();
+    children.extend(parked.into_iter().flatten());
+    children.sort();
+    children.dedup();
+    let loops = loops.into_iter().chain(stopping).flatten().collect();
+    conversation::stop_loops(tx, loops, now).await?;
+    Ok((counts, children))
 }
 
 /// When the lease given to a task that is asked to stop runs out: a whole
@@ -10195,6 +10698,172 @@ pub async fn hand_back_sweep_slot(_pool: &Pool, _name: &str, _turn: i64) -> Resu
     Ok(false)
 }
 
+// `engine_presence` is Postgres's: SQLite is one engine, and has no runners.
+// With no row live, dagron-api takes a run as it always did.
+
+/// SQLite is one engine, and has no runners: nothing is kept.
+pub async fn heartbeat_engine_presence(
+    _pool: &Pool,
+    _advert: &crate::presence::Advert,
+    _lifetime_secs: u64,
+) -> Result<()> {
+    Ok(())
+}
+
+/// SQLite is one engine, and has no runners: nothing is kept.
+pub async fn lapse_engine_presence(_pool: &Pool, _holder: &str) -> Result<()> {
+    Ok(())
+}
+
+/// SQLite is one engine, and has no runners: nothing is kept.
+pub async fn engine_confined_lately(_pool: &Pool) -> Result<bool> {
+    Ok(false)
+}
+
+/// SQLite is one engine, and has no runners: nothing is kept.
+pub async fn live_engine_presence(_pool: &Pool) -> Result<Vec<crate::presence::EnginePresence>> {
+    Ok(Vec::new())
+}
+
+/// The labels the runners that are not revoked serve, as on Postgres: on one
+/// node, workers serving agents (migrations/096).
+pub async fn runner_labels(pool: &Pool) -> Result<Vec<String>> {
+    let labels: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT l.value AS label FROM runners r, json_each(r.labels) l
+         WHERE r.revoked_at IS NULL ORDER BY label",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(labels)
+}
+
+// Unserved runner classes ([`crate::unserved`]).
+
+/// SQLite is one engine, and has no runners: what it serves is its own
+/// RUNNER_CLASSES (`own_classes`, empty for every class).
+pub async fn served_inputs(
+    _pool: &Pool,
+    _holder: &str,
+    own_classes: &[String],
+    _ask_window_secs: u64,
+) -> Result<crate::unserved::ServedInputs> {
+    Ok(crate::unserved::ServedInputs {
+        engines: vec![own_classes.to_vec()],
+        own_live: true,
+        session_labels: Vec::new(),
+        asked: Vec::new(),
+    })
+}
+
+/// SQLite has no runners: nothing is kept.
+pub async fn stamp_class_asks(_pool: &Pool, _classes: &[String]) -> Result<()> {
+    Ok(())
+}
+
+/// The unserved check's read of a class's ready tasks, for its index
+/// (`idx_task_runs_ready_class`, migrations/019): those ready since before
+/// the cutoff, the longest ready first, a batch at a time. A row with no
+/// `scheduled_at` (from before readiness stamped it) is left: that errs
+/// toward waiting.
+pub(crate) const DUE_UNSERVED: &str = "SELECT id, version FROM task_runs
+         WHERE status = 'ready' AND runner_class = ?1
+           AND scheduled_at IS NOT NULL AND scheduled_at <= ?2
+         ORDER BY scheduled_at, id
+         LIMIT ?3";
+
+/// Fail the tasks of `class` ready since `ready_before` or earlier, the class
+/// having had nothing serving it for `DAGRON_UNSERVED_SECS`
+/// ([`crate::unserved`]): `config`, with `reason` as its output; its
+/// dependents are released as any failure's are, and its end queued to be
+/// counted ([`queue_finish`]). The file's triggers wake its run
+/// (migrations/079). Not retried: the row is failed here, not handed to the
+/// retry decision, as a retry would only make it ready again in the same
+/// class. Returns the ids of those it failed.
+///
+/// Guarded on `ready` and the version it was read at, so a claim that lands
+/// first wins. The engine is the file's one writer, so the served set is not
+/// read again in the write, and `ask_window_secs` is not used: SQLite has no
+/// runners.
+///
+/// Reads up to [`super::SWEEP_BATCH`] a pass, the longest ready first, and
+/// says when it read that many.
+pub async fn fail_unserved_ready(
+    pool: &Pool,
+    class: &str,
+    ready_before: &str,
+    reason: &str,
+    ask_window_secs: u64,
+) -> Result<super::Pass<String>> {
+    let due: Vec<(String, i64)> = sqlx::query_as(DUE_UNSERVED)
+        .bind(class)
+        .bind(ready_before)
+        .bind(super::SWEEP_BATCH)
+        .fetch_all(pool)
+        .await?;
+    let full = due.len() as i64 >= super::SWEEP_BATCH;
+
+    let mut failed = Vec::new();
+    for (task_id, version) in due {
+        if fail_unserved_task(pool, &task_id, version, class, ready_before, reason, ask_window_secs).await? {
+            failed.push(task_id);
+        }
+    }
+    Ok(super::Pass { done: failed, full })
+}
+
+/// [`fail_unserved_ready`]'s write of one task, read at `version`: whether
+/// it failed it.
+async fn fail_unserved_task(
+    pool: &Pool,
+    task_id: &str,
+    version: i64,
+    class: &str,
+    ready_before: &str,
+    reason: &str,
+    _ask_window_secs: u64,
+) -> Result<bool> {
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut tx = pool.begin().await?;
+    let run: Option<String> = sqlx::query_scalar(
+        "UPDATE task_runs
+         SET status = 'failed', finished_at = ?1, output = ?2,
+             fault_class = ?7, fault_detail = ?2, fault_confidence = ?8,
+             version = version + 1
+         WHERE id = ?3 AND version = ?4 AND status = 'ready' AND runner_class = ?5
+           AND scheduled_at IS NOT NULL AND scheduled_at <= ?6
+         RETURNING run_id",
+    )
+    .bind(&now)
+    .bind(reason)
+    .bind(task_id)
+    .bind(version)
+    .bind(class)
+    .bind(ready_before)
+    .bind(crate::fault::FaultClass::Config.as_str())
+    .bind(crate::fault::Confidence::High.as_str())
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(_run_id) = run else {
+        // Claimed or changed since it was read.
+        tx.commit().await?;
+        return Ok(false);
+    };
+    sqlx::query(
+        "UPDATE task_runs SET remaining_deps = remaining_deps - 1
+         WHERE id IN (
+             SELECT dependent_id FROM task_dependencies WHERE dependency_id = ?1
+         ) AND status = 'pending'",
+    )
+    .bind(task_id)
+    .execute(&mut *tx)
+    .await?;
+    // Ended outside an engine's own completion: counted by the
+    // `finishes` sweep, once.
+    queue_finish(&mut *tx, task_id, false).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
 // ── v5 leadership singleton ─────────────────────────────────────────────────
 
 /// Try to acquire (or renew) the lease for `role`, valid for `lease_secs`.
@@ -10648,6 +11317,73 @@ mod tests {
 
         // Once parked (not running), further writes are refused.
         assert!(!record_task_checkpoint(&pool, &run_id, &task.id, "y", None).await.unwrap());
+
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A claim stamps when its attempt began, the gang's as well, and the end
+    /// keeps it beside `finished_at`: the two bracket the attempt. A retry by
+    /// hand clears it with `finished_at`, and the next claim stamps it again.
+    #[tokio::test]
+    #[cfg(feature = "ops")]
+    async fn a_claim_stamps_the_start_of_its_attempt() {
+        let (pool, path) = temp_pool().await;
+        let yaml = "name: s\ntasks:\n  - name: a\n    command: [\"true\"]\n  - name: b\n    command: [\"false\"]\n    max_attempts: 1\n  - name: g\n    command: [\"true\"]\n    gang: { size: 2 }\n";
+        let dag = DagGraph::from_yaml(yaml).unwrap();
+        create_run(&pool, &dag, yaml).await.unwrap();
+        let read = |name: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
+                    "SELECT status, started_at, finished_at FROM task_runs WHERE name LIKE ? ORDER BY id",
+                )
+                .bind(name)
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        let at = |t: &str| chrono::DateTime::parse_from_rfc3339(t).unwrap();
+
+        advance_ready_tasks(&pool).await.unwrap();
+        assert_eq!(read("a").await[0].1, None, "a ready task has not started");
+        let before = chrono::Utc::now();
+        let claimed = claim_ready_classes_nongang(&pool, "w", 10, &[], &Default::default()).await.unwrap();
+        let gang = claim_ready_gang(&pool, "w", 2, &[], &Default::default()).await.unwrap();
+        let after = chrono::Utc::now();
+        assert_eq!((claimed.len(), gang.len()), (2, 2));
+        // A gang's members are `g` and a rank each.
+        for name in ["a", "b", "g%"] {
+            let rows = read(name).await;
+            assert_eq!(rows.len(), if name == "g%" { 2 } else { 1 }, "{name}");
+            for (status, started, _) in rows {
+                assert_eq!(status, "running", "{name}");
+                let started = at(started.as_deref().unwrap_or_else(|| panic!("{name}: no start")));
+                assert!(before <= started && started <= after, "{name}: {started}");
+            }
+        }
+        let members = read("g%").await;
+        assert_eq!(members[0].1, members[1].1, "a gang starts in one claim");
+
+        let a = claimed.iter().find(|t| t.name == "a").unwrap();
+        assert!(mark_task_succeeded(&pool, &a.id, "w", a.version + 1, None).await.unwrap());
+        let (status, started, finished) = read("a").await.remove(0);
+        assert_eq!(status, "succeeded");
+        assert!(at(&started.unwrap()) <= at(&finished.unwrap()), "the end is after the start");
+
+        // A failure keeps its attempt's start; a retry by hand clears it.
+        let b = claimed.iter().find(|t| t.name == "b").unwrap();
+        assert!(mark_task_failed(&pool, &b.id, "w", b.version + 1, Some("no".into())).await.unwrap());
+        let (status, first, finished) = read("b").await.remove(0);
+        assert_eq!(status, "failed");
+        assert!(first.is_some() && finished.is_some());
+        assert!(retry_task_from_ui(&pool, &b.id).await.unwrap());
+        assert_eq!(read("b").await.remove(0), ("ready".into(), None, None), "reset, it has not started");
+        let again = claim_ready_classes_nongang(&pool, "w", 10, &[], &Default::default()).await.unwrap();
+        assert_eq!(again.len(), 1);
+        let second = read("b").await.remove(0).1.unwrap();
+        assert!(at(&second) >= at(&first.unwrap()), "the next attempt's own start");
 
         pool.close().await;
         let _ = std::fs::remove_file(&path);
@@ -12513,6 +13249,12 @@ tasks:
         let cap = err.downcast_ref::<crate::models::MaxActiveRunsReached>().expect("typed refusal");
         assert_eq!(cap.key.as_deref(), Some("prod"));
         assert_eq!(cap.active, 1);
+        // And names the run that holds the key, to wait for or answer.
+        assert_eq!(cap.holders, vec![prod.clone()]);
+        assert_eq!(cap.held_by(), format!("; held by run {prod}"));
+        // Not in the error as displayed (a log, an error column): only an
+        // API that asked whether its caller may be told names it.
+        assert!(!err.to_string().contains(&prod), "{err}");
         // Another stack is unaffected.
         create_run(&pool, &with("staging"), yaml).await.expect("staging is a different key");
 
@@ -12531,6 +13273,70 @@ tasks:
             .unwrap();
         create_run(&pool, &with("prod"), yaml).await.expect("prod slot freed");
 
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The compiled action runs' names are reserved: a workflow of its own
+    /// named `action-apply` with the drain's key would hold every drain off.
+    /// Its YAML is refused as a graph, and a graph of that name built any
+    /// other way is refused where the run is made, with nothing written. A
+    /// compiled run takes the key, and a second one's refusal names the
+    /// holder (any caller may read every run).
+    #[tokio::test]
+    async fn only_a_compiled_action_run_bears_its_name_and_its_refusal_names_the_holder() {
+        let (pool, path) = temp_pool().await;
+        let yaml = format!(
+            "name: {}\nmax_active_runs: 1\nconcurrency_key: k8s.cordon-drain\ntasks:\n  - name: a\n    command: [\"true\"]\n",
+            crate::action::APPLY_DAG
+        );
+        let e = DagGraph::from_yaml(&yaml).err().expect("reserved").to_string();
+        assert!(e.contains("is reserved for the runs dagron compiles"), "{e}");
+        let e = DagGraph::from_yaml_with_params(&yaml, &Default::default())
+            .err()
+            .expect("reserved")
+            .to_string();
+        assert!(e.contains("is reserved"), "{e}");
+        // Past the YAML (a spec built in code): refused at the run.
+        let spec: crate::dag::DagSpec = serde_yaml::from_str(&yaml).unwrap();
+        let bypass = DagGraph::from_spec(spec).unwrap();
+        let e = create_run(&pool, &bypass, &yaml).await.expect_err("reserved").to_string();
+        assert!(e.contains("is reserved"), "{e}");
+        let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM workflow_runs")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(runs, 0, "nothing written");
+
+        // A drain's compiled apply run (only the compiler makes a
+        // `CompiledRun`): it takes the drain lock, and a second one is
+        // refused naming it.
+        let wf = crate::action::parse(include_str!("../../../../examples/actions/k8s_cordon_drain.yaml"))
+            .unwrap()
+            .unwrap();
+        let run = wf.apply_run(Some(&wf.action.approval)).unwrap();
+        let digest = "a".repeat(64);
+        let params: std::collections::BTreeMap<String, String> = [
+            ("intent_id", "i-1"),
+            ("plan_run", "0193-run"),
+            ("plan_digest", digest.as_str()),
+            ("node", "n1"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let dag = {
+            let _g = crate::env_lock();
+            DagGraph::from_compiled_yaml_with_params(&run, &params).unwrap()
+        };
+        assert!(dag.is_compiled_action());
+        assert_eq!(dag.spec.concurrency_key.as_deref(), Some("k8s.cordon-drain"));
+        let held = create_run(&pool, &dag, run.yaml()).await.unwrap();
+        let err = create_run(&pool, &dag, run.yaml()).await.expect_err("the drain lock is held");
+        let cap = err.downcast_ref::<crate::models::MaxActiveRunsReached>().expect("typed refusal");
+        assert_eq!(cap.holders, std::slice::from_ref(&held), "{cap:?}");
+        assert_eq!(cap.held_by(), format!("; held by run {held}"));
+        assert!(!err.to_string().contains(&held), "{err}");
         pool.close().await;
         let _ = std::fs::remove_file(&path);
     }
@@ -12946,6 +13752,111 @@ tasks:
         let _ = std::fs::remove_file(&path);
     }
 
+    /// An action's apply run (`dagron_core::action`), compiled from the
+    /// shipped example with its gate and driven through the scheduler: its
+    /// `rollback` (`one_failed` on `[apply, verify]`) starts where apply or
+    /// verify failed, and only there. Where nothing was applied (the plan
+    /// did not load, the gate rejected, the target drifted), apply and verify
+    /// are skipped, a skip is no failure, and rollback is skipped with them.
+    /// `record` (an `on_exit` hook) runs every time.
+    #[cfg(feature = "ops")]
+    #[tokio::test]
+    async fn an_action_rolls_back_only_what_was_applied() {
+        use crate::models::TaskStatus::{self, *};
+        let wf = crate::action::parse(include_str!("../../../../examples/actions/k8s_scale.yaml"))
+            .unwrap()
+            .unwrap();
+        let run = wf.apply_run(Some(&wf.action.approval)).unwrap();
+        let yaml = run.yaml().to_string();
+        let digest = "a".repeat(64);
+        let overrides: std::collections::BTreeMap<String, String> = [
+            ("namespace", "shop"),
+            ("kind", "Deployment"),
+            ("name", "web"),
+            ("replicas", "6"),
+            ("intent_id", "int-1"),
+            ("plan_run", "run-plan"),
+            ("plan_digest", digest.as_str()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        // (the case, what the script does, what each task must end as)
+        type Case = (&'static str, Vec<(&'static str, Step)>, Vec<(&'static str, TaskStatus)>);
+        let cases: Vec<Case> = vec![
+            (
+                "the plan does not load",
+                vec![("plan", Step::Fail), ("record", Step::Done(""))],
+                vec![("approve", Skipped), ("drift_check", Skipped), ("apply", Skipped), ("verify", Skipped), ("rollback", Skipped), ("record", Succeeded)],
+            ),
+            (
+                "the gate rejects",
+                vec![("plan", Step::Done("")), ("approve", Step::Reject), ("record", Step::Done(""))],
+                vec![("approve", Failed), ("drift_check", Skipped), ("apply", Skipped), ("verify", Skipped), ("rollback", Skipped), ("record", Succeeded)],
+            ),
+            (
+                "the target drifted",
+                vec![("plan", Step::Done("")), ("approve", Step::Approve), ("drift_check", Step::Fail), ("record", Step::Done(""))],
+                vec![("drift_check", Failed), ("apply", Skipped), ("verify", Skipped), ("rollback", Skipped), ("record", Succeeded)],
+            ),
+            (
+                "apply fails",
+                vec![
+                    ("plan", Step::Done("")),
+                    ("approve", Step::Approve),
+                    ("drift_check", Step::Done("")),
+                    ("apply", Step::Fail),
+                    ("rollback", Step::Done("")),
+                    ("record", Step::Done("")),
+                ],
+                vec![("apply", Failed), ("verify", Skipped), ("rollback", Succeeded), ("record", Succeeded)],
+            ),
+            (
+                "verify fails",
+                vec![
+                    ("plan", Step::Done("")),
+                    ("approve", Step::Approve),
+                    ("drift_check", Step::Done("")),
+                    ("apply", Step::Done("")),
+                    ("verify", Step::Fail),
+                    ("rollback", Step::Done("")),
+                    ("record", Step::Done("")),
+                ],
+                vec![("apply", Succeeded), ("verify", Failed), ("rollback", Succeeded), ("record", Succeeded)],
+            ),
+            (
+                "everything succeeds",
+                vec![
+                    ("plan", Step::Done("")),
+                    ("approve", Step::Approve),
+                    ("drift_check", Step::Done("")),
+                    ("apply", Step::Done("")),
+                    ("verify", Step::Done("")),
+                    ("record", Step::Done("")),
+                ],
+                vec![("verify", Succeeded), ("rollback", Skipped), ("record", Succeeded)],
+            ),
+        ];
+        for (case, script, want) in cases {
+            let (pool, path) = temp_pool().await;
+            // Expansion reads the process environment (the step's image, the
+            // task cap): held for the expansion alone, not across an await.
+            let dag = {
+                let _g = crate::env_lock();
+                DagGraph::from_compiled_yaml_with_params(&run, &overrides).expect("the compiled apply run builds")
+            };
+            let run_id = create_run(&pool, &dag, &yaml).await.unwrap();
+            // `drive` panics if a task the script does not name (rollback,
+            // where it must not start) becomes claimable.
+            let st = drive(&pool, &run_id, &script).await;
+            for (task, status) in want {
+                assert_eq!(st[task], status, "{case}: {task}");
+            }
+            pool.close().await;
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
     /// An apply that fails is the same: the next stage waits for it.
     #[cfg(feature = "ops")]
     #[tokio::test]
@@ -13104,6 +14015,73 @@ tasks:
             .await
             .unwrap();
         assert_eq!(st, "failed");
+
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// R8: the run-wide view's read cuts each log's end in the query, reads
+    /// one end a row (the row's `log` is told by its state), and reads only
+    /// the tasks it is asked for.
+    #[cfg(feature = "ops")]
+    #[tokio::test]
+    async fn task_log_tails_read_one_end_of_the_tasks_asked_for() {
+        let (pool, path) = temp_pool().await;
+        let yaml = "name: t\ntasks:\n  - name: a\n    command: [\"true\"]\n  - name: b\n    command: [\"true\"]\n  - name: c\n    command: [\"true\"]\n";
+        let dag = DagGraph::from_yaml(yaml).unwrap();
+        let run_id = create_run(&pool, &dag, yaml).await.unwrap();
+        let id = |name: &'static str| {
+            let (pool, run_id) = (pool.clone(), run_id.clone());
+            async move {
+                sqlx::query_scalar::<_, String>("SELECT id FROM task_runs WHERE run_id = ?1 AND name = ?2")
+                    .bind(run_id)
+                    .bind(name)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        let (a, b, c) = (id("a").await, id("b").await, id("c").await);
+        // a: a streamed log of 12 characters, multi-byte; b: an empty log and
+        // an output; c: no log, no output.
+        for (task, log, output) in [
+            (&a, Some("ünë\ntwö\nend\n"), None),
+            (&b, Some(""), Some("out\n")),
+            (&c, None, None),
+        ] {
+            sqlx::query("UPDATE task_runs SET log = ?1, output = ?2 WHERE id = ?3")
+                .bind(log)
+                .bind(output)
+                .bind(task)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let rows = task_log_tail_rows(&pool, &run_id, None, 5).await.unwrap();
+        let row = |t: &str| rows.iter().find(|r| r.0 == t).unwrap().clone();
+        let (_, _, _, state, end, _, len, ..) = row(&a);
+        assert_eq!((state, end.as_deref(), len), (2, Some("ö\nend\n"), Some(12)));
+        assert_eq!(crate::models::row_log_of(state, end.as_deref()), Some("ö\nend\n"));
+        let (_, _, _, state, end, _, len, ..) = row(&b);
+        assert_eq!((state, end.as_deref(), len), (1, Some("out\n"), Some(4)));
+        assert_eq!(crate::models::row_log_of(state, end.as_deref()), Some(""));
+        let (_, _, _, state, end, _, len, ..) = row(&c);
+        assert_eq!((state, end, len), (0, None, None));
+
+        let tails = task_log_tails(&pool, &run_id, None, 5).await.unwrap();
+        assert_eq!(tails.len(), 3);
+        assert_eq!(
+            tails[&a].log,
+            crate::models::LogTail { text: "end\n".into(), cut: true, offset: Some(8), size: Some(12) }
+        );
+        // Only the tasks asked for are read.
+        let only = [b.clone()];
+        let tails = task_log_tails(&pool, &run_id, Some(&only), 5).await.unwrap();
+        assert_eq!(tails.keys().collect::<Vec<_>>(), vec![&b]);
+        assert_eq!(tails[&b].log, crate::models::LogTail::whole("out\n".into()));
+        assert_eq!(tails[&b].status, "pending");
+        let none: &[String] = &[];
+        assert!(task_log_tails(&pool, &run_id, Some(none), 5).await.unwrap().is_empty());
 
         pool.close().await;
         let _ = std::fs::remove_file(&path);
@@ -15135,6 +16113,209 @@ task timed out after 5s
             finalized.iter().any(|(rid, st)| *rid == run_id && matches!(st, RunStatus::Succeeded)),
             "run finalizes succeeded — not stranded"
         );
+
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A task that takes its worker down every time (R2: a poison task) is not
+    /// handed out for ever. Each lapsed lease counts as a lost worker; at the
+    /// limit the sweep fails the task, says why, in its output and in the log
+    /// it streamed, and the run ends failed.
+    #[tokio::test]
+    async fn a_task_that_loses_its_worker_every_time_fails_at_the_limit() {
+        let (pool, path) = temp_pool().await;
+        let yaml = "name: r\ntasks:\n  - name: a\n    command: [\"true\"]\n  - name: b\n    command: [\"true\"]\n    depends_on: [a]\n";
+        let dag = DagGraph::from_yaml(yaml).unwrap();
+        let run_id = create_run(&pool, &dag, yaml).await.unwrap();
+        let limit = super::super::lost_worker_limit();
+
+        for lost in 1..=limit {
+            advance_ready_tasks(&pool).await.unwrap();
+            let claimed = claim_ready(&pool, &format!("worker-{lost}"), 10).await.unwrap();
+            assert_eq!(claimed.len(), 1, "loss {lost}: the task is handed out again");
+            // The worker printed something before it went, as one that dies
+            // of an OOM does.
+            sqlx::query(
+                "UPDATE task_runs SET lease_expires_at = '1970-01-01T00:00:00+00:00',
+                     log = 'step 1 of 3\n' WHERE id = ?",
+            )
+            .bind(&claimed[0].id)
+            .execute(&pool)
+            .await
+            .unwrap();
+            assert_eq!(recover_expired_leases(&pool).await.unwrap(), 1, "loss {lost} is taken back");
+        }
+
+        advance_ready_tasks(&pool).await.unwrap();
+        assert!(
+            claim_ready(&pool, "worker-next", 10).await.unwrap().is_empty(),
+            "past the limit nobody is handed the task again"
+        );
+        let (status, output, lost): (String, Option<String>, i64) = sqlx::query_as(
+            "SELECT status, output, lost_workers FROM task_runs WHERE run_id = ? AND name = 'a'",
+        )
+        .bind(&run_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(status, "failed");
+        assert_eq!(lost, limit);
+        assert!(
+            output.unwrap_or_default().contains(&format!("its worker was lost {limit} times")),
+            "the task says why it failed"
+        );
+        let task_id: String = sqlx::query_scalar("SELECT id FROM task_runs WHERE run_id = ? AND name = 'a'")
+            .bind(&run_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let log = task_log(&pool, &run_id, &task_id).await.unwrap().unwrap_or_default();
+        assert!(log.starts_with("step 1 of 3\n"), "the log it streamed is kept: {log:?}");
+        assert!(
+            log.contains(&format!("its worker was lost {limit} times")),
+            "the log the views prefer says why too: {log:?}"
+        );
+        let finalized = reap_completed_runs(&pool).await.unwrap();
+        assert!(
+            finalized.iter().any(|(rid, st)| *rid == run_id && matches!(st, RunStatus::Failed)),
+            "the run ends failed, its dependent skipped: {finalized:?}"
+        );
+
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A reported failure proves the worker lived to say how the attempt came
+    /// out, so the losses before it are set back when the task is retried:
+    /// the limit counts lost workers since the task's last reported end, not
+    /// over its life. A renewal does not set them back.
+    #[tokio::test]
+    async fn a_reported_failure_retried_sets_the_lost_workers_back() {
+        let (pool, path) = temp_pool().await;
+        let yaml = "name: r\ntasks:\n  - name: a\n    command: [\"true\"]\n    max_attempts: 5\n";
+        let dag = DagGraph::from_yaml(yaml).unwrap();
+        create_run(&pool, &dag, yaml).await.unwrap();
+        let limit = super::super::lost_worker_limit();
+        let lost_workers = |pool: Pool| async move {
+            sqlx::query_scalar::<_, i64>("SELECT lost_workers FROM task_runs WHERE name = 'a'")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+
+        // One short of the limit: a lost worker more would fail the task.
+        for lost in 1..limit {
+            advance_ready_tasks(&pool).await.unwrap();
+            let claimed = claim_ready(&pool, &format!("lost-{lost}"), 10).await.unwrap();
+            assert_eq!(claimed.len(), 1);
+            sqlx::query("UPDATE task_runs SET lease_expires_at = '1970-01-01T00:00:00+00:00' WHERE id = ?")
+                .bind(&claimed[0].id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert_eq!(recover_expired_leases(&pool).await.unwrap(), 1);
+        }
+        assert_eq!(lost_workers(pool.clone()).await, limit - 1);
+
+        // The next attempt renews its lease, which sets nothing back, and
+        // then reports a failure, which is retried.
+        let claimed = claim_ready(&pool, "reports", 10).await.unwrap();
+        assert_eq!(claimed.len(), 1);
+        let (task_id, fence) = (claimed[0].id.clone(), claimed[0].version + 1);
+        assert!(renew_task_lease(&pool, &task_id, "reports", fence, 300).await.unwrap());
+        assert_eq!(lost_workers(pool.clone()).await, limit - 1, "a renewal sets nothing back");
+        let retry_at = chrono::Utc::now().to_rfc3339();
+        assert!(
+            retry_task(&pool, &task_id, "reports", fence, Some("boom".into()), retry_at, AttemptEnd::Failed)
+                .await
+                .unwrap()
+        );
+        assert_eq!(lost_workers(pool.clone()).await, 0, "the reported failure sets them back");
+
+        // So the next lost worker hands the task out again, not fails it.
+        let claimed = claim_ready(&pool, "lost-again", 10).await.unwrap();
+        assert_eq!(claimed.len(), 1);
+        sqlx::query("UPDATE task_runs SET lease_expires_at = '1970-01-01T00:00:00+00:00' WHERE id = ?")
+            .bind(&task_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(recover_expired_leases(&pool).await.unwrap(), 1);
+        let status: String = sqlx::query_scalar("SELECT status FROM task_runs WHERE id = ?")
+            .bind(&task_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!((status.as_str(), lost_workers(pool.clone()).await), ("ready", 1));
+
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// R6: the key a claim gives a task holds across a lost worker's recovery
+    /// and is new for a worker's retry, a retry from the UI and a rerun, each
+    /// greater than every key before it.
+    // A retry from the UI is an ops route.
+    #[cfg(feature = "ops")]
+    #[tokio::test]
+    async fn the_idempotency_key_holds_across_recovery_and_moves_on_a_retry() {
+        let _g = crate::env_lock();
+        let (pool, path) = temp_pool().await;
+        let yaml = "name: r\ntasks:\n  - name: a\n    command: [\"true\"]\n    max_attempts: 5\n";
+        let dag = DagGraph::from_yaml(yaml).unwrap();
+        let run = create_run(&pool, &dag, yaml).await.unwrap();
+        let claim = |pool: Pool, w: &'static str| async move {
+            advance_ready_tasks(&pool).await.unwrap();
+            let mut claimed = claim_ready(&pool, w, 10).await.unwrap();
+            assert_eq!(claimed.len(), 1, "{w}");
+            claimed.remove(0)
+        };
+        let lose = |pool: Pool, id: String| async move {
+            sqlx::query("UPDATE task_runs SET lease_expires_at = '1970-01-01T00:00:00+00:00' WHERE id = ?")
+                .bind(&id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert_eq!(recover_expired_leases(&pool).await.unwrap(), 1);
+        };
+        let key = |t: &TaskRun| crate::models::idempotency_key(t).expect("a claim gives a key");
+
+        let first = claim(pool.clone(), "w1").await;
+        let k1 = key(&first);
+        assert_eq!(k1, format!("{run}:{}:1", first.id));
+        // Its worker is lost twice: each re-claim carries the same attempt on.
+        lose(pool.clone(), first.id.clone()).await;
+        assert_eq!(key(&claim(pool.clone(), "w2").await), k1, "after one lost worker");
+        lose(pool.clone(), first.id.clone()).await;
+        let again = claim(pool.clone(), "w3").await;
+        assert_eq!(key(&again), k1, "after two");
+
+        // A reported failure, retried: a new attempt, and a greater one.
+        let n = |k: &str| k.rsplit(':').next().unwrap().parse::<i64>().unwrap();
+        let retry_at = chrono::Utc::now().to_rfc3339();
+        assert!(retry_task(&pool, &again.id, "w3", again.version + 1, Some("boom".into()), retry_at, AttemptEnd::Failed)
+            .await
+            .unwrap());
+        let retried = claim(pool.clone(), "w4").await;
+        let k2 = key(&retried);
+        assert!(n(&k2) > n(&k1), "a retry's key {k2} after {k1}");
+        lose(pool.clone(), retried.id.clone()).await;
+        assert_eq!(key(&claim(pool.clone(), "w5").await), k2, "a lost worker after the retry");
+
+        // Failed for good, then retried from the UI: greater again.
+        sqlx::query("UPDATE task_runs SET status = 'failed', claimed_by = NULL WHERE id = ?")
+            .bind(&retried.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(retry_task_from_ui(&pool, &retried.id).await.unwrap());
+        let k3 = key(&claim(pool.clone(), "w6").await);
+        assert!(n(&k3) > n(&k2), "a UI retry's key {k3} after {k2}");
+
+        // A row no claim read gives no key, rather than one of another attempt.
+        let read = list_tasks(&pool, &run).await.unwrap();
+        assert_eq!(crate::models::idempotency_key(&read[0]), None);
 
         pool.close().await;
         let _ = std::fs::remove_file(&path);
@@ -20037,10 +21218,148 @@ mod oidc_request_tests {
 
 // ── Remote runner sessions ────────────────────────────────────────────────────
 //
-// Runners dial dagron-api, which is Postgres's alone, so a SQLite engine never
-// has a session or a runner's result. These are its twins of the engine's two
-// calls (see db/postgres.rs), the same statements, so that the engine is one
-// loop on either backend.
+// On one node (SQLite), a runner session takes conversations alone: a
+// worker serving agents (`agent-<name>` labels), never a task, which the
+// engine on the file runs. So a session here holds no task and a runner
+// says nothing of one; the engine's two calls below are the twins of
+// Postgres's (see db/postgres.rs), the same statements, so that the engine
+// is one loop on either backend, and the session functions after them keep
+// the routes' contract with no task in it.
+
+/// A one-node session claims no task ([`ready_for_classes`]): none.
+pub async fn claim_for_session(
+    _pool: &Pool,
+    _session_id: &str,
+    _holder: &str,
+    _limit: i64,
+    _classes: &[String],
+    _pool_caps: &std::collections::BTreeMap<String, i64>,
+) -> Result<Vec<TaskRun>> {
+    Ok(Vec::new())
+}
+
+/// A one-node session takes conversations alone: no task is ever ready for
+/// it, whatever its labels. The engine on the file runs every task.
+pub async fn ready_for_classes(_pool: &Pool, _classes: &[String]) -> Result<bool> {
+    Ok(false)
+}
+
+/// A session's heartbeat: its lease renewed, where it is the runner's and
+/// has not lapsed; `None` otherwise, as on Postgres. A one-node session holds
+/// no task, so each task the runner names is one to stop: not held under
+/// this session's claim ([`super::not_held`]).
+pub async fn renew_session(
+    pool: &Pool,
+    session_id: &str,
+    runner_id: &str,
+    held: &[(String, i64)],
+) -> Result<Option<SessionRenewed>> {
+    let now_dt = chrono::Utc::now();
+    let until =
+        (now_dt + chrono::TimeDelta::seconds(crate::runner::session_lease_secs())).to_rfc3339();
+    let row: Option<(String, Option<String>)> = sqlx::query_as(
+        "UPDATE runner_sessions SET lease_expires_at = ?3
+         WHERE id = ?1 AND runner_id = ?2 AND lease_expires_at >= ?4
+         RETURNING holder, draining_at",
+    )
+    .bind(session_id)
+    .bind(runner_id)
+    .bind(&until)
+    .bind(now_dt.to_rfc3339())
+    .fetch_optional(pool)
+    .await?;
+    let Some((holder, draining_at)) = row else {
+        return Ok(None);
+    };
+    Ok(Some(SessionRenewed {
+        lease_expires_at: until,
+        cancel: super::not_held(&holder, held, Vec::new()),
+        drain: draining_at.is_some(),
+    }))
+}
+
+/// A one-node session holds no task, so a runner's word on one is never in
+/// time: it changes nothing.
+#[allow(clippy::too_many_arguments)]
+pub async fn record_runner_result(
+    _pool: &Pool,
+    _task_id: &str,
+    _holder: &str,
+    _fence: i64,
+    _outcome: crate::runner::Outcome,
+    _exit_code: Option<i32>,
+    _output: &str,
+    _retryable: bool,
+    _end_unconfirmed: bool,
+) -> Result<RunnerResultRecorded> {
+    Ok(RunnerResultRecorded::Stale)
+}
+
+/// A one-node session holds no task: no log of one is kept.
+#[allow(clippy::too_many_arguments)]
+pub async fn append_session_log(
+    _pool: &Pool,
+    _task_id: &str,
+    _holder: &str,
+    _fence: i64,
+    _seq: u64,
+    _reset: bool,
+    _text: &str,
+    _most: usize,
+) -> Result<SessionLogKept> {
+    Ok(SessionLogKept::NotKept)
+}
+
+/// How many tasks a session holds now: none on one node, which this reads
+/// rather than assumes.
+pub async fn session_running(pool: &Pool, session_id: &str, holder: &str) -> Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT COUNT(*) FROM task_runs
+         WHERE session_id = ?1 AND status = 'running' AND claimed_by = ?2",
+    )
+    .bind(session_id)
+    .bind(holder)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// The work there is for each of `labels`, as on Postgres: ready tasks of
+/// the class (an engine's on one node), none held by a session, and the live
+/// sessions that serve it (`labels` a JSON array on each) and their
+/// capacity. One row a label, in the order asked.
+pub async fn runner_queue(pool: &Pool, labels: &[String]) -> Result<Vec<crate::runner::LabelQueue>> {
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut out = Vec::with_capacity(labels.len());
+    for label in labels {
+        let (ready, running, sessions, capacity): (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT
+                (SELECT COUNT(*) FROM task_runs t
+                 WHERE t.status = 'ready' AND t.runner_class = ?1
+                   AND (t.scheduled_at IS NULL OR t.scheduled_at <= ?2)),
+                (SELECT COUNT(*) FROM task_runs t
+                 WHERE t.status = 'running' AND t.session_id IS NOT NULL
+                   AND t.claimed_by IS NOT NULL AND t.runner_class = ?1),
+                (SELECT COUNT(*) FROM runner_sessions s
+                 WHERE ?1 IN (SELECT value FROM json_each(s.labels))
+                   AND s.lease_expires_at >= ?2 AND s.draining_at IS NULL),
+                (SELECT CAST(COALESCE(SUM(s.capacity), 0) AS BIGINT) FROM runner_sessions s
+                 WHERE ?1 IN (SELECT value FROM json_each(s.labels))
+                   AND s.lease_expires_at >= ?2 AND s.draining_at IS NULL)",
+        )
+        .bind(label)
+        .bind(&now)
+        .fetch_one(pool)
+        .await?;
+        out.push(crate::runner::LabelQueue {
+            label: label.clone(),
+            ready,
+            running,
+            sessions,
+            capacity,
+        });
+    }
+    Ok(out)
+}
 
 /// How long an engine that took a runner's result has to apply it before
 /// another may take it.
@@ -20068,15 +21387,30 @@ pub async fn recover_expired_sessions(pool: &Pool) -> Result<u64> {
                  AND s.lease_expires_at < ?1
            )
            AND NOT EXISTS (SELECT 1 FROM runner_results r WHERE r.task_id = task_runs.id)";
-    let requeued = sqlx::query(&format!(
-        "UPDATE task_runs
-         SET status = 'ready', claimed_by = NULL, lease_expires_at = NULL, session_id = NULL
-         WHERE {HELD_BY_EXPIRED} AND stop_requested_at IS NULL"
+    // A lost worker each, as a lapsed lease is; the last one fails the task
+    // (R2, [`super::lost_worker_limit`]).
+    let limit = super::lost_worker_limit();
+    let last: Vec<(String, String, i64)> = sqlx::query_as(&format!(
+        "SELECT id, claimed_by, version FROM task_runs
+         WHERE {HELD_BY_EXPIRED} AND stop_requested_at IS NULL AND lost_workers + 1 >= ?2"
     ))
     .bind(&now)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    let failed = fail_lost_tasks(pool, &last, LostBy::Session, &now).await?;
+    let requeued = sqlx::query(&format!(
+        "UPDATE task_runs
+         SET status = 'ready', claimed_by = NULL, lease_expires_at = NULL, session_id = NULL,
+             lost_workers = lost_workers + 1
+         WHERE {HELD_BY_EXPIRED} AND stop_requested_at IS NULL AND lost_workers + 1 < ?2"
+    ))
+    .bind(&now)
+    .bind(limit)
     .execute(pool)
     .await?
-    .rows_affected();
+    .rows_affected()
+        + failed;
     let stopping: Vec<(String, String, i64)> = sqlx::query_as(&format!(
         "SELECT id, claimed_by, version FROM task_runs
          WHERE {HELD_BY_EXPIRED} AND stop_requested_at IS NOT NULL"
@@ -20175,6 +21509,9 @@ pub async fn take_runner_results(
                 exit_code,
                 output,
                 retryable,
+                // A one-node session records no runner's word (above), so
+                // none says this.
+                end_unconfirmed: false,
                 run_id,
                 attempt: attempt.unwrap_or(1).saturating_sub(1).max(0),
                 input,
@@ -20455,6 +21792,10 @@ pub async fn take_finishes(pool: &Pool, limit: i64) -> Result<Vec<(String, bool)
 #[path = "attest_gates.rs"]
 mod attest_gates;
 
+#[cfg(test)]
+#[path = "unserved_gates.rs"]
+mod unserved_gates;
+
 /// The engine's two calls for remote runners, on SQLite: the same statements
 /// as Postgres's, so that one loop runs on either. A SQLite engine never has a
 /// session of its own; these stand one in by hand.
@@ -20608,6 +21949,32 @@ mod runner_session_tests {
     }
 }
 
+/// `engine_presence` is Postgres's: on SQLite each call is nothing.
+#[cfg(test)]
+mod presence_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn presence_is_nothing_on_sqlite() {
+        let path = std::env::temp_dir().join(format!("module54_presence_{}.db", Uuid::new_v4()));
+        let pool = init_pool(path.to_str().unwrap()).await.unwrap();
+        let advert = crate::presence::Advert {
+            holder: "e1".into(),
+            executor: "local".into(),
+            confines: false,
+            runner_classes: Vec::new(),
+            version: "0.13.0".into(),
+        };
+        heartbeat_engine_presence(&pool, &advert, 60).await.unwrap();
+        assert!(live_engine_presence(&pool).await.unwrap().is_empty());
+        lapse_engine_presence(&pool, "e1").await.unwrap();
+        assert!(!engine_confined_lately(&pool).await.unwrap());
+        assert!(runner_labels(&pool).await.unwrap().is_empty());
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
 /// The plans SQLite takes for the sweeps' reads, and for the reads beside
 /// them, on the SQLite this build bundles and with no statistics, which is
 /// how the engine runs (migrations/076).
@@ -20687,6 +22054,11 @@ mod sweep_plan_tests {
                 "teardowns",
                 DUE_TEARDOWNS,
                 "idx_task_runs_running_lease_expires_at",
+            ),
+            (
+                "agent deadlines",
+                DUE_AGENT_DEADLINES,
+                "idx_task_runs_agent_deadline",
             ),
         ] {
             let plan = plan(&pool, sql).await;
@@ -21629,9 +23001,9 @@ mod sweep_plan_tests {
         .fetch_all(&pool)
         .await
         .unwrap();
-        let mut want = vec![76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92];
+        let mut want = vec![76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98];
         if cfg!(feature = "enterprise") {
-            want.extend([900, 902, 903, 904]);
+            want.extend([900, 902, 903, 904, 905]);
         }
         assert_eq!(applied, want);
         let triggers: i64 = sqlx::query_scalar(
@@ -21680,9 +23052,9 @@ mod sweep_plan_tests {
         .fetch_all(&pool)
         .await
         .unwrap();
-        let mut want = vec![78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92];
+        let mut want = vec![78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98];
         if cfg!(feature = "enterprise") {
-            want.extend([900, 902, 903, 904]);
+            want.extend([900, 902, 903, 904, 905]);
         }
         assert_eq!(applied, want);
         let triggers: i64 = sqlx::query_scalar(
@@ -23538,6 +24910,95 @@ mod run_changes_tests {
         )
         .await;
         assert_eq!(past(&pool, cursor).await, [run]);
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// The installation's cap on runs at once (a licence's) on one node,
+/// as on Postgres: a run over it waits and is let in as runs end, oldest
+/// first; one that comes before the sweep waits behind those that wait; and
+/// a run that ended is not set running again past it.
+#[cfg(all(test, feature = "enterprise"))]
+mod installation_cap_tests {
+    use super::*;
+    use crate::dag::DagGraph;
+
+    async fn submit(pool: &Pool, n: u32) -> String {
+        let yaml = format!("name: capped-{n}\ntasks:\n  - name: job\n    command: [\"true\"]\n");
+        create_run(pool, &DagGraph::from_yaml(&yaml).unwrap(), &yaml).await.unwrap()
+    }
+
+    async fn waits(pool: &Pool, run: &str) -> bool {
+        let (queued, admitted): (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT queued_at, admitted_at FROM workflow_runs WHERE id = ?")
+                .bind(run)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        queued.is_some() && admitted.is_none()
+    }
+
+    async fn end(pool: &Pool, run: &str) {
+        sqlx::query("UPDATE workflow_runs SET status = 'succeeded' WHERE id = ?")
+            .bind(run)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE task_runs SET status = 'succeeded' WHERE run_id = ?")
+            .bind(run)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_installation_s_cap_holds_on_one_node() {
+        let path = std::env::temp_dir().join(format!("module54_cap_{}.db", Uuid::new_v4()));
+        let pool = init_pool(path.to_str().unwrap()).await.unwrap();
+        // No cap, no wait.
+        let free = submit(&pool, 0).await;
+        assert!(!waits(&pool, &free).await);
+        end(&pool, &free).await;
+
+        sqlx::query(
+            "INSERT INTO run_admission_cap (id, max_active_runs, source, updated_at)
+             VALUES (1, 2, 'licence', 'now')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let first = submit(&pool, 1).await;
+        let second = submit(&pool, 2).await;
+        let third = submit(&pool, 3).await;
+        assert!(!waits(&pool, &first).await && !waits(&pool, &second).await);
+        assert!(waits(&pool, &third).await, "the third waits for the cap");
+        assert!(admit_waiting_runs(&pool).await.unwrap().is_empty(), "nothing has ended");
+
+        end(&pool, &first).await;
+        let fourth = submit(&pool, 4).await;
+        assert!(waits(&pool, &fourth).await, "the fourth waits behind the third");
+        assert_eq!(admit_waiting_runs(&pool).await.unwrap(), vec![third.clone()]);
+        assert!(waits(&pool, &fourth).await, "the cap is full again");
+
+        // A run that ended is not set running again past the cap.
+        let refused = rerun_all(&pool, &first).await.unwrap_err();
+        let full = refused
+            .downcast_ref::<crate::models::InstallationFull>()
+            .expect("refused for the installation's cap");
+        assert_eq!((full.max, full.active), (2, 3), "two run and one waits");
+        let status: String = sqlx::query_scalar("SELECT status FROM workflow_runs WHERE id = ?")
+            .bind(&first)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "succeeded", "nothing written");
+
+        end(&pool, &second).await;
+        end(&pool, &third).await;
+        assert_eq!(admit_waiting_runs(&pool).await.unwrap(), vec![fourth.clone()]);
+        rerun_all(&pool, &first).await.unwrap();
+        assert!(!waits(&pool, &first).await, "room for it beside the fourth");
         pool.close().await;
         let _ = std::fs::remove_file(&path);
     }

@@ -10,7 +10,7 @@
 # source, which is right when you are changing dagron and wrong when you are
 # meeting it: a first run should not begin with compiling four Rust crates.
 #
-# Pin a version with DAGRON_VERSION=0.12.0 (defaults below). Floating :latest is
+# Pin a version with DAGRON_VERSION=0.13.0 (defaults below). Floating :latest is
 # deliberately not the default — a quickstart that silently changes under you is
 # worse than one you have to bump.
 #
@@ -46,7 +46,7 @@ services:
     #
     # For docker/kubernetes execution the task runs in its own image and the
     # distroless engine is the right one. See docs/OPERATIONS.md.
-    image: docker.io/mancube/dagron-engine-localdev:${DAGRON_VERSION:-0.12.0}
+    image: docker.io/mancube/dagron-engine-localdev:${DAGRON_VERSION:-0.13.0}
     environment:
       DATABASE_URL: postgres://dagron:dagron@postgres:5432/workflow
       API_ADDR: 0.0.0.0:8787
@@ -112,10 +112,9 @@ services:
   # the whole condition, and it stays correct as migrations are added — unlike
   # waiting for one named table.
   #
-  # Bounded, not infinite: if the engine never comes up, the gate gives up and
-  # lets dagron-api start anyway. Newer builds retry the DDL race internally, so
-  # a degraded start beats blocking the stack forever on a dependency that is
-  # already broken for its own reasons.
+  # Bounded, and shut at the end: dagron-api reads columns the engine's
+  # migrations make, so after 5 minutes the gate fails and dagron-api is not
+  # started. A long migration goes on by itself: run `up -d` again once it is in.
   schema-gate:
     image: docker.io/library/postgres:16-alpine
     command:
@@ -125,9 +124,9 @@ services:
         i=0
         until nc -z engine 8787 2>/dev/null; do
           i=$$((i+1))
-          if [ $$i -ge 120 ]; then
-            echo "schema-gate: engine did not open :8787 within 60s — starting dagron-api anyway" >&2
-            exit 0
+          if [ $$i -ge 600 ]; then
+            echo "schema-gate: the engine did not open :8787 in 5 min, so dagron-api is not started; read the engine's log, then run up again" >&2
+            exit 1
           fi
           sleep 0.5
         done
@@ -137,7 +136,7 @@ services:
         condition: service_started
 
   dagron-api:
-    image: docker.io/mancube/dagron-api:${DAGRON_VERSION:-0.12.0}
+    image: docker.io/mancube/dagron-api:${DAGRON_VERSION:-0.13.0}
     environment:
       DATABASE_URL: postgres://dagron:dagron@postgres:5432/workflow
       # Dev credentials, seeded on first start. Change them for anything that
@@ -168,7 +167,7 @@ services:
   # is noise in the logs of someone still finding their way around.
   gitops:
     profiles: ["gitops"]
-    image: docker.io/mancube/dagron-gitops:${DAGRON_VERSION:-0.12.0}
+    image: docker.io/mancube/dagron-gitops:${DAGRON_VERSION:-0.13.0}
     environment:
       DATABASE_URL: postgres://dagron:dagron@postgres:5432/workflow
       GITOPS_POLL_SECS: "60"

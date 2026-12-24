@@ -235,7 +235,7 @@ pub fn decrypt_envelope(provider: &dyn KeyProvider, stored: &str) -> Result<Stri
 //
 // `0x02` marks the binary envelope (distinct from the textual `v2:` prefix).
 
-const ENVELOPE_BIN_TAG: u8 = 0x02;
+pub const ENVELOPE_BIN_TAG: u8 = 0x02;
 
 /// Envelope-encrypt raw bytes into the compact binary frame (see module note).
 pub fn encrypt_envelope_bytes(provider: &dyn KeyProvider, plaintext: &[u8]) -> Result<Vec<u8>> {

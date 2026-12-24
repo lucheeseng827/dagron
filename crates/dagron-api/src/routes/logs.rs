@@ -161,7 +161,17 @@ pub struct RunLogLine {
     /// Task name (what a human recognizes; ids are opaque).
     pub task: String,
     pub attempt: i64,
+    /// 1-based line number within what this view read of the task's log:
+    /// from its start, or, for a task read from past it (its `cut`), from
+    /// its `offset`, which moves on as the log grows. Not a stable key for a
+    /// cut task's line; `at` is.
     pub n: usize,
+    /// Where the line starts in the task's whole log, in characters: with
+    /// `task_id` and `attempt`, a key for the line that holds from one read
+    /// to the next, the log grown or not. Absent where the task's `offset`
+    /// is (the end of a log the log store keeps).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<usize>,
     pub level: &'static str,
     /// The RFC3339 stamp the line itself carried, if any. Absent for ordinary
     /// output; fall back to the owning task's `started_at` in the rollup.
@@ -187,6 +197,20 @@ pub struct RunLogTask {
     pub total: usize,
     /// Lines the filter matched in this task.
     pub matched: usize,
+    /// True when this task's log was read from past its start: only its last
+    /// [`dagron_core::models::RUN_LOG_TAIL_CHARS`] characters or fewer,
+    /// starting on a line, are in this view, and its lines' `n` count from
+    /// `offset`. The whole of it is the task's own view, a `?window=` at a
+    /// time. False for an unselected task.
+    pub cut: bool,
+    /// Where this view's read of the task's log began, in characters, and
+    /// the whole log's length, as the task view's `offset` and `size`.
+    /// Absent for an unselected task, and for the end of a log the log store
+    /// keeps, whose earlier segments are not read to count them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<usize>,
     /// When the task started and finished (RFC3339, as stored). Most output
     /// carries no time of its own, so these bound every line the task printed:
     /// a line is known to have been emitted inside this window, and the window
@@ -213,6 +237,9 @@ pub struct RunLogs {
     pub matched: usize,
     /// True when the line cap dropped lines that matched.
     pub truncated: bool,
+    /// True when any selected task's log was read from past its start
+    /// ([`RunLogTask::cut`]): this view has the end of it, not all of it.
+    pub cut: bool,
     /// True once every selected task is terminal: this view is final.
     pub eof: bool,
     /// Whether any filter grammar was in effect (an unfiltered view still caps).
@@ -291,16 +318,38 @@ struct TaskLogRow {
     scheduled_at: Option<String>,
     finished_at: Option<String>,
     output: Option<String>,
-    /// The attempt the row's log is of, which writing of it, and the row's
-    /// own `log`: what a log kept in the log store is found by and ends with.
+    /// The attempt the row's log is of, which writing of it, and the state
+    /// of the row's own `log` ([`dagron_core::models::SQL_LOG_STATE`]): what
+    /// a log kept in the log store is found by and ends with
+    /// ([`TaskLogRow::row_log`]).
     fence: i64,
     gen: i64,
-    row_log: Option<String>,
+    log_state: i64,
     /// How many closed segments the attempt has, read with the row.
     segments: i64,
+    /// The run view's: the whole length, in characters, of the log `output`
+    /// is the end of ([`run_tasks_sql`]).
+    #[sqlx(default)]
+    size: Option<i64>,
+    /// The run view's: the task is in the request's scope, and its log was
+    /// read ([`run_tasks_sql`]).
+    #[sqlx(default)]
+    sel: i64,
     /// `output` is the log as the log store keeps it, put together.
     #[sqlx(skip)]
     kept: bool,
+    /// The run view's: `output` is the end of a kept log longer than the
+    /// view reads, not all of it.
+    #[sqlx(skip)]
+    kept_cut: bool,
+}
+
+impl TaskLogRow {
+    /// The row's own `log` (or, read by the run view, its end): none, empty,
+    /// or the log `output` holds, read once for both.
+    fn row_log(&self) -> Option<&str> {
+        dagron_core::models::row_log_of(self.log_state, self.output.as_deref())
+    }
 }
 
 /// Each of `rows`' `output` replaced by its log as the log store keeps it,
@@ -308,10 +357,14 @@ struct TaskLogRow {
 /// A row whose log is not kept there keeps what it read. Only the rows
 /// `wanted` are put together: the others are not the request's. `false`
 /// where a log moved on while it was read: the rows are to be read again.
+/// With `tail`, only each log's end is read, as
+/// [`dagron_artifact::log_segments::kept_tails`] reads it, and `kept_cut`
+/// says where it was cut.
 async fn with_kept_logs(
     state: &AppState,
     rows: &mut [TaskLogRow],
     wanted: impl Fn(&TaskLogRow) -> bool,
+    tail: Option<usize>,
 ) -> Result<bool, (StatusCode, String)> {
     let Some(store) = &state.log_store else {
         return Ok(true);
@@ -325,11 +378,21 @@ async fn with_kept_logs(
             task_id: &r.task_id,
             fence: r.fence,
             gen: r.gen,
-            log: r.row_log.as_deref(),
+            log: r.row_log(),
             segments: r.segments,
         })
         .collect();
-    let mut kept = match dagron_artifact::log_segments::kept_logs(store, &tasks).await {
+    let kept = match tail {
+        None => dagron_artifact::log_segments::kept_logs(store, &tasks)
+            .await
+            .map(|kept| {
+                kept.into_iter()
+                    .map(|(id, text)| (id, (text, false)))
+                    .collect()
+            }),
+        Some(n) => dagron_artifact::log_segments::kept_tails(store, &tasks, n).await,
+    };
+    let mut kept: std::collections::HashMap<String, (String, bool)> = match kept {
         Ok(kept) => kept,
         Err(e) if dagron_artifact::log_segments::is_moved(&e) => return Ok(false),
         Err(e) => {
@@ -343,9 +406,10 @@ async fn with_kept_logs(
         }
     };
     for row in rows.iter_mut() {
-        if let Some(text) = kept.remove(&row.task_id) {
+        if let Some((text, cut)) = kept.remove(&row.task_id) {
             row.output = Some(text);
             row.kept = true;
+            row.kept_cut = cut;
         }
     }
     Ok(true)
@@ -428,16 +492,101 @@ struct TaskAttemptRow {
 /// Task rows for one run, in execution order. `scheduled_at` is NULL for a task
 /// that never started, which must sort *after* the ones that did — otherwise a
 /// run's log view opens on the tasks that produced no output.
-const RUN_TASKS_SQL: &str = "SELECT task_id, name, status, attempt, earlier_attempts, scheduled_at, finished_at,
-            output, fence, gen, row_log,
-            (SELECT COUNT(*) FROM log_segments s WHERE s.task_id = t.task_id AND s.fence = t.fence) AS segments
-     FROM (SELECT id AS task_id, name, status, attempt_base + attempt AS attempt,
-                  attempt_base + CASE WHEN attempt > 1 THEN attempt - 1 ELSE 0 END AS earlier_attempts,
-                  scheduled_at, finished_at, COALESCE(NULLIF(log, ''), output) AS output,
-                  (CASE WHEN log IS NULL THEN version ELSE COALESCE(log_fence, version) END) AS fence,
-                  COALESCE(log_gen, 0) AS gen, log AS row_log
-           FROM task_runs WHERE run_id = $1) t
-     ORDER BY scheduled_at IS NULL, scheduled_at, name";
+///
+/// Of the tasks the request selects (`task=`, `status=`, as
+/// [`Scope::selects`] reads them, matched in the query: `sel`), and of no
+/// other, the log (`output` here: its `log`, else its `output`) is cut to
+/// its last [`dagron_core::models::RUN_LOG_TAIL_CHARS`] characters, and one
+/// more, in the query ([`dagron_core::models::sql_log_tail`]), with its whole
+/// length as `size`: the database sends no more than the end of a log,
+/// however long, and nothing of an unselected task's. One end is read a row:
+/// the row's own `log`, which the log store's read ends with, is that end
+/// where it is the log shown, as `log_state` says
+/// ([`dagron_core::models::SQL_LOG_STATE`]). Each log is counted once, in a
+/// subquery fenced from the outer one ([`crate::db::FENCE`]).
+///
+/// Returns the statement and the lists to bind, in order, after the run id.
+fn run_tasks_sql(scope: &Scope) -> (String, Vec<Vec<String>>) {
+    use crate::db::{ascii_lower, in_list};
+    let mut lists: Vec<Vec<String>> = Vec::new();
+    let mut param = |list: Vec<String>| {
+        lists.push(list);
+        format!("${}", lists.len() + 1)
+    };
+    let lowered = |items: &[String]| items.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let by_task = if scope.tasks.is_empty() {
+        "1 = 1".to_string()
+    } else {
+        let ids = param(scope.tasks.clone());
+        let names = param(lowered(&scope.tasks));
+        format!("(id {} OR {} {})", in_list(&ids), ascii_lower("name"), in_list(&names))
+    };
+    let by_status = if scope.statuses.is_empty() {
+        "1 = 1".to_string()
+    } else {
+        let statuses = param(lowered(&scope.statuses));
+        format!("{} {}", ascii_lower("status"), in_list(&statuses))
+    };
+    let sel = format!("{by_task} AND {by_status}");
+    let body = "COALESCE(NULLIF(log, ''), output)";
+    let n = dagron_core::models::RUN_LOG_TAIL_CHARS;
+    let output = dagron_core::models::sql_log_tail("body", "len", n);
+    let log_state = dagron_core::models::SQL_LOG_STATE;
+    let fence = crate::db::FENCE;
+    let sql = format!(
+        "SELECT task_id, name, status, attempt, earlier_attempts, scheduled_at, finished_at,
+                {output} AS output, len AS size, fence, gen, log_state, sel,
+                CASE WHEN sel = 1 THEN
+                  (SELECT COUNT(*) FROM log_segments s WHERE s.task_id = t.task_id AND s.fence = t.fence)
+                ELSE 0 END AS segments
+         FROM (SELECT id AS task_id, name, status, attempt_base + attempt AS attempt,
+                      attempt_base + CASE WHEN attempt > 1 THEN attempt - 1 ELSE 0 END AS earlier_attempts,
+                      scheduled_at, finished_at,
+                      CASE WHEN {sel} THEN {body} END AS body,
+                      CASE WHEN {sel} THEN CAST(length({body}) AS BIGINT) END AS len,
+                      CAST(CASE WHEN {sel} THEN 1 ELSE 0 END AS BIGINT) AS sel,
+                      (CASE WHEN log IS NULL THEN version ELSE COALESCE(log_fence, version) END) AS fence,
+                      COALESCE(log_gen, 0) AS gen, {log_state} AS log_state
+               FROM task_runs WHERE run_id = $1{fence}) t
+         ORDER BY scheduled_at IS NULL, scheduled_at, name"
+    );
+    (sql, lists)
+}
+
+/// The task rows of the run `id` as the run view reads them
+/// ([`run_tasks_sql`]): the end of the log of each task `scope` selects, put
+/// together from the log store where it keeps it; read again where a log
+/// moved on while it was read (a segment closed twice, or the attempt begun
+/// again, between the count and the read).
+async fn read_run_rows(
+    state: &AppState,
+    id: &str,
+    scope: &Scope,
+) -> Result<Vec<TaskLogRow>, (StatusCode, String)> {
+    let (sql, lists) = run_tasks_sql(scope);
+    let mut reads = 0;
+    loop {
+        let mut query = sqlx::query_as::<_, TaskLogRow>(&sql).bind(id);
+        for list in &lists {
+            query = query.bind(crate::db::list(list));
+        }
+        let mut rows = query.fetch_all(&state.read_pool).await.map_err(internal)?;
+        if with_kept_logs(
+            state,
+            &mut rows,
+            |r| r.sel != 0,
+            Some(dagron_core::models::RUN_LOG_TAIL_CHARS),
+        )
+        .await?
+        {
+            return Ok(rows);
+        }
+        reads += 1;
+        if reads >= dagron_artifact::log_segments::READS {
+            return Err(moved_on());
+        }
+    }
+}
 
 // ── handlers ─────────────────────────────────────────────────────────────────
 
@@ -454,27 +603,7 @@ pub async fn get_run_logs(
 ) -> Result<Json<RunLogs>, (StatusCode, String)> {
     let (filter, scope, filtered) = parse_request(raw)?;
 
-    // Read again where a log moved on while it was read (a segment closed
-    // twice, or the attempt begun again, between the count and the read).
-    let mut reads = 0;
-    let rows = loop {
-        let mut rows = sqlx::query_as::<_, TaskLogRow>(RUN_TASKS_SQL)
-            .bind(&id)
-            .fetch_all(&state.read_pool)
-            .await
-            .map_err(internal)?;
-        if with_kept_logs(&state, &mut rows, |r| {
-            scope.selects(&r.task_id, &r.name, &r.status)
-        })
-        .await?
-        {
-            break rows;
-        }
-        reads += 1;
-        if reads >= dagron_artifact::log_segments::READS {
-            return Err(moved_on());
-        }
-    };
+    let mut rows = read_run_rows(&state, &id, &scope).await?;
 
     // A run id that matches no task rows is either unknown or has no tasks yet.
     // Distinguish the two so a mistyped id doesn't look like a quiet run.
@@ -497,9 +626,18 @@ pub async fn get_run_logs(
     let mut tasks = Vec::with_capacity(rows.len());
     let mut lines: Vec<RunLogLine> = Vec::new();
     let (mut total, mut matched, mut truncated, mut eof) = (0usize, 0usize, false, true);
+    let mut cut = false;
 
-    for row in &rows {
-        let selected = scope.selects(&row.task_id, &row.name, &row.status);
+    for row in &mut rows {
+        // Selected as the query matched the scope, which read the logs of
+        // those it matched alone; it matches as `Scope::selects` does.
+        let selected = row.sel != 0;
+        debug_assert_eq!(
+            selected,
+            scope.selects(&row.task_id, &row.name, &row.status),
+            "{}",
+            row.name
+        );
         if !selected {
             tasks.push(RunLogTask {
                 id: row.task_id.clone(),
@@ -509,6 +647,9 @@ pub async fn get_run_logs(
                 selected: false,
                 total: 0,
                 matched: 0,
+                cut: false,
+                offset: None,
+                size: None,
                 // Reported even for an unselected task: the picker shows when
                 // each task ran, which is half of choosing one.
                 started_at: row.scheduled_at.clone(),
@@ -519,13 +660,19 @@ pub async fn get_run_logs(
         if !is_terminal(&row.status) {
             eof = false;
         }
-        // NOTE: only the *returned* lines are capped. `RUN_TASKS_SQL` has already
-        // pulled this task's entire `output` into memory and the filter scans all
-        // of it, so a 500MB task costs 500MB per request — and the run page polls
-        // this. Bounding the read itself (scope pushed into the WHERE clause,
-        // SQL-side slicing, per-task streaming) is tracked as known follow-up
-        // work.
-        let res = filter.apply(row.output.as_deref().unwrap_or_default());
+        // The end of the task's log, as `run_tasks_sql` cut it (or the log
+        // store's end of it), starting on a line: a task's log is never read
+        // whole into memory here, however long it is.
+        let n = dagron_core::models::RUN_LOG_TAIL_CHARS;
+        let read = row.output.take().unwrap_or_default();
+        let log = if row.kept {
+            dagron_core::models::LogTail::from_end(read, row.kept_cut, None)
+        } else {
+            let size = row.size.and_then(|s| usize::try_from(s).ok()).unwrap_or(0);
+            dagron_core::models::LogTail::from_end(read, size > n, Some(size))
+        };
+        cut |= log.cut;
+        let res = filter.apply(&log.text);
         total += res.total;
         matched += res.matched;
         truncated |= res.truncated;
@@ -537,14 +684,22 @@ pub async fn get_run_logs(
             selected: true,
             total: res.total,
             matched: res.matched,
+            cut: log.cut,
+            offset: log.offset,
+            size: log.size,
             started_at: row.scheduled_at.clone(),
             finished_at: row.finished_at.clone(),
         });
-        lines.extend(res.lines.into_iter().map(|l| RunLogLine {
+        let ats = log.offset.map(|from| {
+            let ns: Vec<usize> = res.lines.iter().map(|l| l.n).collect();
+            dagron_core::models::line_starts(&log.text, from, &ns)
+        });
+        lines.extend(res.lines.into_iter().enumerate().map(|(i, l)| RunLogLine {
             task_id: row.task_id.clone(),
             task: row.name.clone(),
             attempt: row.attempt,
             n: l.n,
+            at: ats.as_ref().map(|a| a[i]),
             level: l.level.as_str(),
             ts: l.ts,
             text: l.text,
@@ -570,6 +725,7 @@ pub async fn get_run_logs(
         total,
         matched,
         truncated,
+        cut,
         eof,
         filtered,
         limit,
@@ -596,57 +752,39 @@ pub async fn get_task_logs(
 ) -> Result<Json<TaskLogs>, (StatusCode, String)> {
     let (filter, scope, filtered) = parse_request(raw)?;
 
-    let mut reads = 0;
-    let row = loop {
-        let row = sqlx::query_as::<_, TaskLogRow>(
-            "SELECT task_id, name, status, attempt, earlier_attempts, scheduled_at, finished_at, output, fence, gen, row_log,
-                    (SELECT COUNT(*) FROM log_segments s WHERE s.task_id = t.task_id AND s.fence = t.fence) AS segments
-             FROM (SELECT id AS task_id, name, status, attempt_base + attempt AS attempt,
-                          attempt_base + CASE WHEN attempt > 1 THEN attempt - 1 ELSE 0 END AS earlier_attempts,
-                          scheduled_at, finished_at, COALESCE(NULLIF(log, ''), output) AS output,
-                          (CASE WHEN log IS NULL THEN version ELSE COALESCE(log_fence, version) END) AS fence,
-                          COALESCE(log_gen, 0) AS gen, log AS row_log
-                   FROM task_runs WHERE id = $1 AND run_id = $2) t",
-        )
-        .bind(&tid)
-        .bind(&id)
-        .fetch_optional(&state.read_pool)
-        .await
-        .map_err(internal)?
-        .ok_or((StatusCode::NOT_FOUND, "task not found in this run".to_string()))?;
-        let mut one = [row];
-        if with_kept_logs(&state, &mut one, |_| true).await? {
-            let [row] = one;
-            break row;
-        }
-        reads += 1;
-        if reads >= dagron_artifact::log_segments::READS {
-            return Err(moved_on());
-        }
+    // With `?offset=` or `?window=`, the window is cut in the query where
+    // the row holds the log; a log the log store keeps, or no window, is read
+    // whole and cut here.
+    let in_query = if scope.offset.is_some() || scope.window.is_some() {
+        window_in_query(&state, &id, &tid, scope.offset, scope.window).await?
+    } else {
+        None
     };
-
-    // A task that is not over and has no log of its own yet shows its last
-    // attempt's `output`, which is not its log: a stream goes on from its
-    // start.
-    let unlogged = !row.kept
-        && row.row_log.as_deref().unwrap_or_default().is_empty()
-        && !is_terminal(&row.status);
-    let full = row.output.unwrap_or_default();
-    // No window asked for: the whole log, moved rather than copied.
-    let (slice, offset, next_offset, size, end_byte) =
-        if scope.offset.is_none() && scope.window.is_none() {
-            let (chars, bytes) = (full.chars().count(), full.len());
-            (full, 0, chars, chars, bytes)
-        } else {
-            window(&full, scope.offset, scope.window)
-        };
+    let read = match in_query {
+        Some(read) => read,
+        None => read_whole(&state, &id, &tid, scope.offset, scope.window).await?,
+    };
+    let TaskLogRead {
+        task_id,
+        name,
+        status,
+        attempt,
+        earlier_attempts,
+        scheduled_at,
+        finished_at,
+        fence,
+        gen,
+        unlogged,
+        slice,
+        offset,
+        next_offset,
+        size,
+        end_byte,
+    } = read;
     // Over once the task is, and the window reached the end of what it wrote.
-    let eof = is_terminal(&row.status) && next_offset >= size;
+    let eof = is_terminal(&status) && next_offset >= size;
     let cursor = format!(
-        "{}:{}:{}:{}",
-        row.task_id,
-        row.fence,
-        row.gen,
+        "{task_id}:{fence}:{gen}:{}",
         if unlogged { 0 } else { end_byte }
     );
 
@@ -667,17 +805,26 @@ pub async fn get_task_logs(
     } else {
         // No filter asked for: return the slice untouched, byte for byte.
         let total = slice.lines().count();
-        (slice, None, FilterResult { lines: Vec::new(), total, matched: total, truncated: false })
+        (
+            slice,
+            None,
+            FilterResult {
+                lines: Vec::new(),
+                total,
+                matched: total,
+                truncated: false,
+            },
+        )
     };
 
     Ok(Json(TaskLogs {
-        task_id: row.task_id,
-        name: row.name,
-        status: row.status,
-        attempt: row.attempt,
-        earlier_attempts: row.earlier_attempts,
-        started_at: row.scheduled_at,
-        finished_at: row.finished_at,
+        task_id,
+        name,
+        status,
+        attempt,
+        earlier_attempts,
+        started_at: scheduled_at,
+        finished_at,
         output: Some(output),
         offset,
         next_offset,
@@ -690,6 +837,242 @@ pub async fn get_task_logs(
         truncated: res.truncated,
         filtered,
     }))
+}
+
+/// What the task view read of a task's log: the task, and the part of its
+/// log it returns, as [`window`] gives it.
+struct TaskLogRead {
+    task_id: String,
+    name: String,
+    status: String,
+    attempt: i64,
+    earlier_attempts: i64,
+    scheduled_at: Option<String>,
+    finished_at: Option<String>,
+    fence: i64,
+    gen: i64,
+    /// Not over, and no log of its own yet: a stream goes on from its start.
+    unlogged: bool,
+    slice: String,
+    offset: usize,
+    next_offset: usize,
+    size: usize,
+    end_byte: usize,
+}
+
+/// The task's whole log (as the log store keeps it, where it does), cut
+/// here to the part `offset`/`limit` ask for ([`window`]).
+async fn read_whole(
+    state: &AppState,
+    id: &str,
+    tid: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<TaskLogRead, (StatusCode, String)> {
+    let mut reads = 0;
+    let row = loop {
+        // The log is read once: the row's own `log` is `output` where it
+        // is the log shown (`log_state`, [`TaskLogRow::row_log`]).
+        let row = sqlx::query_as::<_, TaskLogRow>(&format!(
+            "SELECT task_id, name, status, attempt, earlier_attempts, scheduled_at, finished_at, output, fence, gen, log_state,
+                    (SELECT COUNT(*) FROM log_segments s WHERE s.task_id = t.task_id AND s.fence = t.fence) AS segments
+             FROM (SELECT id AS task_id, name, status, attempt_base + attempt AS attempt,
+                          attempt_base + CASE WHEN attempt > 1 THEN attempt - 1 ELSE 0 END AS earlier_attempts,
+                          scheduled_at, finished_at, COALESCE(NULLIF(log, ''), output) AS output,
+                          (CASE WHEN log IS NULL THEN version ELSE COALESCE(log_fence, version) END) AS fence,
+                          COALESCE(log_gen, 0) AS gen, {} AS log_state
+                   FROM task_runs WHERE id = $1 AND run_id = $2) t",
+            dagron_core::models::SQL_LOG_STATE
+        ))
+        .bind(tid)
+        .bind(id)
+        .fetch_optional(&state.read_pool)
+        .await
+        .map_err(internal)?
+        .ok_or((StatusCode::NOT_FOUND, "task not found in this run".to_string()))?;
+        let mut one = [row];
+        if with_kept_logs(state, &mut one, |_| true, None).await? {
+            let [row] = one;
+            break row;
+        }
+        reads += 1;
+        if reads >= dagron_artifact::log_segments::READS {
+            return Err(moved_on());
+        }
+    };
+
+    // A task that is not over and has no log of its own yet shows its last
+    // attempt's `output`, which is not its log: a stream goes on from its
+    // start.
+    let unlogged = !row.kept && row.log_state < 2 && !is_terminal(&row.status);
+    let full = row.output.unwrap_or_default();
+    // No window asked for: the whole log, moved rather than copied.
+    let (slice, offset, next_offset, size, end_byte) = if offset.is_none() && limit.is_none() {
+        let (chars, bytes) = (full.chars().count(), full.len());
+        (full, 0, chars, chars, bytes)
+    } else {
+        window(&full, offset, limit)
+    };
+    Ok(TaskLogRead {
+        task_id: row.task_id,
+        name: row.name,
+        status: row.status,
+        attempt: row.attempt,
+        earlier_attempts: row.earlier_attempts,
+        scheduled_at: row.scheduled_at,
+        finished_at: row.finished_at,
+        fence: row.fence,
+        gen: row.gen,
+        unlogged,
+        slice,
+        offset,
+        next_offset,
+        size,
+        end_byte,
+    })
+}
+
+/// A task row as [`window_in_query`] reads it: the window of its log the
+/// query cut, the whole log's length in characters, and the bytes before
+/// the window's start.
+#[derive(Debug, sqlx::FromRow)]
+struct TaskWindowRow {
+    task_id: String,
+    name: String,
+    status: String,
+    attempt: i64,
+    earlier_attempts: i64,
+    scheduled_at: Option<String>,
+    finished_at: Option<String>,
+    slice: Option<String>,
+    size: Option<i64>,
+    prefix_bytes: Option<i64>,
+    fence: i64,
+    gen: i64,
+    log_empty: i64,
+    segments: i64,
+}
+
+/// The task view's window (`?offset=`, `?window=`) cut in the query, so the
+/// database sends no more of the log than the window: `substr` from the
+/// offset for at most the window (characters, on PostgreSQL and SQLite
+/// alike), with the log's length and the bytes of what is before the window
+/// ([`crate::db::octet_length`]), which the cursor's byte needs. `None`
+/// where the log store may keep the log (a segment closed, or a store that
+/// keeps the open part in a file): it is read whole, as before
+/// ([`read_whole`]), and the window is not cut first: a store that keeps
+/// the open part in a file is known before the query, and a closed segment
+/// is counted in it, the window cut only where there is none.
+async fn window_in_query(
+    state: &AppState,
+    id: &str,
+    tid: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<Option<TaskLogRead>, (StatusCode, String)> {
+    let start = offset.unwrap_or(0);
+    // Bound to what `substr` takes, its end included.
+    let cap = |n: usize| {
+        i64::try_from(n)
+            .unwrap_or(i64::MAX)
+            .min(i64::from(i32::MAX) / 2)
+    };
+    let from = cap(start) + 1;
+    let count = limit.map_or(i64::from(i32::MAX) / 2, cap);
+    // As `kept_logs` reads it, a log store keeps the log unless nothing is
+    // closed and the open part is the row. A store that keeps the open part
+    // in a file keeps every log: read it whole, and nothing here. One that
+    // keeps it in the row keeps the log once a segment is closed, which the
+    // statement counts: the window is cut only where none is (`kept` 0), so
+    // a log the store keeps is not cut here for nothing.
+    let kept = match &state.log_store {
+        Some(store) if !store.open_in_row() => return Ok(None),
+        Some(_) => 1i64,
+        None => 0,
+    };
+    let row = sqlx::query_as::<_, TaskWindowRow>(&format!(
+        "SELECT task_id, name, status, attempt, earlier_attempts, scheduled_at, finished_at,
+                CASE WHEN $6 = 0 OR segments = 0
+                     THEN substr(body, CAST($3 AS INTEGER), CAST($4 AS INTEGER)) END AS slice,
+                CASE WHEN $6 = 0 OR segments = 0 THEN CAST(length(body) AS BIGINT) END AS size,
+                CASE WHEN $6 = 0 OR segments = 0
+                     THEN CAST({} AS BIGINT) END AS prefix_bytes,
+                fence, gen, log_empty, segments
+         FROM (SELECT id AS task_id, name, status, attempt_base + attempt AS attempt,
+                      attempt_base + CASE WHEN attempt > 1 THEN attempt - 1 ELSE 0 END AS earlier_attempts,
+                      scheduled_at, finished_at, COALESCE(NULLIF(log, ''), output) AS body,
+                      (CASE WHEN log IS NULL THEN version ELSE COALESCE(log_fence, version) END) AS fence,
+                      COALESCE(log_gen, 0) AS gen,
+                      CAST(CASE WHEN log IS NULL OR log = '' THEN 1 ELSE 0 END AS BIGINT) AS log_empty,
+                      (SELECT COUNT(*) FROM log_segments s
+                        WHERE s.task_id = task_runs.id
+                          AND s.fence = (CASE WHEN task_runs.log IS NULL THEN task_runs.version
+                                         ELSE COALESCE(task_runs.log_fence, task_runs.version) END)) AS segments
+               FROM task_runs WHERE id = $1 AND run_id = $2{}) t",
+        crate::db::octet_length("substr(body, 1, CAST($5 AS INTEGER))"),
+        crate::db::FENCE,
+    ))
+    .bind(tid)
+    .bind(id)
+    .bind(from)
+    .bind(count)
+    .bind(cap(start))
+    .bind(kept)
+    .fetch_optional(&state.read_pool)
+    .await
+    .map_err(internal)?
+    .ok_or((StatusCode::NOT_FOUND, "task not found in this run".to_string()))?;
+    if kept != 0 && row.segments > 0 {
+        return Ok(None);
+    }
+    let size = row.size.and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+    let prefix = row
+        .prefix_bytes
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0);
+    let (slice, offset, next_offset, size, end_byte) =
+        window_of_slice(row.slice.unwrap_or_default(), start, limit, size, prefix);
+    Ok(Some(TaskLogRead {
+        unlogged: row.log_empty != 0 && !is_terminal(&row.status),
+        task_id: row.task_id,
+        name: row.name,
+        status: row.status,
+        attempt: row.attempt,
+        earlier_attempts: row.earlier_attempts,
+        scheduled_at: row.scheduled_at,
+        finished_at: row.finished_at,
+        fence: row.fence,
+        gen: row.gen,
+        slice,
+        offset,
+        next_offset,
+        size,
+        end_byte,
+    }))
+}
+
+/// [`window`]'s answer from what the query cut: `slice`, the log's
+/// characters from `start` for at most `limit` (to the end when absent), of
+/// a log `size` characters long with `prefix_bytes` bytes before `start`. A
+/// window short of the end stops after its last whole line where it holds
+/// one, as [`window`]'s does.
+fn window_of_slice(
+    mut slice: String,
+    start: usize,
+    limit: Option<usize>,
+    size: usize,
+    prefix_bytes: usize,
+) -> (String, usize, usize, usize, usize) {
+    let short = limit.is_some_and(|n| start.saturating_add(n) < size);
+    if short {
+        if let Some(at) = slice.rfind('\n') {
+            slice.truncate(at + 1);
+        }
+    }
+    let start = start.min(size);
+    let end = start + slice.chars().count();
+    let end_byte = prefix_bytes + slice.len();
+    (slice, start, end, size, end_byte)
 }
 
 /// The part of `full` a task view returns: from `offset` (in characters, the
@@ -918,6 +1301,245 @@ fn internal(err: sqlx::Error) -> (StatusCode, String) {
     (StatusCode::INTERNAL_SERVER_ERROR, "database error".to_string())
 }
 
+/// R8: the task view's window, cut in the query, answers exactly as the
+/// window cut from the whole log did: the same text, offsets, size, end and
+/// cursor, a filter applied within it; for windows that end inside a line and
+/// inside a multi-byte run, and past the end. Over the task `task` of the run
+/// `run` of the datastore `state` serves, whose log this writes. Run on
+/// SQLite (`one_node_tests`) and on PostgreSQL (`ops` tests).
+#[cfg(test)]
+pub(crate) async fn check_the_task_window_is_cut_in_the_query(
+    state: &AppState,
+    run: &str,
+    task: &str,
+) {
+    let log: String = (0..40)
+        .map(|i| match i % 4 {
+            0 => format!("plain line {i}\n"),
+            1 => format!("ünïcödé — {i} ✓✓\n"),
+            2 => format!("ERROR at {i}: 日本語のログ\n"),
+            _ => "x".repeat(i * 3) + "\n",
+        })
+        .collect::<String>()
+        + "no line end at the end é";
+    let size = log.chars().count();
+    let viewer = || {
+        AuthUser(crate::auth::SessionClaims {
+            sub: "u1".to_string(),
+            email: "u1@example.com".to_string(),
+            name: "U1".to_string(),
+            groups: vec![],
+            exp: 0,
+        })
+    };
+    let view = |q: String| {
+        let (state, run, task) = (state.clone(), run.to_string(), task.to_string());
+        async move {
+            get_task_logs(viewer(), State(state), Path((run, task)), RawQuery(Some(q)))
+                .await
+                .unwrap()
+                .0
+        }
+    };
+    for status in ["running", "succeeded"] {
+        sqlx::query("UPDATE task_runs SET status = $1, log = $2 WHERE id = $3")
+            .bind(status)
+            .bind(&log)
+            .bind(task)
+            .execute(&state.write_pool)
+            .await
+            .unwrap();
+        let mut asks: Vec<(Option<usize>, Option<usize>)> = vec![
+            (Some(0), None),
+            (Some(size), None),
+            (Some(size + 50), Some(10)),
+            (None, Some(1)),
+            (None, Some(size)),
+            (None, Some(size - 1)),
+        ];
+        for offset in [0, 1, 13, 14, 15, 40, 41, 200, size - 30, size - 1] {
+            for size_asked in [None, Some(1), Some(5), Some(17), Some(64), Some(500)] {
+                asks.push((Some(offset), size_asked));
+            }
+        }
+        for (offset, chars) in asks {
+            let mut q = Vec::new();
+            if let Some(o) = offset {
+                q.push(format!("offset={o}"));
+            }
+            if let Some(w) = chars {
+                q.push(format!("window={w}"));
+            }
+            let got = view(q.join("&")).await;
+            let (text, start, end, whole, end_byte) = window(&log, offset, chars);
+            let at = format!("{status} offset={offset:?} window={chars:?}");
+            assert_eq!(got.output.as_deref(), Some(text.as_str()), "{at}");
+            assert_eq!(
+                (got.offset, got.next_offset, got.size),
+                (start, end, whole),
+                "{at}"
+            );
+            assert_eq!(got.size, size, "{at}");
+            assert_eq!(got.eof, status == "succeeded" && end >= whole, "{at}");
+            assert!(
+                got.cursor.ends_with(&format!(":{end_byte}")),
+                "{at}: {}",
+                got.cursor
+            );
+            assert_eq!(got.total, text.lines().count(), "{at}");
+            // A filter, within the window.
+            q.push("level=error".to_string());
+            let errs = view(q.join("&")).await;
+            let res = LogFilter::from_pairs(&logfilter::parse_pairs("level=error"))
+                .unwrap()
+                .apply(&text);
+            assert_eq!((errs.matched, errs.total), (res.matched, res.total), "{at}");
+            assert_eq!(errs.next_offset, end, "{at}");
+        }
+        // Read a window at a time, it is the whole log.
+        let mut read = String::new();
+        let mut at = 0;
+        loop {
+            let w = view(format!("offset={at}&window=23")).await;
+            read.push_str(w.output.as_deref().unwrap());
+            at = w.next_offset;
+            if at >= w.size {
+                break;
+            }
+        }
+        assert_eq!(read, log);
+    }
+    // The whole log with no window, as by contract.
+    let whole = view(String::new()).await;
+    assert_eq!(whole.output.as_deref(), Some(log.as_str()));
+    assert!(whole.cursor.ends_with(&format!(":{}", log.len())));
+}
+
+/// R8: the run-wide view reads the end of a long log, cut in the query, and
+/// says so; a short one whole. Over the run `run` of the datastore `state`
+/// serves, whose tasks `big` and `small` (sorted in that order by name) this
+/// writes the logs of. Run on SQLite (`one_node_tests`) and on PostgreSQL
+/// (`ops` tests, with `TEST_DATABASE_URL`).
+#[cfg(test)]
+pub(crate) async fn check_the_run_view_reads_each_log_s_end(
+    state: &AppState,
+    run: &str,
+    big: &str,
+    small: &str,
+) {
+    use dagron_core::models::RUN_LOG_TAIL_CHARS as N;
+    // 13 characters a line, 14 bytes: a byte count would be off.
+    let line = |i: usize| format!("lïne {i:07}");
+    let lines = N / 13 + 9000;
+    let log: String = (0..lines).map(|i| line(i) + "\n").collect();
+    let size = log.chars().count();
+    assert!(size > N);
+    sqlx::query("UPDATE task_runs SET status = 'succeeded', log = $1 WHERE id = $2")
+        .bind(&log)
+        .bind(big)
+        .execute(&state.write_pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE task_runs SET status = 'succeeded', log = NULL, output = $1 WHERE id = $2")
+        .bind("ok\n")
+        .bind(small)
+        .execute(&state.write_pool)
+        .await
+        .unwrap();
+    let viewer = || {
+        AuthUser(crate::auth::SessionClaims {
+            sub: "u1".to_string(),
+            email: "u1@example.com".to_string(),
+            name: "U1".to_string(),
+            groups: vec![],
+            exp: 0,
+        })
+    };
+    let view = |q: &str| {
+        let q = (!q.is_empty()).then(|| q.to_string());
+        let state = state.clone();
+        let run = run.to_string();
+        async move {
+            get_run_logs(viewer(), State(state), Path(run), RawQuery(q))
+                .await
+                .unwrap()
+                .0
+        }
+    };
+
+    let all = view("").await;
+    assert!(all.cut, "the view says it holds an end");
+    let t = |name: &str| all.tasks.iter().find(|t| t.name == name).unwrap();
+    let b = t("big");
+    let offset = b.offset.unwrap();
+    assert!(b.cut);
+    assert_eq!(b.size, Some(size), "the whole length, in characters");
+    // The end, no more than the tail, from a line's start.
+    assert!(offset > 0 && size - offset <= N, "{offset}");
+    assert_eq!(offset % 13, 0, "a line's start: {offset}");
+    assert_eq!(
+        size - offset,
+        N / 13 * 13,
+        "every whole line the tail holds"
+    );
+    assert_eq!(b.total, (size - offset) / 13, "its lines, from there");
+    let s = t("small");
+    assert_eq!(
+        (s.cut, s.offset, s.size, s.total),
+        (false, Some(0), Some(3), 1)
+    );
+    // Its lines are counted from where the read began.
+    assert_eq!(all.lines[0].text, line(offset / 13));
+    assert_eq!(all.lines[0].n, 1);
+    assert_eq!(all.lines.len(), all.limit, "the line cap holds as before");
+    assert!(all.truncated);
+    // The end of it, through the filter and the line cap.
+    let end = view("task=big&tail=true&limit=1").await;
+    assert_eq!(end.lines.len(), 1);
+    assert_eq!(end.lines[0].text, line(lines - 1));
+    assert_eq!(end.lines[0].n, b.total);
+    // `at` is where a line starts in the whole log, however far on the read
+    // began: its key, where `n` is not.
+    assert_eq!(all.lines[0].at, Some(offset));
+    assert_eq!(all.lines[1].at, Some(offset + 13));
+    assert_eq!(end.lines[0].at, Some((lines - 1) * 13));
+    let found = view(&format!("q={}", &line(lines - 2)[6..])).await;
+    assert_eq!((found.matched, found.lines.len()), (1, 1));
+    let before = view(&format!("q={}", &line(1)[6..])).await;
+    assert_eq!(before.matched, 0, "a line before the end is not read");
+    // A view of the short task alone holds all of it.
+    let short = view("task=small").await;
+    assert!(!short.cut);
+    assert_eq!(short.lines.len(), 1);
+    assert_eq!(short.lines[0].at, Some(0));
+
+    // An unselected task's log is not read: the query sends no end, and
+    // no length, of it. Matched by id, by name in any ASCII case, and by
+    // status, as `Scope::selects` matches.
+    for q in [
+        "task=small".to_string(),
+        "task=SMALL".to_string(),
+        format!("task={small}"),
+        "task=small,nope&status=SUCCEEDED".to_string(),
+    ] {
+        let scope = Scope::from_pairs(&logfilter::parse_pairs(&q)).unwrap();
+        let rows = read_run_rows(state, run, &scope).await.unwrap();
+        let row = |id: &str| rows.iter().find(|r| r.task_id == id).unwrap();
+        let (b, s) = (row(big), row(small));
+        assert_eq!((b.sel, &b.output, b.size), (0, &None, None), "{q}");
+        assert_eq!((s.sel, s.output.as_deref(), s.size), (1, Some("ok\n"), Some(3)), "{q}");
+    }
+    // A status no task has reads none.
+    let scope = Scope::from_pairs(&logfilter::parse_pairs("status=failed")).unwrap();
+    let rows = read_run_rows(state, run, &scope).await.unwrap();
+    assert!(rows.iter().all(|r| r.sel == 0 && r.output.is_none()));
+    let none = view("status=failed").await;
+    assert!(none.tasks.iter().all(|t| !t.selected) && none.lines.is_empty());
+    // Every task, unscoped: both read.
+    let rows = read_run_rows(state, run, &Scope::default()).await.unwrap();
+    assert!(rows.iter().all(|r| r.sel == 1 && r.output.is_some()));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -987,6 +1609,38 @@ mod tests {
         );
         let (_, _, filtering) = parse_request(Some("window=10".into())).unwrap();
         assert!(!filtering, "a window is not a filter");
+    }
+
+    /// What the query cuts, put through `window_of_slice`, answers as
+    /// `window` does on the whole log, for every start and size, on
+    /// characters.
+    #[test]
+    fn a_window_cut_in_the_query_answers_as_one_cut_here() {
+        let full = "héllo\nwörld — ü\n\nlast line ✓ no end";
+        let size = full.chars().count();
+        for start in 0..size + 3 {
+            for limit in [
+                None,
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(5),
+                Some(8),
+                Some(size),
+            ] {
+                let slice: String = full
+                    .chars()
+                    .skip(start)
+                    .take(limit.unwrap_or(usize::MAX))
+                    .collect();
+                let prefix: usize = full.chars().take(start).map(char::len_utf8).sum();
+                assert_eq!(
+                    window_of_slice(slice, start, limit, size, prefix),
+                    window(full, Some(start), limit),
+                    "start {start}, limit {limit:?}"
+                );
+            }
+        }
     }
 
     /// A window short of the end stops after its last whole line, so a filter

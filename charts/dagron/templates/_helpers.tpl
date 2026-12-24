@@ -22,12 +22,28 @@ Resolve an image reference against an optional `global.imageRegistry` — the
 one lever that relocates every image to a private mirror for an air-gapped
 install. When set, it REPLACES the registry host
 of an image that already carries one (ghcr.io/…, host:port/…) and is PREPENDED
-to a bare image (mancube/…, alpine:3.21). Unset ⇒ the image is used verbatim,
-so existing installs are unchanged. Per-image values still win when overridden.
-Usage: {{ include "dagron.image" (dict "image" $.Values.engine.image "root" $) }}
+to a bare image (mancube/…, alpine:3.21). Unset ⇒ the registry is left as
+given. Per-image values still win when overridden.
+With "tag" true, which only the call sites of images dagron publishes pass
+(the engine, dagron-api, dagron-ci, the operator, gitops), an image named with
+no tag (and no digest) takes `global.imageTag`, or else this chart's
+appVersion: a chart that vendors this one sets the one value for every such
+image (dagron.imageTagged). Any other image (postgres, a task image, a user's
+own) is used as given, tagged or not.
+Usage: {{ include "dagron.image" (dict "image" $.Values.engine.image "tag" true "root" $) }}
 */}}
+{{- define "dagron.imageTagged" -}}
+{{- $image := toString (default "" .image) -}}
+{{- if and .tag $image (not (contains "@" $image)) (not (contains ":" (splitList "/" $image | last))) -}}
+{{- $tag := "" -}}
+{{- with .root.Values.global -}}{{- $tag = toString (default "" .imageTag) -}}{{- end -}}
+{{- $image = printf "%s:%s" $image (default .root.Chart.AppVersion $tag) -}}
+{{- end -}}
+{{- $image -}}
+{{- end -}}
+
 {{- define "dagron.image" -}}
-{{- $image := .image -}}
+{{- $image := include "dagron.imageTagged" . -}}
 {{- $registry := "" -}}
 {{- with .root.Values.global -}}{{- $registry = default "" .imageRegistry -}}{{- end -}}
 {{- if $registry -}}
@@ -192,4 +208,66 @@ Env var / Secret key name for the environment-secrets key.
 */}}
 {{- define "dagron.envSecretKeyName" -}}
 {{ .Values.envSecrets.keyName | default "DAGRON_ENV_SECRET_KEY" }}
+{{- end -}}
+
+{{/*
+The licence (`global.licence`, values.yaml says what it is): the Secret
+that holds the token, the one named in `secretName` or, where the token is
+given in `token`, the chart's own (templates/licence-secret.yaml).
+*/}}
+{{- define "dagron.licence" -}}
+{{- $l := dict -}}
+{{- with .Values.global }}{{ with .licence }}{{ $l = . }}{{ end }}{{ end -}}
+{{- toYaml $l -}}
+{{- end -}}
+
+{{- define "dagron.licenceSecretName" -}}
+{{- $l := include "dagron.licence" . | fromYaml -}}
+{{- if $l.secretName -}}
+{{- $l.secretName -}}
+{{- else -}}
+{{- printf "%s-licence" .Release.Name | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+The licence's env, for a container that reads it, or nothing where no licence
+is given. A chart that vendors this one and gives the licence to a component
+of its own keeps a copy of this and dagron.licenceSecretName in its own
+helpers: change them together. One value for every component: what the
+control plane would refuse at start fails the render, and a licence variable also set in the
+component's own extraEnv fails it too, as two answers to one question.
+`required` is whether the component reads DAGRON_CLOUD_LICENSE_REQUIRED
+(dagron-api does, to report it; dagron-ci does not).
+Usage: {{ include "dagron.licenceEnv" (dict "root" $ "required" false "extraEnv" $ci.extraEnv "where" "ci.extraEnv") }}
+*/}}
+{{- define "dagron.licenceEnv" -}}
+{{- $l := include "dagron.licence" .root | fromYaml -}}
+{{- $where := .where -}}
+{{- if and $l.secretName $l.token -}}
+{{- fail "global.licence names a Secret (secretName) and gives a token (token): keep one" -}}
+{{- end -}}
+{{- if or $l.secretName $l.token -}}
+{{- if not $l.publicKey -}}
+{{- fail "global.licence: a licence is given and no publicKey: every component that reads it checks it against that key, and the control plane does not start without it" -}}
+{{- end -}}
+{{- range .extraEnv -}}
+{{- if has (toString .name) (list "DAGRON_CLOUD_LICENSE" "DAGRON_CLOUD_LICENSE_FILE" "DAGRON_CLOUD_LICENSE_PUBLIC_KEY" "DAGRON_CLOUD_LICENSE_REQUIRED") -}}
+{{- fail (printf "%s sets %s, and global.licence gives the licence too: keep one" $where .name) -}}
+{{- end -}}
+{{- end }}
+- name: DAGRON_CLOUD_LICENSE
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "dagron.licenceSecretName" .root | quote }}
+      key: {{ if $l.secretName }}{{ $l.key | default "token" | quote }}{{ else }}"token"{{ end }}
+- name: DAGRON_CLOUD_LICENSE_PUBLIC_KEY
+  value: {{ $l.publicKey | quote }}
+{{- if and .required $l.required }}
+- name: DAGRON_CLOUD_LICENSE_REQUIRED
+  value: "1"
+{{- end }}
+{{- else if $l.required -}}
+{{- fail "global.licence.required is set and no licence is given: name its Secret in global.licence.secretName, or give the token in global.licence.token" -}}
+{{- end -}}
 {{- end -}}

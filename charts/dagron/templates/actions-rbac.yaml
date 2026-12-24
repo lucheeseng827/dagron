@@ -1,0 +1,500 @@
+{{- /*
+Action workflows' identities (`actions:` in values.yaml): a ServiceAccount per
+class, with the verbs of files/action-rbac.yaml and no other. The rules are
+copied from that file, which crates/dagron-step-kube's tests hold to the calls
+the step makes.
+*/}}
+{{- /* Each admission policy and its binding is rendered twice, as the same
+spec under two names, so that enforcement is never absent while the grants
+are there (the API server ANDs policies, so two copies of one hold no more
+and no less than one):
+- `<name>`, an ordinary resource of the release: an upgrade or a rollback
+  patches it in place (no moment without it), uninstall deletes it;
+- `<name>.hook`, a hook run before install, upgrade and rollback (the policy
+  before its binding): on install it is there before any grant, and on an
+  upgrade or rollback it is made afresh (deleted, then created) while the
+  ordinary copy stands. Kept on uninstall (resource-policy keep): the grants
+  go, the enforcement stays, for the operator to delete afterwards.
+That holds for a release that succeeds or that `--atomic` rolls back. A
+failed release left as it stopped can leave a grant with neither copy (an
+install stopped before the ordinary copies, then an upgrade whose hook
+copy was deleted and not made again); values.yaml tells the operator to
+use `--atomic` and to check the bindings after a failure. The grants are
+not hooks themselves: Helm would then not delete them on uninstall. */}}
+{{- define "dagron.actionPolicyHook" -}}
+helm.sh/hook: pre-install,pre-upgrade,pre-rollback
+helm.sh/hook-weight: {{ . | quote }}
+helm.sh/hook-delete-policy: before-hook-creation
+helm.sh/resource-policy: keep
+{{- end }}
+{{- if .Values.actions.rbac }}
+{{- /* A class's ServiceAccount runs only the tasks of a run an action intent
+made (its plan or its apply run): the engine's dispatch and the pod check
+ask the run's provenance mark (docs/AGENT-ACTUATOR.md §8.4, A4.2), so a
+`kube-action` task a workflow writes by hand does not get its verbs. */}}
+{{- if ne .Values.engine.executor "k8s" }}
+{{- fail "actions.rbac needs engine.executor k8s: an action's tasks are pods that reach the API server as their class's ServiceAccount" }}
+{{- end }}
+{{- /* That holding is the engine's: an engine from before it (0.13.0, the
+release A4.2 ships in)
+dispatches any kube-action task that names a class's account, intent or
+none. So the grants render only for an engine image whose tag is that
+release or later; a tag that is no version (a digest, `latest`, a sha)
+cannot be told, and renders only where the operator says every engine
+that dispatches has the check (`actions.provenanceCapableImages`). The
+engine is this chart's one dispatcher of task pods: a remote runner's
+executor refuses such a task on its own (no intent's mark reaches it). */}}
+{{- $minimum := "0.13.0-0" }}
+{{- $engine := include "dagron.image" (dict "image" .Values.engine.image "tag" true "root" $) }}
+{{- /* The tag is judged where there is one, a digest beside it or not
+(`repo:0.12.1@sha256:…` is 0.12.1); an image named by its digest alone has
+no tag. */}}
+{{- $named := splitList "@" $engine | first }}
+{{- $last := splitList "/" $named | last }}
+{{- $tag := "" }}
+{{- if contains ":" $last }}
+{{- $tag = splitList ":" $last | last }}
+{{- end }}
+{{- if regexMatch "^v?[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$" $tag }}
+{{- if not (semverCompare (printf ">=%s" $minimum) $tag) }}
+{{- fail (printf "actions.rbac: engine image %s is from before the provenance check (needs %s or later): it would run a kube-action task that names an action class's account in any run. Upgrade every engine first, then turn actions.rbac on (docs/UPGRADING.md)" $engine (trimSuffix "-0" $minimum)) }}
+{{- end }}
+{{- else if not .Values.actions.provenanceCapableImages }}
+{{- fail (printf "actions.rbac: engine image %s has no version tag to hold to %s or later (a digest, latest, a sha): set actions.provenanceCapableImages=true to say every engine that dispatches task pods is that release or later" $engine (trimSuffix "-0" $minimum)) }}
+{{- end }}
+{{- /* A class whose verbs reach past what it does needs its admission policy:
+the drain account patches nodes cluster-wide, and the restart and rollback
+accounts patch pod templates. Without the policy, a kube-action task written
+by hand naming the account (until A4) could rewrite any of those. */}}
+{{- if not .Values.actions.admissionPolicy.enabled }}
+{{- if has "k8s.cordon-drain" .Values.actions.classes }}
+{{- fail "actions.classes includes k8s.cordon-drain: set actions.admissionPolicy.enabled=true (Kubernetes 1.30+), or the drain account may patch any node field cluster-wide (labels, taints, providerID), not only spec.unschedulable" }}
+{{- end }}
+{{- range $class := list "k8s.restart" "k8s.rollback" }}
+{{- if has $class $.Values.actions.classes }}
+{{- fail (printf "actions.classes includes %s: set actions.admissionPolicy.enabled=true (Kubernetes 1.30+), or its account may rewrite the pod templates of every workload in actions.namespaces (image, command, serviceAccountName), not only what %s changes; or leave %s out of actions.classes" $class $class $class) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- /* The accounts are made in the release's namespace, where the engine
+runs task pods (K8S_NAMESPACE); one moved elsewhere through extraEnv would
+run its action tasks where no such account is. */}}
+{{- range .Values.engine.extraEnv }}
+{{- if eq .name "K8S_NAMESPACE" }}
+{{- if hasKey . "value" }}
+{{- if ne (toString .value) $.Release.Namespace }}
+{{- fail (printf "actions.rbac: engine.extraEnv sets K8S_NAMESPACE to '%s', and the action ServiceAccounts are made in the release's namespace '%s', where task pods would no longer run" (toString .value) $.Release.Namespace) }}
+{{- end }}
+{{- else }}
+{{- /* A valueFrom: only the pod's own namespace (the release's) is known
+here to be the accounts' namespace. */}}
+{{- $path := "" }}
+{{- with .valueFrom }}{{- with .fieldRef }}{{- $path = .fieldPath }}{{- end }}{{- end }}
+{{- if ne $path "metadata.namespace" }}
+{{- fail "actions.rbac: engine.extraEnv sets K8S_NAMESPACE from a valueFrom that is not the pod's own namespace (fieldRef metadata.namespace), so the chart cannot tell that task pods run where the action ServiceAccounts are made" }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- $defs := .Files.Get "files/action-rbac.yaml" | fromYaml }}
+{{- range $class := .Values.actions.classes }}
+{{- $def := index $defs $class }}
+{{- if not $def }}
+{{- fail (printf "actions.classes: '%s' is not an action class (%s)" $class (keys $defs | sortAlpha | join ", ")) }}
+{{- end }}
+{{- $sa := $def.serviceAccount }}
+{{- /* The Role, ClusterRole and their bindings are named for the release and
+its namespace, so two releases (granting into the same namespaces, or a
+cluster-wide grant each) never take each other's grants. The
+ServiceAccount keeps the class's name, which workflows name, so only one
+release in a namespace can make the action accounts: a second fails here,
+where the account is found made by another release (a cluster read, which
+`helm template` does not make), rather than at Helm's ownership check. The parts are joined by `:`, which none
+of them can hold (a release name and a namespace are DNS names, the account
+a fixed one), so no two releases share a name; RBAC names may hold `:`, and
+have no 63-character limit (at most 53 + 63 + the account's 34 here). The
+same `$grant` names each object and its roleRef. */}}
+{{- $grant := printf "%s:%s:%s" $.Release.Namespace $.Release.Name $sa }}
+{{- with lookup "v1" "ServiceAccount" $.Release.Namespace $sa }}
+{{- $owner := index (.metadata.annotations | default dict) "meta.helm.sh/release-name" | default "" }}
+{{- if ne $owner $.Release.Name }}
+{{- fail (printf "actions.rbac: the ServiceAccount %s/%s is already there, made by %s; the action accounts have fixed names (workflows name them), so one release per namespace makes them: turn actions.rbac off in this release, or install it in another namespace" $.Release.Namespace $sa (ternary (printf "release '%s'" $owner) "something other than Helm" (ne $owner ""))) }}
+{{- end }}
+{{- end }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $sa }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "dagron.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: action
+    dagron.dev/action-class: {{ $class | quote }}
+{{- if eq $def.scope "Cluster" }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $grant }}
+  labels:
+    {{- include "dagron.labels" $ | nindent 4 }}
+    dagron.dev/action-class: {{ $class | quote }}
+rules:
+  {{- toYaml $def.rules | nindent 2 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $grant }}
+  labels:
+    {{- include "dagron.labels" $ | nindent 4 }}
+    dagron.dev/action-class: {{ $class | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $grant }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $sa }}
+    namespace: {{ $.Release.Namespace }}
+{{- if and (eq $class "k8s.cordon-drain") $.Values.actions.admissionPolicy.enabled }}
+{{- /* What the ClusterRole cannot say: of a node, the drain account may
+change spec.unschedulable and nothing else (labels, annotations, taints and
+the rest of spec as they were), and it evicts no pod in the excluded
+namespaces. Enforced by the API server for that account alone. */}}
+{{- $vap := printf "%s.%s.dagron-action-cordon-drain" $.Release.Namespace $.Release.Name | lower | trunc 248 }}
+{{- range $hook := list false true }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $vap }}{{ if $hook }}.hook{{ end }}
+  labels:
+    {{- include "dagron.labels" $ | nindent 4 }}
+    dagron.dev/action-class: {{ $class | quote }}
+  {{- if $hook }}
+  annotations:
+    {{- include "dagron.actionPolicyHook" "-20" | nindent 4 }}
+  {{- end }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["nodes"]
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods/eviction"]
+  matchConditions:
+    - name: the-drain-account
+      expression: {{ printf "request.userInfo.username == 'system:serviceaccount:%s:%s'" $.Release.Namespace $sa | quote }}
+  variables:
+    - name: excluded
+      expression: {{ toJson $.Values.actions.admissionPolicy.excludedNamespaces | quote }}
+  validations:
+    {{- /* A Node is a typed object to CEL, and CEL cannot mask a field of
+    one, so each field is compared by name: every field of NodeSpec
+    (Kubernetes 1.31) but unschedulable, and every metadata field a client
+    writes on an update (labels, annotations, ownerReferences, finalizers);
+    resourceVersion, managedFields, generation, uid, name and the
+    timestamps are the server's. Each is the same where both have it, and
+    present in both or neither. The NodeSpec fields are held to every field
+    k8s-openapi knows but unschedulable by dagron-step-kube's rbac.rs
+    (`every_field_is_held_or_said_free`). */}}
+    {{- $drainNodeSpecHeld := list "taints" "podCIDR" "podCIDRs" "providerID" "configSource" "externalID" }}
+    {{- $nodeFields := list "metadata.labels" "metadata.annotations" "metadata.ownerReferences" "metadata.finalizers" }}
+    {{- range $drainNodeSpecHeld }}{{- $nodeFields = append $nodeFields (printf "spec.%s" .) }}{{- end }}
+    - expression: >-
+        request.resource.resource != 'nodes' || (has(request.subResource) && request.subResource != '') || (
+        {{- range $i, $f := $nodeFields }}
+          {{ if $i }}&& {{ end }}has(object.{{ $f }}) == has(oldObject.{{ $f }}) &&
+          (!has(object.{{ $f }}) || object.{{ $f }} == oldObject.{{ $f }})
+        {{- end }}
+        )
+      message: "the drain account may change a node's spec.unschedulable and nothing else"
+      reason: Forbidden
+    {{- /* request.subResource is absent, not '', on a request with none:
+    has() first (found on k3s 1.31). */}}
+    - expression: "!has(request.subResource) || request.subResource != 'eviction' || !(request.namespace in variables.excluded)"
+      messageExpression: "'the drain account evicts no pod in namespace ' + request.namespace"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $vap }}{{ if $hook }}.hook{{ end }}
+  labels:
+    {{- include "dagron.labels" $ | nindent 4 }}
+    dagron.dev/action-class: {{ $class | quote }}
+  {{- if $hook }}
+  annotations:
+    {{- include "dagron.actionPolicyHook" "-10" | nindent 4 }}
+  {{- end }}
+spec:
+  policyName: {{ $vap }}{{ if $hook }}.hook{{ end }}
+  validationActions: [Deny]
+{{- end }}
+{{- end }}
+{{- else }}
+{{- if not $.Values.actions.namespaces }}
+{{- fail (printf "actions.namespaces is empty: %s acts within namespaces, and is granted its verbs in each one listed there" $class) }}
+{{- end }}
+{{- range $ns := $.Values.actions.namespaces }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $grant }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "dagron.labels" $ | nindent 4 }}
+    dagron.dev/action-class: {{ $class | quote }}
+rules:
+  {{- toYaml $def.rules | nindent 2 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $grant }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "dagron.labels" $ | nindent 4 }}
+    dagron.dev/action-class: {{ $class | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $grant }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $sa }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
+{{- if and $.Values.actions.admissionPolicy.enabled (has $class (list "k8s.restart" "k8s.rollback")) }}
+{{- /* What a Role's patch on a workload cannot say. Its template is code
+run as any ServiceAccount in the namespace, so: the restart account may
+change the template's restartedAt annotation and nothing else: the rest
+of the template and the workload's own spec (replicas, strategy,
+volumeClaimTemplates and the rest) are held; the rollback account may change the
+code the pods run and how (a container's image, command, args, env
+literal values, resources' limits and requests, probes and the like) and
+nothing else: the Deployment's own spec, the template's labels and
+annotations (but restartedAt), the PodSpec fields of
+$rollbackPodSpecHeld, the volumes, and of a container its
+securityContext, mounts, devices, envFrom, env sourced by valueFrom,
+resources.claims and hostPorts are held, and no container of a new name
+is let in. The scale account needs none: its Role patches the scale
+subresource alone, whose object is the replica count. */}}
+{{- $vap := printf "%s.%s.%s" $.Release.Namespace $.Release.Name $sa | lower | trunc 248 }}
+{{- range $hook := list false true }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $vap }}{{ if $hook }}.hook{{ end }}
+  labels:
+    {{- include "dagron.labels" $ | nindent 4 }}
+    dagron.dev/action-class: {{ $class | quote }}
+  {{- if $hook }}
+  annotations:
+    {{- include "dagron.actionPolicyHook" "-20" | nindent 4 }}
+  {{- end }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: {{ if eq $class "k8s.restart" }}["deployments", "statefulsets", "daemonsets"]{{ else }}["deployments"]{{ end }}
+  matchConditions:
+    - name: the-class-account
+      expression: {{ printf "request.userInfo.username == 'system:serviceaccount:%s:%s'" $.Release.Namespace $sa | quote }}
+  validations:
+    - expression: >-
+        (has(request.subResource) && request.subResource != '') || (
+        {{- range $i, $f := list "metadata.labels" "metadata.ownerReferences" "metadata.finalizers" }}
+          {{ if $i }}&& {{ end }}has(object.{{ $f }}) == has(oldObject.{{ $f }}) &&
+          (!has(object.{{ $f }}) || object.{{ $f }} == oldObject.{{ $f }})
+        {{- end }}
+        )
+      message: "the action account may not change the object's labels, owners or finalizers"
+      reason: Forbidden
+    {{- /* The object's annotations, held as they were. But for one the API
+    server writes itself: a DaemonSet's template change raises its
+    spec.templateGeneration, and apps/v1 carries that as the annotation
+    deprecated.daemonset.template.generation (the v1 conversion), so a
+    restart of a DaemonSet changes it, and the request did not. */}}
+    - expression: >-
+        (has(request.subResource) && request.subResource != '') || (
+          (!has(object.metadata.annotations) || object.metadata.annotations.all(k,
+            (request.kind.kind == 'DaemonSet' && k == 'deprecated.daemonset.template.generation') ||
+            (has(oldObject.metadata.annotations) && k in oldObject.metadata.annotations &&
+             oldObject.metadata.annotations[k] == object.metadata.annotations[k]))) &&
+          (!has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k,
+            (request.kind.kind == 'DaemonSet' && k == 'deprecated.daemonset.template.generation') ||
+            (has(object.metadata.annotations) && k in object.metadata.annotations)))
+        )
+      message: "the action account may not change the object's annotations"
+      reason: Forbidden
+{{- if eq $class "k8s.restart" }}
+    - expression: >-
+        object.spec.template.spec == oldObject.spec.template.spec &&
+        has(object.spec.template.metadata.labels) == has(oldObject.spec.template.metadata.labels) &&
+        (!has(object.spec.template.metadata.labels) || object.spec.template.metadata.labels == oldObject.spec.template.metadata.labels) &&
+        (!has(object.spec.template.metadata.annotations) || object.spec.template.metadata.annotations.all(k,
+          k == 'kubectl.kubernetes.io/restartedAt' ||
+          (has(oldObject.spec.template.metadata.annotations) && k in oldObject.spec.template.metadata.annotations &&
+           oldObject.spec.template.metadata.annotations[k] == object.spec.template.metadata.annotations[k]))) &&
+        (!has(oldObject.spec.template.metadata.annotations) || oldObject.spec.template.metadata.annotations.all(k,
+          k == 'kubectl.kubernetes.io/restartedAt' ||
+          (has(object.spec.template.metadata.annotations) && k in object.spec.template.metadata.annotations)))
+      message: "the restart account may change the pod template's restartedAt annotation and nothing else of the template"
+      reason: Forbidden
+    {{- /* The workload's own spec but its template, for each kind the
+    account patches: a restart changes the template's restartedAt alone,
+    so it may not scale a workload to zero, change how it rolls out, or
+    change a StatefulSet's volumeClaimTemplates. Each rule asks its own
+    kind alone. These lists are held to every field k8s-openapi knows
+    (DeploymentSpec, StatefulSetSpec, DaemonSetSpec) by dagron-step-kube's
+    rbac.rs (`every_field_is_held_or_said_free`). */}}
+    {{- $restartDeploymentSpecHeld := list "replicas" "paused" "strategy" "revisionHistoryLimit" "minReadySeconds" "progressDeadlineSeconds" "selector" }}
+    {{- $restartStatefulSetSpecHeld := list "replicas" "selector" "serviceName" "volumeClaimTemplates" "podManagementPolicy" "updateStrategy" "revisionHistoryLimit" "minReadySeconds" "persistentVolumeClaimRetentionPolicy" "ordinals" }}
+    {{- $restartDaemonSetSpecHeld := list "selector" "updateStrategy" "minReadySeconds" "revisionHistoryLimit" }}
+    {{- range $kind := list (list "Deployment" $restartDeploymentSpecHeld) (list "StatefulSet" $restartStatefulSetSpecHeld) (list "DaemonSet" $restartDaemonSetSpecHeld) }}
+    {{- range $f := index $kind 1 }}
+    - expression: >-
+        request.kind.kind != '{{ index $kind 0 }}' || (
+        has(object.spec.{{ $f }}) == has(oldObject.spec.{{ $f }}) &&
+        (!has(object.spec.{{ $f }}) || object.spec.{{ $f }} == oldObject.spec.{{ $f }}))
+      message: "the restart account may not change the {{ index $kind 0 }}'s {{ $f }}"
+      reason: Forbidden
+    {{- end }}
+    {{- end }}
+{{- else }}
+    - expression: >-
+        has(object.spec.template.metadata.labels) == has(oldObject.spec.template.metadata.labels) &&
+        (!has(object.spec.template.metadata.labels) || object.spec.template.metadata.labels == oldObject.spec.template.metadata.labels)
+      message: "the rollback account may not change the pod template's labels"
+      reason: Forbidden
+    {{- /* Annotations grant identity or loosen confinement (Vault's
+    injector, kube2iam, AppArmor, Istio): held as they were, but for the
+    restart annotation, which revisions differ in after every `kubectl
+    rollout restart` and which grants nothing. */}}
+    - expression: >-
+        (!has(object.spec.template.metadata.annotations) || object.spec.template.metadata.annotations.all(k,
+          k == 'kubectl.kubernetes.io/restartedAt' ||
+          (has(oldObject.spec.template.metadata.annotations) && k in oldObject.spec.template.metadata.annotations &&
+           oldObject.spec.template.metadata.annotations[k] == object.spec.template.metadata.annotations[k]))) &&
+        (!has(oldObject.spec.template.metadata.annotations) || oldObject.spec.template.metadata.annotations.all(k,
+          k == 'kubectl.kubernetes.io/restartedAt' ||
+          (has(object.spec.template.metadata.annotations) && k in object.spec.template.metadata.annotations)))
+      message: "the rollback account may not change the pod template's annotations (but its restartedAt)"
+      reason: Forbidden
+    {{- /* The Deployment's own spec but its template: a rollback changes the
+    template alone. These lists, and the container rules below, are held
+    to every field k8s-openapi knows (DeploymentSpec, PodSpec, Container)
+    by dagron-step-kube's rbac.rs (`every_field_is_held_or_said_free`): a
+    field is held here or named free there, on purpose. */}}
+    {{- $rollbackDeploymentSpecHeld := list "replicas" "paused" "strategy" "revisionHistoryLimit" "minReadySeconds" "progressDeadlineSeconds" "selector" }}
+    {{- range $f := $rollbackDeploymentSpecHeld }}
+    - expression: >-
+        has(object.spec.{{ $f }}) == has(oldObject.spec.{{ $f }}) &&
+        (!has(object.spec.{{ $f }}) || object.spec.{{ $f }} == oldObject.spec.{{ $f }})
+      message: "the rollback account may not change the Deployment's {{ $f }}"
+      reason: Forbidden
+    {{- end }}
+    {{- $rollbackPodSpecHeld := list "serviceAccountName" "serviceAccount" "automountServiceAccountToken" "hostNetwork" "hostPID" "hostIPC" "hostUsers" "securityContext" "nodeSelector" "tolerations" "affinity" "nodeName" "schedulerName" "topologySpreadConstraints" "schedulingGates" "runtimeClassName" "overhead" "priorityClassName" "priority" "preemptionPolicy" "shareProcessNamespace" "hostAliases" "hostname" "subdomain" "setHostnameAsFQDN" "dnsPolicy" "dnsConfig" "enableServiceLinks" "readinessGates" "os" "resourceClaims" "imagePullSecrets" "ephemeralContainers" }}
+    {{- range $f := $rollbackPodSpecHeld }}
+    - expression: >-
+        has(object.spec.template.spec.{{ $f }}) == has(oldObject.spec.template.spec.{{ $f }}) &&
+        (!has(object.spec.template.spec.{{ $f }}) || object.spec.template.spec.{{ $f }} == oldObject.spec.template.spec.{{ $f }})
+      message: "the rollback account may not change the pod template's {{ $f }}"
+      reason: Forbidden
+    {{- end }}
+    {{- range $list := list "containers" "initContainers" }}
+    - expression: >-
+        !has(object.spec.template.spec.{{ $list }}) || object.spec.template.spec.{{ $list }}.all(c,
+          has(oldObject.spec.template.spec.{{ $list }}) && oldObject.spec.template.spec.{{ $list }}.exists(o, o.name == c.name))
+      message: "the rollback account may not add a container (or init container) of a name the template did not have"
+      reason: Forbidden
+    - expression: >-
+        !has(object.spec.template.spec.{{ $list }}) || object.spec.template.spec.{{ $list }}.all(c,
+          has(oldObject.spec.template.spec.{{ $list }}) && oldObject.spec.template.spec.{{ $list }}.exists(o, o.name == c.name &&
+            has(o.securityContext) == has(c.securityContext) &&
+            (!has(c.securityContext) || o.securityContext == c.securityContext)))
+      message: "the rollback account may not change a container's securityContext"
+      reason: Forbidden
+    - expression: >-
+        !has(object.spec.template.spec.{{ $list }}) || object.spec.template.spec.{{ $list }}.all(c,
+          has(oldObject.spec.template.spec.{{ $list }}) && oldObject.spec.template.spec.{{ $list }}.exists(o, o.name == c.name &&
+            has(o.volumeMounts) == has(c.volumeMounts) &&
+            (!has(c.volumeMounts) || o.volumeMounts == c.volumeMounts)))
+      message: "the rollback account may not change a container's volumeMounts (each mount whole: its volume, path, readOnly, subPath, mountPropagation)"
+      reason: Forbidden
+    - expression: >-
+        !has(object.spec.template.spec.{{ $list }}) || object.spec.template.spec.{{ $list }}.all(c,
+          has(oldObject.spec.template.spec.{{ $list }}) && oldObject.spec.template.spec.{{ $list }}.exists(o, o.name == c.name &&
+            has(o.volumeDevices) == has(c.volumeDevices) &&
+            (!has(c.volumeDevices) || o.volumeDevices == c.volumeDevices)))
+      message: "the rollback account may not change a container's volumeDevices"
+      reason: Forbidden
+    - expression: >-
+        !has(object.spec.template.spec.{{ $list }}) || object.spec.template.spec.{{ $list }}.all(c,
+          has(oldObject.spec.template.spec.{{ $list }}) && oldObject.spec.template.spec.{{ $list }}.exists(o, o.name == c.name &&
+            (has(o.resources) && has(o.resources.claims)) == (has(c.resources) && has(c.resources.claims)) &&
+            (!(has(c.resources) && has(c.resources.claims)) || o.resources.claims == c.resources.claims)))
+      message: "the rollback account may not change a container's resources.claims (its limits and requests it may)"
+      reason: Forbidden
+    - expression: >-
+        !has(object.spec.template.spec.{{ $list }}) || object.spec.template.spec.{{ $list }}.all(c,
+          !has(c.envFrom) || (has(oldObject.spec.template.spec.{{ $list }}) && oldObject.spec.template.spec.{{ $list }}.exists(o,
+            o.name == c.name && has(o.envFrom) && c.envFrom.all(f, o.envFrom.exists(g, g == f)))))
+      message: "the rollback account may not add envFrom (a Secret's or ConfigMap's keys) to a container that did not have it"
+      reason: Forbidden
+    - expression: >-
+        !has(object.spec.template.spec.{{ $list }}) || object.spec.template.spec.{{ $list }}.all(c,
+          !has(c.env) || c.env.all(e, !has(e.valueFrom) ||
+            (has(oldObject.spec.template.spec.{{ $list }}) && oldObject.spec.template.spec.{{ $list }}.exists(o,
+              o.name == c.name && has(o.env) && o.env.exists(x, x.name == e.name && has(x.valueFrom) && x.valueFrom == e.valueFrom)))))
+      message: "the rollback account may change a container's env only in literal values: not add or change one sourced (valueFrom: a Secret, a ConfigMap, a field)"
+      reason: Forbidden
+    - expression: >-
+        !has(object.spec.template.spec.{{ $list }}) || object.spec.template.spec.{{ $list }}.all(c,
+          !has(c.ports) || c.ports.all(p, !has(p.hostPort) ||
+            (has(oldObject.spec.template.spec.{{ $list }}) && oldObject.spec.template.spec.{{ $list }}.exists(o,
+              o.name == c.name && has(o.ports) && o.ports.exists(q, has(q.hostPort) && q.hostPort == p.hostPort)))))
+      message: "the rollback account may not give a container a hostPort it did not have"
+      reason: Forbidden
+    {{- end }}
+    - expression: >-
+        has(object.spec.template.spec.volumes) == has(oldObject.spec.template.spec.volumes) &&
+        (!has(object.spec.template.spec.volumes) || (
+          size(object.spec.template.spec.volumes) == size(oldObject.spec.template.spec.volumes) &&
+          object.spec.template.spec.volumes.all(v, oldObject.spec.template.spec.volumes.exists(o, o == v))))
+      message: "the rollback account may not change the pod template's volumes (their sources: a Secret, a hostPath, a claim)"
+      reason: Forbidden
+{{- end }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $vap }}{{ if $hook }}.hook{{ end }}
+  labels:
+    {{- include "dagron.labels" $ | nindent 4 }}
+    dagron.dev/action-class: {{ $class | quote }}
+  {{- if $hook }}
+  annotations:
+    {{- include "dagron.actionPolicyHook" "-10" | nindent 4 }}
+  {{- end }}
+spec:
+  policyName: {{ $vap }}{{ if $hook }}.hook{{ end }}
+  validationActions: [Deny]
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

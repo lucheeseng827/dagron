@@ -364,6 +364,10 @@ mod tests {
         assert_eq!(set[&Sweep::Waits], 250);
         assert_eq!(set[&Sweep::Approvals], 5000);
         assert_eq!(set[&Sweep::Leases], 10, "the floor is 10 ms");
+        assert_eq!(
+            parse_intervals("agent_deadlines:1000").unwrap()[&Sweep::AgentDeadlines],
+            1000
+        );
         assert!(parse_intervals("").unwrap().is_empty());
         assert!(parse_intervals(" , ").unwrap().is_empty());
 

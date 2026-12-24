@@ -335,9 +335,19 @@ dagron-ci-exec install DIR [--with node] [--with connector]
 dagron-ci-exec wait-no-network SECS
                             exit 0 once this pod's network is seen to be gone,
                             and 125 if it still has one after SECS seconds
-dagron-ci-exec wait-allowlist SECS
+dagron-ci-exec wait-allowlist SECS [PROBE]
                             exit 0 once this pod is seen to be held to its
-                            allowlist, and 125 if it is not after SECS seconds
+                            allowlist (PROBE, addresses and ports it does not
+                            admit, comma-separated, no longer answer), and 125
+                            if it is not after SECS seconds
+dagron-ci-exec wait-cleared SECS FILE [WORD]
+                            exit 0 once FILE says WORD (`cleared` where none is
+                            given: the engine's word, through a downward API
+                            volume), and 125 if it does not after SECS seconds
+                            or WORD is empty
+dagron-ci-exec sentinel PORT
+                            take and close every connection on PORT: the
+                            address wait-allowlist is given as PROBE
 dagron-ci-exec --version
 ```
 
@@ -356,11 +366,39 @@ own. It checks those addresses, as far as a connection goes, and cannot tell
 silence from an outage; `docs/FAMILIES.md` says what that does and does not
 show.
 
-`wait-allowlist` is the same wait for a task that named an allowlist
-(`isolation: { network: allow:<name> }`). It asks the API server alone: a
-name server is what an allowlist most often allows, so its answer would say
-nothing. So an allowlist must not allow the API server, and with one address
-asked this is the weaker wait of the two.
+`wait-allowlist SECS PROBE` is the same wait for a task that named an
+allowlist (`isolation: { network: allow:<name> }`). What the list allows says
+nothing (it may allow the API server and the name servers), so it asks what
+the list does not admit: `PROBE`, the namespace's network sentinel (the
+Service `dagron-task-network-sentinel`, in front of pods that run
+`dagron-ci-exec sentinel PORT`), its Service's address and then, after
+commas, each of its pods' own; all must go silent. The engine names them only
+after reading that a sentinel pod is ready by a TCP probe of the port, that no
+policy keeps pods out of it, and that the list leaves it out, so their
+refusal is the policy's. What it says when it passes counts the unanswered
+attempts that were refused and those unanswered otherwise (timed out, no
+route, reset), and then ends with how
+often the sentinel answered first. With one sentinel asked this is the weaker
+wait of the two. With no `PROBE` (as an engine from before the sentinel runs
+it) it asks the API server alone, which such a list then must not allow.
+
+`wait-cleared SECS FILE WORD` follows it in such a pod. The engine reads the
+sentinel before the pod is made and again once the gate has passed, and only
+where it stood still in between (the same Service and pods, none restarted
+or unready since, the same policies) sets the pod's annotation
+`dagron.dev/network-cleared` to `WORD`, the pod's own (`cleared-` and a random
+value), which the kubelet writes to `FILE` through a downward API volume; no
+other value passes. The task starts after that; otherwise the
+engine deletes the pod. It is no part of the step protocol.
+
+`sentinel PORT` takes each connection on `PORT` and closes it, until it is
+stopped. It listens on IPv6 and IPv4 with one socket, `IPV6_V6ONLY` set off
+before it is bound, whatever `net.ipv6.bindv6only` says, and on IPv4 alone
+where the pod has no IPv6; IPv4 is what the kubelet's probe uses. A connection that
+cannot be taken (no descriptor left) is let go and the next taken a moment
+later. It ends at once, with 0, on SIGTERM or SIGINT: as a container's
+first process it would otherwise wait out its pod's grace period. It is no
+part of the step protocol.
 
 ## Where it stops
 

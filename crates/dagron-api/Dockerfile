@@ -46,6 +46,18 @@ COPY crates/dagron-core/ ./crates/dagron-core/
 COPY crates/dagron-recipe/ ./crates/dagron-recipe/
 COPY crates/dagron-extract/ ./crates/dagron-extract/
 COPY crates/dagron-api/Cargo.toml ./crates/dagron-api/Cargo.toml
+# The module's lockfile, so the image builds the dependency versions CI tested
+# (dagron-ee-build.yml's api-ee job checks this crate `--locked` against it).
+# Without it, cargo resolves the newest compatible version of everything at
+# image-build time, versions nothing had tested.
+# NOT `--locked` below, on purpose: this lock is the whole workspace's, and the
+# standalone crate prunes the packages it does not use, which `--locked`
+# refuses ("cannot update the lock file"). Pruning should only remove entries;
+# the check after the first build below holds it to that, and fails the image
+# if cargo added or moved any version. A copy of the lock as committed is kept
+# for it.
+COPY Cargo.lock ./crates/dagron-api/Cargo.lock
+COPY Cargo.lock /tmp/Cargo.lock.tested
 WORKDIR /app/crates/dagron-api
 # Cargo features for the api binary, comma-separated. Empty is the lean build:
 # local artifacts and archives only, no span delivery. The published image is
@@ -57,6 +69,16 @@ ARG CARGO_FEATURES=
 # Compile dependencies against a stub main first so this layer is cached and a
 # source-only change doesn't force a full dependency rebuild.
 RUN mkdir src && echo "fn main() {}" > src/main.rs && cargo build --release --bin dagron-api ${CARGO_FEATURES:+--features $CARGO_FEATURES}
+# Every package the build resolved, as (name, version, source, checksum), must
+# be in the committed lock: one that is not is a crate nothing in CI tested, and
+# the image fails here rather than ship it. scripts/lock-subset.sh does the
+# comparison (POSIX sh, so the RUN default, dash here, runs it), and an empty
+# resolved set fails too, so a missing lock cannot pass by comparing nothing.
+# dagron-ee-build.yml's api-ee job runs the same script on pull requests,
+# against this layout pruned the same way. Copied after the dependency build,
+# so a change to it does not rebuild the dependencies.
+COPY scripts/lock-subset.sh /usr/local/bin/lock-subset.sh
+RUN sh /usr/local/bin/lock-subset.sh /tmp/Cargo.lock.tested Cargo.lock
 COPY crates/dagron-api/src ./src
 # The release this is built for, which the binary answers `--version` with. A
 # release's build passes it, and any other build says `dev`. Declared here,

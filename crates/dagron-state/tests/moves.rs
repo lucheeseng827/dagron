@@ -127,6 +127,20 @@ fn check_only_compiles_just_the_parity_checks() {
     assert!(spec.tasks.iter().all(|t| t.name.ends_with("__parity") && t.depends_on.is_empty()));
 }
 
+/// dagron fails a task that asks for the API on an engine with none, so nothing asks unless
+/// the caller does. And only the parity tasks write a file.
+#[test]
+fn only_a_parity_task_asks_for_the_artifact_api_and_only_when_told() {
+    let asks = |options: MoveOptions| -> Vec<String> {
+        let spec = compile_move(&envelope(options)).unwrap();
+        spec.tasks.into_iter().filter(|t| t.artifact_api).map(|t| t.name).collect()
+    };
+    assert!(asks(options()).is_empty());
+    let asked = asks(MoveOptions { artifact_api: true, ..options() });
+    assert_eq!(asked.len(), 3);
+    assert!(asked.iter().all(|name| name.ends_with("__parity")), "{asked:?}");
+}
+
 #[test]
 fn what_cannot_be_compiled_is_refused_and_named() {
     let mut wrong = envelope(options());

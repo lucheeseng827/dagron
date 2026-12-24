@@ -43,9 +43,11 @@ examples/gitops/
   kubectl -n argocd rollout status deploy/argocd-applicationset-controller
   ```
 - The engine/operator images must be reachable from the cluster. The chart
-  defaults to `mancube/dagron-engine:0.3.0` and `mancube/dagron-operator:0.3.0`
-  (public Docker Hub). The engine image must carry the `postgres` + `ops` cargo
-  features (the published `0.3.0` does; a sqlite-only local build does not).
+  defaults the engine to `mancube/dagron-engine:0.13.0` (public Docker Hub) and
+  names no operator image: `platform/dagron-platform.yaml` gives
+  `mancube/dagron-operator`, a private repository, so use one you can pull. The
+  engine image must carry the `postgres` + `ops` cargo features (the published
+  one does; a sqlite-only local build does not).
 
 > **Point the manifests at your repo.** Every manifest defaults `repoURL` to
 > `https://github.com/lucheeseng827/dagron.git` and `targetRevision` to

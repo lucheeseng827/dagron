@@ -36,11 +36,18 @@
 //! it near the length's, and a reader of a long log is up to 30 s behind
 //! it. A `file://` store's open part is a file, which an append adds to.
 //!
+//! What waits is written when the engine stops, however it stops short of a
+//! crash: once the loop is over, whether its work was confirmed stopped, its
+//! wait for that ran out, a second signal came, or the work drained
+//! ([`LogBatch::write_all`]). A task's result is no reason for it to wait
+//! either: its log is written before the result is recorded.
+//!
 //! What this gives up: the last second of a log, or a long one's longer
-//! wait, is lost with the engine, and to an attempt whose row another claim
-//! took before it is written, which takes no more of it. A task that ends
-//! on its own loses nothing, and nor does one asked to stop: it stays
-//! running until its stop is its result, and what waits is written first.
+//! wait (up to [`HOLD_MOST`] for a log of many MiB), is lost to an engine
+//! that crashes or is killed, and to an attempt whose row another claim took
+//! before it is written, which takes no more of it. In a crash the engine's
+//! own workers die with it, so no result of theirs is recorded ahead of its
+//! log.
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
@@ -397,6 +404,15 @@ impl LogBatch {
     pub(crate) async fn write_due(&mut self, pool: &db::Pool) -> usize {
         let due = self.due(Instant::now());
         self.write(pool, due).await
+    }
+
+    /// Write everything that waits, however short a time it has waited: the
+    /// engine is stopping. Fence- and status-guarded like any append, so a row
+    /// another claim took, or one no longer running, takes none of it. How
+    /// many were made.
+    pub(crate) async fn write_all(&mut self, pool: &db::Pool) -> usize {
+        let all: Vec<String> = self.waiting.keys().cloned().collect();
+        self.write(pool, all).await
     }
 
     /// Write what waits for `tasks`, whose results are about to be recorded:
@@ -799,6 +815,49 @@ mod tests {
                 read(&pool, &store, &task, 2).await,
                 big,
                 "{open_in_row}: the one write, whole"
+            );
+        }
+    }
+
+    /// What waits when the engine stops is written, however short a time it
+    /// has waited, in the rows or in either kind of store, and the row is
+    /// left running for whoever takes the task up.
+    #[tokio::test]
+    async fn what_waits_is_written_when_the_engine_stops() {
+        for open_in_row in [None, Some(false), Some(true)] {
+            let (pool, _db, task) = running_task(4).await;
+            let logs = tempfile::tempdir().unwrap();
+            let store = open_in_row.map(|in_row| match in_row {
+                false => SegmentStore::Dir(logs.path().to_path_buf()),
+                true => SegmentStore::DirOpenInRow(logs.path().to_path_buf()),
+            });
+            let mut batch = LogBatch::new(store.clone().map(|s| Kept::new(s, 4096)));
+            batch.add(chunk(&task, 4, "the last line\n", false), Instant::now());
+            assert_eq!(
+                batch.write_due(&pool).await,
+                0,
+                "{open_in_row:?}: it has not waited"
+            );
+            assert_eq!(batch.write_all(&pool).await, 1, "{open_in_row:?}");
+            assert!(batch.waiting.is_empty(), "{open_in_row:?}");
+            let text = match &store {
+                Some(store) => read(&pool, store, &task, 4).await,
+                None => db::read_row_log(&pool, &task, 4)
+                    .await
+                    .unwrap()
+                    .unwrap_or_default(),
+            };
+            assert_eq!(text, "the last line\n", "{open_in_row:?}");
+            let status: String = sqlx::query_scalar("SELECT status FROM task_runs WHERE id = ?1")
+                .bind(&task)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(status, "running", "{open_in_row:?}");
+            assert_eq!(
+                batch.write_all(&pool).await,
+                0,
+                "{open_in_row:?}: nothing waits"
             );
         }
     }

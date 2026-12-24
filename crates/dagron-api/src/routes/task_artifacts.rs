@@ -77,6 +77,186 @@ pub async fn get(
     artifacts::get_body(&state, ArtifactKey::new(holder.run_id, task, name)).await
 }
 
+/// `GET /task/v1/artifacts/runs/{run}/{task}/{name}`: another run's
+/// artifact, which is served for one thing alone: an action's apply run's
+/// `plan` task (`load-plan`) reading its own intent's plan, `plan/plan.json`
+/// of the intent's plan run. Anything else is `403`: another task of the
+/// apply run, a task of any other run, another run's artifact, another
+/// file. The bytes are served only where their sha256 is the plan's digest
+/// as the intent was decided on (`409` otherwise); where the artifact is
+/// gone (its retention, a store that does not have it), the decision's own
+/// copy of them is served, so a plan run's retention cannot strand an
+/// approval.
+pub async fn get_from_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((run, task, name)): Path<(String, String, String)>,
+) -> Result<Response, Refusal> {
+    let holder = holder(&state, &headers).await?;
+    let refused = |why: String| (StatusCode::FORBIDDEN, why);
+    let intent = dagron_core::db::action_intent_of_apply_run(&state.write_pool, &holder.run_id)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %format!("{e:#}"), "an apply run's intent could not be read");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal error".to_string(),
+            )
+        })?
+        .map(|(intent, _)| intent);
+    let Some(intent) = intent else {
+        // A4.3b's readers: a recovery run's (its intent's plan, its apply
+        // run's write logs) and a rollback intent's plan task (the plan it
+        // rolls back).
+        let reader = crate::routes::actions::recovery::cross_run_reader(
+            &state,
+            &holder.run_id,
+            &holder.task_name,
+            &run,
+            &task,
+            &name,
+        )
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %format!("{e:#}"), "a run's intent could not be read");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal error".to_string(),
+            )
+        })?;
+        let Some((intent_id, digest)) = reader else {
+            return Err(refused(
+                "another run's artifact is read by an action's apply run, recovery run, or \
+                 rollback plan, for its own intent alone"
+                    .to_string(),
+            ));
+        };
+        return serve_other(&state, &holder.run_id, &intent_id, run, task, name, digest).await;
+    };
+    let plan_task = dagron_core::action_intent::PLAN_TASK;
+    if holder.task_name != plan_task {
+        return Err(refused(format!(
+            "the apply run's '{plan_task}' task alone reads its plan run's plan, not '{}'",
+            holder.task_name
+        )));
+    }
+    if run != intent.plan_run_id || task != plan_task || name != "plan.json" {
+        return Err(refused(format!(
+            "an apply run reads its own intent's plan alone: run {}'s {}",
+            intent.plan_run_id,
+            dagron_core::action::PLAN_ARTIFACT
+        )));
+    }
+    // Only while the apply can still go ahead: at its gate, applying, or
+    // verifying. An intent withdrawn, rejected, timed out or ended has no
+    // apply to bring a plan in for.
+    use dagron_core::action_intent::IntentState;
+    let live = matches!(
+        IntentState::parse(&intent.state),
+        Some(IntentState::AwaitingApproval | IntentState::Applying | IntentState::Verifying)
+    );
+    if !live {
+        return Err((
+            StatusCode::CONFLICT,
+            format!(
+                "intent {} is {}: its plan is served to its apply run only while the apply may \
+                 go ahead (awaiting_approval, applying, verifying)",
+                intent.id, intent.state
+            ),
+        ));
+    }
+    let decided = dagron_core::db::action_decision_plan(&state.write_pool, &intent.id)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %format!("{e:#}"), "an intent's decision could not be read");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal error".to_string(),
+            )
+        })?;
+    let Some((digest, kept)) = decided else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "the intent has no decision, and so no plan to apply".to_string(),
+        ));
+    };
+    let key = ArtifactKey::new(run, task, name);
+    let found = match artifacts::read_capped(
+        &state,
+        &key,
+        dagron_core::action_intent::PLAN_MAX_BYTES,
+    )
+    .await
+    {
+        Ok(found) => found,
+        // No store here, or not the bytes: the decision's copy, below.
+        Err(artifacts::ReadError::NoStore) => None,
+        Err(e) => {
+            // A store that failed (or a plan past the cap), not one without
+            // it: said at error, and the decision's copy served.
+            tracing::error!(?e, intent = %intent.id, "an intent's plan could not be read from the store");
+            None
+        }
+    };
+    let from_store = found.is_some();
+    let bytes = match found.or(kept.map(String::into_bytes)) {
+        Some(bytes) => bytes,
+        None => {
+            return Err((
+                StatusCode::NOT_FOUND,
+                "the plan is neither in the store nor kept with its decision".to_string(),
+            ))
+        }
+    };
+    let sha = dagron_crypto::bundle::sha256_hex(&bytes);
+    if sha != digest.to_ascii_lowercase() {
+        // Only the run's own tasks write a compiled run's artifacts: other
+        // bytes under the plan say something is wrong, and are not served
+        // (nor is the decision's copy instead).
+        tracing::error!(
+            intent = %intent.id, plan_run = %intent.plan_run_id, %sha, decided = %digest,
+            "an intent's plan in the store is not the plan decided on: not served"
+        );
+        return Err((
+            StatusCode::CONFLICT,
+            format!(
+                "run {}'s plan/plan.json has sha256 {sha}, not the digest the intent was \
+                 decided on ({digest})",
+                intent.plan_run_id
+            ),
+        ));
+    }
+    // `dagron_action_plan_served_total{source}`: how often the decision's
+    // copy stood in for a store that did not have the plan.
+    // The Postgres build's alone, as the actions are.
+    #[cfg(feature = "postgres")]
+    {
+        let metrics = crate::routes::actions::sweep::metrics();
+        let served = if from_store {
+            &metrics.plan_served_store
+        } else {
+            &metrics.plan_served_decision
+        };
+        served.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let source = if from_store { "store" } else { "decision" };
+    tracing::info!(
+        run_id = %holder.run_id, intent = %intent.id, plan_run = %intent.plan_run_id, source,
+        "an apply run reads its plan"
+    );
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(Body::from(bytes))
+        .map_err(|e| {
+            tracing::error!(error = %e, "a plan's response could not be built");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal error".to_string(),
+            )
+        })
+}
+
 /// `PUT /task/v1/artifacts/{task}/{name}`: one of the credential's own task.
 pub async fn put(
     State(state): State<AppState>,
@@ -105,6 +285,136 @@ pub async fn put(
         body,
     )
     .await
+}
+
+/// The most a write log read through the cross-run route may be: twice
+/// the step's own bound on one it writes (`dagron-step-kube`'s
+/// `LOG_MAX_BYTES`, 4 MiB), which is what the step reads one up to
+/// (`FETCH_MAX_BYTES`). A log past it was not written by the step.
+const LOG_READ_MAX: usize = 8 * 1024 * 1024;
+
+/// Serve run `run`'s `task/name` to a reader `cross_run_reader` let through,
+/// for the intent `intent_id`. A plan (`digest` given) is held to it, and
+/// served from the decision's copy where the store does not have it, as the
+/// apply run's plan is; a write log is served as the store has it, and is a
+/// `404` where it does not (the recovery judges a missing log by the
+/// cluster).
+async fn serve_other(
+    state: &AppState,
+    reader: &str,
+    intent_id: &str,
+    run: String,
+    task: String,
+    name: String,
+    digest: Option<String>,
+) -> Result<Response, Refusal> {
+    let internal = |what: &str, e: String| {
+        tracing::error!(error = %e, "{what}");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal error".to_string(),
+        )
+    };
+    let key = ArtifactKey::new(run.clone(), task.clone(), name.clone());
+    let cap = if digest.is_some() {
+        dagron_core::action_intent::PLAN_MAX_BYTES
+    } else {
+        LOG_READ_MAX
+    };
+    // Whether the store failed to answer for a plan: then, with no copy
+    // kept with its decision, nothing is known of it, and the reader is told
+    // to try again (503), never that it is not there (404), which would end
+    // a recovery or refuse a rollback for good over a blip of the store.
+    let mut store_failed = false;
+    let found = match artifacts::read_capped(state, &key, cap).await {
+        Ok(found) => found,
+        // No store on this replica: for a plan, as unknown as a store that
+        // failed (its decision's copy, or a 503, below).
+        // A write log with none: not known here, so not "not there" (a 404,
+        // which a recovery takes as a log that is missing): 503, which the
+        // step tries again, and then takes as unreadable.
+        Err(artifacts::ReadError::NoStore) if digest.is_none() => {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "this replica has no artifact store to read the write log from: try again"
+                    .to_string(),
+            ))
+        }
+        Err(artifacts::ReadError::NoStore) => {
+            store_failed = true;
+            None
+        }
+        Err(e) if digest.is_some() => {
+            tracing::error!(?e, intent = %intent_id, "a plan could not be read from the store");
+            store_failed = true;
+            None
+        }
+        // A log that could not be read is not a missing one: the reader is
+        // told it failed, and takes it as not known.
+        Err(e) => {
+            tracing::error!(error = ?e, intent = %intent_id, "a write log could not be read from the store");
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the store could not be read for the write log: try again".to_string(),
+            ));
+        }
+    };
+    let from_store = found.is_some();
+    let bytes = match (found, &digest) {
+        (Some(b), _) => b,
+        (None, Some(_)) => {
+            let kept = dagron_core::db::action_decision_plan(&state.write_pool, intent_id)
+                .await
+                .map_err(|e| internal("an intent's decision could not be read", format!("{e:#}")))?
+                .and_then(|(_, plan)| plan);
+            match kept {
+                Some(p) => p.into_bytes(),
+                None if store_failed => {
+                    return Err((
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "the store could not be read for the plan (or this replica has none), and no copy is kept with its decision: try again".to_string(),
+                    ))
+                }
+                None => {
+                    return Err((
+                        StatusCode::NOT_FOUND,
+                        "the plan is neither in the store nor kept with its decision".to_string(),
+                    ))
+                }
+            }
+        }
+        (None, None) => {
+            return Err((
+                StatusCode::NOT_FOUND,
+                format!("run {run} has no {task}/{name}"),
+            ))
+        }
+    };
+    if let Some(d) = &digest {
+        let sha = dagron_crypto::bundle::sha256_hex(&bytes);
+        if sha != d.to_ascii_lowercase() {
+            tracing::error!(intent = %intent_id, %run, %sha, decided = %d, "a plan in the store is not the plan decided on: not served");
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "run {run}'s {task}/{name} has sha256 {sha}, not the digest decided on ({d})"
+                ),
+            ));
+        }
+        let metrics = crate::routes::actions::sweep::metrics();
+        let counter = if from_store {
+            &metrics.plan_served_store
+        } else {
+            &metrics.plan_served_decision
+        };
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    tracing::info!(reader, intent = %intent_id, %run, %task, %name, "a run reads another run's artifact");
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(Body::from(bytes))
+        .map_err(|e| internal("a response could not be built", e.to_string()))
 }
 
 #[cfg(test)]
@@ -283,6 +593,7 @@ mod tests {
             ops,
             State(state.clone()),
             Path((run.clone(), review.id.clone())),
+            HeaderMap::new(),
             Some(Json(control::DecisionBody {
                 comment: None,
                 digests: [("fix/patch.diff".to_string(), digest.clone())].into(),

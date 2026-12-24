@@ -83,7 +83,7 @@ Usage: {{- include "dagron.ci.container" . | nindent 8 }}
 {{- end -}}
 - name: dagron-ci
   # No command: the image's entrypoint serves.
-  image: {{ include "dagron.image" (dict "image" $ci.image "root" $) | quote }}
+  image: {{ include "dagron.image" (dict "image" $ci.image "tag" true "root" $) | quote }}
   imagePullPolicy: {{ $ci.imagePullPolicy }}
   securityContext:
     allowPrivilegeEscalation: false
@@ -122,6 +122,9 @@ Usage: {{- include "dagron.ci.container" . | nindent 8 }}
     {{- with $ci.runUrl }}
     - name: CI_RUN_URL
       value: {{ . | quote }}
+    {{- end }}
+    {{- with (include "dagron.licenceEnv" (dict "root" $ "required" false "extraEnv" $ci.extraEnv "where" "ci.extraEnv") | trim) }}
+    {{- . | nindent 4 }}
     {{- end }}
     {{- with $ci.extraEnv }}
     {{- toYaml . | nindent 4 }}

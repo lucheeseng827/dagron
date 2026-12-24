@@ -13,17 +13,19 @@
 //! rules dagron checks the `with:` by when the workflow is saved. The variables that would say the same are refused beside
 //! it; the password is still `SQL_PASSWORD`, from a secret.
 //!
-//! `dagron-step-sql parity` is the other command: it compares one relation's rows
-//! on two stores (see `parity_driver`).
+//! `dagron-step-sql parity` is the other command a task runs: it compares one
+//! relation's rows on two stores (see `parity_driver`). `dagron-step-sql receipt` is
+//! for a person: it checks the receipt that such a comparison kept.
 //!
-//! Stopped by SIGTERM, which is how dagron cancels a run, either command cancels
-//! the statement it is waiting on and exits `128 + signal` (see `stop`).
+//! Stopped by SIGTERM, which is how dagron cancels a run, either of a task's commands
+//! cancels the statement it is waiting on and exits `128 + signal` (see `stop`).
 
 mod api_driver;
 mod duckdb_driver;
 #[cfg(feature = "export")]
 mod export;
 mod parity_driver;
+mod receipt;
 mod stop;
 
 use anyhow::{bail, Context, Result};
@@ -48,11 +50,30 @@ async fn main() {
     #[cfg(feature = "export")]
     dagron_files::formats::set_created_by(dagron_logging::version_line("dagron-step-sql"));
 
-    // `dagron-step-sql parity`: the same transports, two stores, one verdict.
-    let result = if std::env::args().nth(1).as_deref() == Some("parity") {
-        parity_driver::main().await
-    } else {
-        step().await
+    let mut args = std::env::args_os().skip(1);
+    let result = match args.next().as_deref().and_then(|arg| arg.to_str()) {
+        // `dagron-step-sql parity`: the same transports, two stores, one verdict.
+        Some("parity") => parity_driver::main().await,
+        // `dagron-step-sql receipt`: the evidence of one, checked with no store.
+        Some("receipt") => {
+            let files: Vec<_> = args.collect();
+            // The word that there is none is no receipt that is not good.
+            let checked = match receipt::none_there(&files) {
+                Some(why) => Err((1, why)),
+                None => dagron_receipt::command(&files),
+            };
+            match checked {
+                Ok(good) => {
+                    print!("{good}");
+                    Ok(())
+                }
+                Err((status, why)) => {
+                    eprintln!("{why}");
+                    std::process::exit(status.into());
+                }
+            }
+        }
+        _ => step().await,
     };
     if let Err(e) = result {
         // As `main() -> Result` would print it, with the stop's own exit status.

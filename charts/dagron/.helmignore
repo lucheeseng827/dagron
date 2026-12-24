@@ -6,3 +6,5 @@
 # Artifact Hub repo-ownership metadata — published to the OCI registry
 # separately via `oras push`, never bundled into the chart package.
 artifacthub-repo.yml
+# Checks run from the source tree (tests/action-policies-k3s.sh), not chart content.
+tests/

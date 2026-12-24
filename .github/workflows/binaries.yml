@@ -478,7 +478,7 @@ jobs:
         # installer that can check a cosign v3 download.
         uses: sigstore/cosign-installer@ba7bc0a3fef59531c69a25acd34668d6d3fe6f22 # v4.1.0
         with:
-          cosign-release: "v3.1.3"
+          cosign-release: "v3.1.6"
 
       # One signature over the checksums covers every file they list. And
       # for each file, a statement of where it was built (SLSA provenance),

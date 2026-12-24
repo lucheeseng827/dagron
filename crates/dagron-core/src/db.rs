@@ -30,6 +30,46 @@ mod postgres;
 #[cfg(feature = "postgres")]
 pub use postgres::*;
 
+// What a remote runner session's routes are told, on either backend.
+
+/// What a session's heartbeat comes to (`renew_session`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionRenewed {
+    pub lease_expires_at: String,
+    /// Of the tasks the heartbeat named, those whose work should stop.
+    pub cancel: Vec<String>,
+    /// The session is to drain: by its runner's word, or an admin's.
+    pub drain: bool,
+}
+
+/// What became of a runner's word on how a task came out
+/// (`record_runner_result`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunnerResultRecorded {
+    /// Kept for an engine to apply; the task's run, which was told.
+    Recorded(String),
+    /// The same word, under the same fence, was kept already.
+    Duplicate,
+    /// The claim is not the session's any more, under that fence: the word
+    /// is too late, and changes nothing.
+    Stale,
+}
+
+/// What became of a segment of a session's task's log
+/// (`append_session_log`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionLogKept {
+    /// Written; the task's run, which the caller tells of.
+    Appended(String),
+    /// This segment, under this fence, was written already: sent again by a
+    /// runner that did not hear the answer. Nothing is written.
+    Duplicate,
+    /// The task is not held under the session's claim and that fence, or the
+    /// segment would take its log past the most that is kept of one.
+    NotKept,
+}
+
+
 /// What a task a cancel asked to stop says when its work succeeded by itself
 /// before the stop reached it: it ends `cancelled`, with its output kept and
 /// this after it, in its log, and as its run's output where the run has
@@ -191,6 +231,42 @@ pub fn lease_secs() -> i64 {
             .unwrap_or(30)
             .max(3)
     })
+}
+
+/// How many times a task may lose its worker before the lease sweep fails it
+/// instead of handing it out again (R2, the poison-task cap).
+///
+/// A lost worker is a lease, or a runner's session, that lapsed while the
+/// task ran: the engine or runner died, or was cut off, and never reported.
+/// Until this limit a task that took its worker down every time (an OOM that
+/// kills the node agent, a segfault in a shared runtime) went back to `ready`
+/// for ever, because the retry decision runs only on a reported failure.
+///
+/// Its own count, not `max_attempts`: that defaults to 1, and one rolling
+/// restart of the engines must not by itself fail every task that was
+/// running. A restart that lets a lease lapse does count, though. The count
+/// covers the task's attempts since its last reported end (an automatic
+/// retry sets it back, as a retry or rerun from the UI does), not its life,
+/// and a renewal does not set it back. `DAGRON_LOST_WORKER_LIMIT`, at least
+/// 1. Shared by both backends so they can never drift.
+pub fn lost_worker_limit() -> i64 {
+    static LIMIT: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("DAGRON_LOST_WORKER_LIMIT")
+            .ok()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .unwrap_or(3)
+            .max(1)
+    })
+}
+
+/// What a task failed by [`lost_worker_limit`] says, in its output.
+pub fn lost_worker_reason(lost: i64) -> String {
+    format!(
+        "its worker was lost {lost} times (the engine or runner running it stopped \
+         reporting before it ended); not handed out again. \
+         DAGRON_LOST_WORKER_LIMIT sets how many losses a task may have"
+    )
 }
 
 /// A run's `run_timeout_secs` deadline once the run is let in, having waited
@@ -742,5 +818,32 @@ mod free_bytes_tests {
     fn a_missing_path_is_an_error_not_zero() {
         let missing = std::env::temp_dir().join(format!("m54-no-such-{}", uuid::Uuid::new_v4()));
         assert!(free_bytes(&missing).is_err());
+    }
+}
+
+/// Each migration set numbers its files once. sqlx builds a set with two files
+/// of one version without a word, and a database then fails to open: the
+/// second's row clashes with the first's, and every start after says the
+/// first "has been modified". Two branches that each add the next number meet
+/// this way at a merge.
+#[cfg(test)]
+mod migration_numbering_tests {
+    #[test]
+    fn no_two_migrations_share_a_version() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for set in ["migrations", "migrations_pg", "migrations_ee", "migrations_pg_ee"] {
+            let Ok(dir) = std::fs::read_dir(root.join(set)) else { continue };
+            let mut seen = std::collections::BTreeMap::<u64, String>::new();
+            for entry in dir {
+                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                let Some(version) = name.split('_').next().and_then(|v| v.parse::<u64>().ok()) else {
+                    continue;
+                };
+                if let Some(first) = seen.insert(version, name.clone()) {
+                    panic!("{set}: {first} and {name} share version {version}");
+                }
+            }
+            assert!(!seen.is_empty(), "{set} has no migrations");
+        }
     }
 }

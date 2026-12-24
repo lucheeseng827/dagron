@@ -26,6 +26,7 @@ pub struct Cancelled {
 /// refuses one too, once as many wait as may
 /// ([`crate::dag::max_waiting_runs`]): then `waiting` says how many.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct MaxActiveRunsReached {
     /// The workflow (definition) name that is at its concurrency cap.
     pub name: String,
@@ -39,6 +40,56 @@ pub struct MaxActiveRunsReached {
     /// The run's `concurrency_key` when the cap is per key rather than per
     /// workflow; `active` then counts only runs sharing this key.
     pub key: Option<String>,
+    /// The oldest admitted runs that hold the cap (at most
+    /// [`MAX_HOLDERS_NAMED`]), so whoever is refused knows which run to wait
+    /// for, answer (a pending approval) or cancel. Named for a compiled
+    /// action run too, whose key every action workflow shares, so the holder
+    /// may be another workflow's run: dagron-api does not scope who reads a
+    /// run (any caller who may make one may read every run), so naming it
+    /// tells no one what they could not read. Were reads ever scoped (per
+    /// workflow, per team), holders the caller may not read must be withheld.
+    /// The error's `Display` never names them; an API names them only where
+    /// its gate says so: dagron-api's `auth::may_name_holders`, beside its
+    /// run-read authorization, and the engine API's `may_name_holders`.
+    pub holders: Vec<String>,
+}
+
+/// How many of the runs holding a full cap a refusal names.
+pub const MAX_HOLDERS_NAMED: i64 = 3;
+
+impl MaxActiveRunsReached {
+    /// The refusal of workflow `name` at `max` with `active` runs in flight
+    /// (`waiting` of them waiting) under `key`, held by `holders`.
+    pub fn new(
+        name: String,
+        max: u32,
+        active: i64,
+        waiting: i64,
+        key: Option<String>,
+        holders: Vec<String>,
+    ) -> MaxActiveRunsReached {
+        MaxActiveRunsReached {
+            name,
+            max,
+            active,
+            waiting,
+            key,
+            holders,
+        }
+    }
+
+    /// `; held by run <id>, <id>` where the refusal knows them; empty
+    /// otherwise. Never part of the error as it is displayed (a log, a
+    /// schedule's or backfill's error column): only an API that has asked
+    /// whether its caller may be told (dagron-api's `auth::may_name_holders`,
+    /// the engine API's `may_name_holders`) appends it to its answer.
+    pub fn held_by(&self) -> String {
+        match self.holders.as_slice() {
+            [] => String::new(),
+            [one] => format!("; held by run {one}"),
+            many => format!("; held by runs {}", many.join(", ")),
+        }
+    }
 }
 
 impl std::fmt::Display for MaxActiveRunsReached {
@@ -48,17 +99,44 @@ impl std::fmt::Display for MaxActiveRunsReached {
             write!(f, " and concurrency_key '{key}'")?;
         }
         match self.waiting {
-            0 => write!(f, " ({} active)", self.active),
+            0 => write!(f, " ({} active)", self.active)?,
             waiting => write!(
                 f,
                 " ({} active, {waiting} of them waiting: no more may wait)",
                 self.active
-            ),
+            )?,
         }
+        // The holders are not displayed: see [`Self::held_by`].
+        Ok(())
     }
 }
 
 impl std::error::Error for MaxActiveRunsReached {}
+
+/// The installation's cap on runs running at once is full: the cap a build
+/// that holds one writes to `run_admission_cap` (the dagron-ci plan's 12.11,
+/// a licence's `max_concurrent_runs`). A new run waits for a place, so this
+/// refuses a run set running again alone (a rerun, a retry, a clear), as
+/// [`MaxActiveRunsReached`] refuses one at a full concurrency key.
+#[derive(Debug, Clone)]
+pub struct InstallationFull {
+    /// The cap.
+    pub max: i64,
+    /// The runs that ran or waited when the run was refused, itself aside.
+    pub active: i64,
+}
+
+impl std::fmt::Display for InstallationFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the installation's cap on runs at once ({}) is reached ({} running or waiting)",
+            self.max, self.active
+        )
+    }
+}
+
+impl std::error::Error for InstallationFull {}
 
 /// A whole rerun (`db::rerun_all`) was refused because tasks of the run still
 /// owe the teardown of a remote job they left running: a deferred task that
@@ -395,6 +473,7 @@ impl std::error::Error for DatastoreLowOnDisk {}
 /// and every classifier belongs on this function.
 pub fn is_capacity_refusal(e: &anyhow::Error) -> bool {
     e.downcast_ref::<MaxActiveRunsReached>().is_some()
+        || e.downcast_ref::<InstallationFull>().is_some()
         || e.downcast_ref::<DatastoreLowOnDisk>().is_some()
         || e.downcast_ref::<crate::inflight::Refused>().is_some()
 }
@@ -469,6 +548,31 @@ impl std::str::FromStr for ClockConfidence {
     }
 }
 
+/// What a task whose stop its engine could not confirm in time says, its
+/// output beginning so (the engine's `settle_unconfirmed_stop`): cancelled
+/// all the same, its work maybe still being stopped in the background. A
+/// recovery does not act on a run with one (`db::apply_run_stopped`).
+pub const UNCONFIRMED_STOP_NOTE: &str = "stop not confirmed";
+
+/// What a task whose unconfirmed stop an admin confirmed by hand says, its
+/// output beginning so (`db::confirm_stopped`), with who, why, and what it
+/// said before: stopped, as far as a recovery asks.
+pub const CONFIRMED_STOP_NOTE: &str = "stop confirmed by hand";
+
+/// Who an approval gate's answer names (`task_runs.decided_by`) where the
+/// engine's sweep answered it because its `approval_timeout_secs` passed:
+/// what that sweep writes and what a reader that tells a timeout from a
+/// person's answer (an action intent's `approval_timeout`) reads.
+pub const APPROVAL_TIMEOUT_DECIDER: &str = "timeout";
+
+/// Whether a saved workflow in lifecycle `state` (`workflows.state`:
+/// `active`, `paused`, `retired`) may start a run: `active` alone. The one
+/// rule dagron-api's routes (`routes::lifecycle::is_runnable`) and the
+/// datastore's checks (an execute's, under its intent's lock) both ask.
+pub fn workflow_is_runnable(state: &str) -> bool {
+    state == "active"
+}
+
 /// The trigger rules a task may declare (`trigger_rule:`), deciding whether it
 /// runs once all its dependencies are terminal. `all_success` is the default
 /// (and the historical behavior). Unknown values are rejected at validation.
@@ -499,6 +603,20 @@ pub fn trigger_rule_ready(rule: &str, dep_statuses: &[String]) -> bool {
         // all_success (default + unknown-safe): every dependency succeeded.
         _ => dep_statuses.iter().all(|s| s == "succeeded"),
     }
+}
+
+/// The env var a task reads its idempotency key from (R6).
+pub const IDEMPOTENCY_KEY_ENV: &str = "DAGRON_IDEMPOTENCY_KEY";
+
+/// A claimed task's idempotency key (R6): `<run id>:<task id>:<logical
+/// attempt>`. The same for the task's process after a lost worker's recovery
+/// as before it, and new for each retry or rerun, so a task that keys its
+/// side effects by it makes each once per attempt. `None` for a row no claim
+/// read ([`TaskRun::logical_attempt`] 0): no key rather than one that might
+/// be another attempt's.
+pub fn idempotency_key(task: &TaskRun) -> Option<String> {
+    (task.logical_attempt > 0)
+        .then(|| format!("{}:{}:{}", task.run_id, task.id, task.logical_attempt))
 }
 
 /// Decide whether a **failed** task attempt should be retried (fast-win #24).
@@ -674,6 +792,45 @@ pub enum RunStatus {
 }
 
 impl RunStatus {
+    /// Every status, in order. Held to the enum by [`RunStatus::listed`]:
+    /// a status added there fails to build until it is added here.
+    pub const ALL: &'static [RunStatus] = &[
+        RunStatus::Pending,
+        RunStatus::Running,
+        RunStatus::Succeeded,
+        RunStatus::Failed,
+        RunStatus::Cancelled,
+    ];
+
+    /// How many statuses there are: one more than the last index
+    /// [`RunStatus::listed`] gives, kept beside its match (a new arm there
+    /// raises it). The build asserts `ALL` has this many, each at the index
+    /// `listed` gives it, so no status is left out of `ALL`.
+    pub const COUNT: usize = 5;
+
+    /// Where each status is in [`RunStatus::ALL`]: an exhaustive match, so a
+    /// new status is a build error until it is listed (and [`RunStatus::COUNT`]
+    /// raised with it).
+    pub const fn listed(&self) -> usize {
+        match self {
+            RunStatus::Pending => 0,
+            RunStatus::Running => 1,
+            RunStatus::Succeeded => 2,
+            RunStatus::Failed => 3,
+            RunStatus::Cancelled => 4,
+        }
+    }
+
+    /// The stored text of every status that [`RunStatus::is_terminal`]
+    /// (`ended`), or that is not (`!ended`).
+    pub fn texts(ended: bool) -> Vec<String> {
+        Self::ALL
+            .iter()
+            .filter(|s| s.is_terminal() == ended)
+            .map(|s| s.to_string())
+            .collect()
+    }
+
     /// Whether the run has reached a terminal (finished) state. A synchronous
     /// caller waiting on a run (`POST /runs?wait=true` / `GET /runs/{id}/wait`,
     /// fast-win #15) stops polling once this is true.
@@ -681,6 +838,17 @@ impl RunStatus {
         matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
     }
 }
+
+// `RunStatus::ALL` lists every status, each where `listed` puts it, and
+// as many as `COUNT`: checked as the crate builds.
+const _: () = {
+    assert!(RunStatus::ALL.len() == RunStatus::COUNT);
+    let mut i = 0;
+    while i < RunStatus::ALL.len() {
+        assert!(RunStatus::ALL[i].listed() == i);
+        i += 1;
+    }
+};
 
 impl std::fmt::Display for RunStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -754,6 +922,144 @@ pub fn output_tail(text: &str) -> (&str, bool) {
     (tail_chars(trimmed, TASK_OUTPUT_TAIL_CHARS).0, true)
 }
 
+/// How much of each task's log the run-wide log view (`GET /runs/{id}/logs`,
+/// dagron-api's and the engine's) reads: its last 1 Mi characters, cut in the
+/// query. The view merges every task of a run and is polled while the run is
+/// open; a task keeps up to `DAGRON_LOG_TASK_CAP_BYTES` (64 MiB by default),
+/// so a run of a few chatty tasks read whole is gigabytes a poll. The view's
+/// line cap (at most 50,000 lines) is met long before this for most logs; the
+/// whole of a long one is the task's own view, `?window=` at a time.
+///
+/// The cap is per task, and only the tasks a view selects (`task=`,
+/// `status=`) are read: a view of N selected tasks sends up to N Mi
+/// characters from the database. It bounds what is sent and held, not what
+/// the database reads: counting a log's characters reads all of it.
+pub const RUN_LOG_TAIL_CHARS: usize = 1024 * 1024;
+
+/// A SQL expression, the same on PostgreSQL and SQLite (`length`/`substr`
+/// count characters on both): the text `body`, whose length in characters
+/// is `len` (a column computed once beside it, a `BIGINT`: the start is cast
+/// to the `INTEGER` PostgreSQL's `substr` takes), whole where it is at most
+/// `n` characters, else its last `n + 1`, one more than is kept, so that
+/// [`LogTail::from_end`] can tell whether the cut fell on a line's start.
+///
+/// Its callers count `len` in a subquery fenced from the outer query
+/// (`OFFSET 0`), so a log is counted once a row, not at every mention. The
+/// database still reads all of each log it cuts: a length in characters is
+/// counted over the whole text (on PostgreSQL a large value is read whole
+/// to count it and again to cut it). What this bounds is what is sent and
+/// held, not what the database reads.
+pub fn sql_log_tail(body: &str, len: &str, n: usize) -> String {
+    format!(
+        "CASE WHEN {len} > {n} THEN substr({body}, CAST({len} - {n} AS INTEGER)) ELSE {body} END"
+    )
+}
+
+/// A task row's `log` as the run-wide log view reads it beside the end of
+/// the log it shows ([`sql_log_tail`]), so that one end is read, not two:
+/// 0 for no `log` (NULL), 1 for an empty one, 2 for one that is the log
+/// shown, whose end is then the row's `log`'s end too.
+pub const SQL_LOG_STATE: &str =
+    "CAST(CASE WHEN log IS NULL THEN 0 WHEN log = '' THEN 1 ELSE 2 END AS BIGINT)";
+
+/// Where each of the lines `ns` of `text` starts, in characters of the
+/// whole log `text` is read from `from` of: the run-wide log view's `at`,
+/// a line's key that holds as the log grows past what the view reads, where
+/// `n`, counted from the read's start, does not. `ns` are 1-based, as
+/// `str::lines` (and so the log filter) numbers them, and ascending, as the
+/// filter gives them (one that is not is found from the start again). Walks
+/// `text` once, holding nothing of it.
+pub fn line_starts(text: &str, from: usize, ns: &[usize]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(ns.len());
+    let (mut line, mut at, mut rest) = (1usize, from, text);
+    for &n in ns {
+        if n < line {
+            (line, at, rest) = (1, from, text);
+        }
+        while line < n {
+            let Some(end) = rest.find('\n') else { break };
+            at += rest[..=end].chars().count();
+            rest = &rest[end + 1..];
+            line += 1;
+        }
+        out.push(at);
+    }
+    out
+}
+
+/// The row's `log` from [`SQL_LOG_STATE`] and the end of the log it shows
+/// (`shown`): none, empty, or that end.
+pub fn row_log_of(state: i64, shown: Option<&str>) -> Option<&str> {
+    match state {
+        0 => None,
+        1 => Some(""),
+        _ => shown,
+    }
+}
+
+/// The part of a task's log a run-wide log view read: all of it, or its end.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LogTail {
+    pub text: String,
+    /// The read began past the log's start: the lines before it are not here.
+    pub cut: bool,
+    /// Where the read began, in characters, and the whole log's length; not
+    /// known for the end of a log the log store keeps, whose earlier
+    /// segments are not read.
+    pub offset: Option<usize>,
+    pub size: Option<usize>,
+}
+
+/// A task's log's end as the run-wide view reads it, with the status and
+/// attempt its row had as the log was read: a rerun between two reads
+/// never pairs one attempt's status with another's log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskLogEnd {
+    pub status: String,
+    pub attempt: i64,
+    pub log: LogTail,
+}
+
+impl LogTail {
+    /// A log read whole: `size` where the query counted it, else counted here.
+    pub fn whole(text: String) -> LogTail {
+        let size = text.chars().count();
+        LogTail {
+            text,
+            cut: false,
+            offset: Some(0),
+            size: Some(size),
+        }
+    }
+
+    /// What a bounded read returned: the whole log where `cut` is false, else
+    /// its last `n + 1` characters ([`sql_log_tail`]), of a log `size`
+    /// characters long where that is known. A cut read starts on a line: the
+    /// part line its first characters are the end of is left out (the extra
+    /// character read says whether there is one), unless the read holds no
+    /// line end after it, when only the extra character is.
+    pub fn from_end(read: String, cut: bool, size: Option<usize>) -> LogTail {
+        if !cut {
+            let mut whole = LogTail::whole(read);
+            whole.size = size.or(whole.size);
+            return whole;
+        }
+        let from = match read.find('\n') {
+            Some(at) if at + 1 < read.len() => at + 1,
+            // No line starts in it: cut by size, the extra character out.
+            _ => read.chars().next().map_or(0, char::len_utf8),
+        };
+        let text = read[from..].to_string();
+        let offset = size.map(|s| s.saturating_sub(text.chars().count()));
+        LogTail {
+            text,
+            cut: true,
+            offset,
+            size,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct TaskRun {
     pub id: String,
@@ -769,6 +1075,13 @@ pub struct TaskRun {
     pub version: i64,
     pub scheduled_at: Option<String>,
     pub finished_at: Option<String>,
+    /// When the latest attempt began: the time a worker claimed it (migration
+    /// 094/123). `finished_at` ends it, and a reset that clears the one clears
+    /// the other, so the two bracket the latest attempt. `None` on a task no
+    /// worker has claimed (a gate, a sensor, a cache hit). `#[sqlx(default)]`
+    /// so a projection that does not select it still maps.
+    #[sqlx(default)]
+    pub started_at: Option<String>,
     /// Named concurrency pool this task draws a slot from (`pool:` in the spec),
     /// or `None` for an unpooled task. The claim gates pooled tasks against the
     /// pool's configured capacity (#21). `#[sqlx(default)]` so a projection that
@@ -797,6 +1110,11 @@ pub struct TaskRun {
     pub wait_dataset: Option<String>,
     #[sqlx(default)]
     pub sub_run_id: Option<String>,
+    /// The conversation a `repeat:` loop over a `type: workflow` task is
+    /// kept as (A2, migration 097/128): each turn a journal step, read at
+    /// `GET /api/conversations/{id}/journal`. `None` on any other task.
+    #[sqlx(default)]
+    pub loop_conversation: Option<String>,
     /// Submission generation for a `defer:` task (migration 042/053). Dispatch
     /// injects it as `DAGRON_EXTERNAL_EPOCH` so a step can name its remote job
     /// `dagron-<task_id>-<epoch>` — stable across lease recovery (so a
@@ -805,6 +1123,17 @@ pub struct TaskRun {
     /// `#[sqlx(default)]` → 0 on a projection that does not select it.
     #[sqlx(default)]
     pub external_epoch: i64,
+    /// Which logical attempt a claim begins or carries on (R6): the claim
+    /// count, over the task's life, at which the attempt began
+    /// (`attempt_base + attempt - lost_workers`, as the claim leaves them).
+    /// A lost worker's recovery adds one to `lost_workers` and its re-claim
+    /// one to `attempt`, so the number holds across a lease's recovery; a
+    /// retry sets `lost_workers` back and a rerun moves `attempt` into
+    /// `attempt_base`, so each begins a greater one. Dispatch gives it to the
+    /// task in `DAGRON_IDEMPOTENCY_KEY`. Only a claim's projection selects
+    /// it; any other reads 0, which no claim yields.
+    #[sqlx(default)]
+    pub logical_attempt: i64,
     /// Fault attribution for the attempt that failed (migration 040/050):
     /// the kebab-case [`crate::fault::FaultClass`], the line that produced it,
     /// and how much the verdict should be trusted.
@@ -1644,6 +1973,18 @@ mod tests {
         assert!(any.downcast_ref::<DatastoreLowOnDisk>().is_some());
         assert!(any.downcast_ref::<MaxActiveRunsReached>().is_none());
     }
+
+    /// The installation's cap says both numbers, and is a capacity refusal:
+    /// a "try later", never a fault in the run.
+    #[test]
+    fn a_full_installation_is_a_capacity_refusal() {
+        let e = InstallationFull { max: 25, active: 25 };
+        assert_eq!(
+            e.to_string(),
+            "the installation's cap on runs at once (25) is reached (25 running or waiting)"
+        );
+        assert!(is_capacity_refusal(&anyhow::Error::new(e)));
+    }
 }
 
 /// A ready entry of a path cache (`path_caches`): one a task may restore.
@@ -1734,6 +2075,9 @@ pub struct RunnerResult {
     /// Whether a failure may be tried again ([`crate::runner::Report::retryable`]):
     /// `false` where the runner could not see the task's process go.
     pub retryable: bool,
+    /// Whether the runner could not see the task's process go
+    /// ([`crate::runner::Report::end_unconfirmed`]).
+    pub end_unconfirmed: bool,
     /// The task's row, as it is now: `None` for a task that is gone.
     pub run_id: Option<String>,
     /// The attempt before the claim (the claim counted one more).
@@ -1807,6 +2151,55 @@ pub struct StoredAttestation {
     pub created_at: String,
 }
 
+/// `RunStatus::ALL` holds every status the enum has: the variants are
+/// read from serde's own list of them (what `Deserialize` is derived
+/// with), so one added to the enum and left out of `ALL` fails here.
+#[cfg(test)]
+mod run_status_tests {
+    use super::RunStatus;
+    use serde::de::{self, Visitor};
+
+    /// A deserializer that only notes the variants an enum asks with.
+    struct Variants(Option<&'static [&'static str]>);
+
+    impl<'de> de::Deserializer<'de> for &mut Variants {
+        type Error = de::value::Error;
+
+        fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, Self::Error> {
+            Err(de::Error::custom("not an enum"))
+        }
+
+        fn deserialize_enum<V: Visitor<'de>>(
+            self,
+            _name: &'static str,
+            variants: &'static [&'static str],
+            _: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.0 = Some(variants);
+            Err(de::Error::custom("noted"))
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map struct identifier ignored_any
+        }
+    }
+
+    #[test]
+    fn all_lists_every_run_status() {
+        let mut seen = Variants(None);
+        let _ = <RunStatus as serde::Deserialize>::deserialize(&mut seen);
+        let variants = seen.0.expect("RunStatus deserializes as an enum");
+        assert_eq!(variants.len(), RunStatus::COUNT, "{variants:?}");
+        assert_eq!(RunStatus::ALL.len(), RunStatus::COUNT);
+        let all: Vec<String> = RunStatus::ALL.iter().map(|s| s.to_string()).collect();
+        for v in variants {
+            assert!(all.iter().any(|a| a == v), "{v} is not in RunStatus::ALL");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tail_chars_tests {
     use super::tail_chars;
@@ -1837,5 +2230,84 @@ mod tail_chars_tests {
         assert_eq!(output_tail("ok \n"), ("ok \n", false));
         let exact = "y".repeat(N);
         assert_eq!(output_tail(&exact), (exact.as_str(), false));
+    }
+
+    /// A log's end, as the run-wide view reads it, starts on a line: the
+    /// extra character read says whether the cut fell on one.
+    #[test]
+    fn a_log_s_end_starts_on_a_line() {
+        use super::LogTail;
+        // Not cut: whole, at 0, its size the query's where it counted it.
+        assert_eq!(
+            LogTail::from_end("a\nb\n".into(), false, None),
+            LogTail {
+                text: "a\nb\n".into(),
+                cut: false,
+                offset: Some(0),
+                size: Some(4)
+            }
+        );
+        // Cut inside a line: that line's end is left out.
+        assert_eq!(
+            LogTail::from_end("rt\nthree\n".into(), true, Some(20)),
+            LogTail {
+                text: "three\n".into(),
+                cut: true,
+                offset: Some(14),
+                size: Some(20)
+            }
+        );
+        // Cut where a line starts: the extra character is the line end
+        // before it, and the whole of the line is kept.
+        assert_eq!(
+            LogTail::from_end("\nwhole\n".into(), true, Some(9)).text,
+            "whole\n"
+        );
+        // No line starts in it: cut by size, the extra character out, on a
+        // character's edge.
+        let t = LogTail::from_end("éxyz".into(), true, Some(100));
+        assert_eq!((t.text.as_str(), t.offset), ("xyz", Some(97)));
+        let t = LogTail::from_end("ab\n".into(), true, None);
+        assert_eq!((t.text.as_str(), t.offset, t.size), ("b\n", None, None));
+    }
+
+    /// The SQL cut keeps one character more than the tail, and none of a
+    /// log no longer than it.
+    #[test]
+    fn the_sql_tail_keeps_one_more_character() {
+        assert_eq!(
+            super::sql_log_tail("body", "len", 10),
+            "CASE WHEN len > 10 THEN substr(body, CAST(len - 10 AS INTEGER)) ELSE body END"
+        );
+    }
+
+    /// A line's start in the whole log, in characters, from where the read
+    /// began: the same line keeps it however far on the read begins.
+    #[test]
+    fn a_line_starts_where_the_whole_log_says() {
+        use super::line_starts;
+        let log = "zéro\nün\r\nzwei\n\ndrëi";
+        let all: Vec<usize> = (1..=5).collect();
+        assert_eq!(line_starts(log, 0, &all), vec![0, 5, 9, 14, 15]);
+        // Read from the second line on: the same starts.
+        assert_eq!(line_starts(&log[6..], 5, &[1, 2, 3, 4]), vec![5, 9, 14, 15]);
+        // Some lines, and one out of order.
+        assert_eq!(line_starts(log, 100, &[2, 5, 3]), vec![105, 115, 109]);
+        assert_eq!(line_starts(log, 0, &[]), Vec::<usize>::new());
+        // Against what the filter numbers.
+        for (i, line) in log.lines().enumerate() {
+            let at = line_starts(log, 0, &[i + 1])[0];
+            assert!(log.chars().skip(at).collect::<String>().starts_with(line));
+        }
+    }
+
+    /// The row's `log` beside the end of the log shown: none, empty, or
+    /// that end.
+    #[test]
+    fn a_row_s_log_is_read_from_the_end_shown() {
+        use super::row_log_of;
+        assert_eq!(row_log_of(0, Some("out")), None);
+        assert_eq!(row_log_of(1, Some("out")), Some(""));
+        assert_eq!(row_log_of(2, Some("log")), Some("log"));
     }
 }

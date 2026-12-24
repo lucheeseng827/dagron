@@ -55,10 +55,278 @@ pub fn is_admin(claims: &SessionClaims) -> bool {
 }
 
 /// Whether a session is read-only — the `viewer` group. A viewer may read anything they are
-/// authenticated for and change nothing; the refusal is [`read_only_refusal`], applied by the
+/// authenticated for and change nothing; the refusal is [`read_only_refusal_for`], applied by the
 /// middleware in `routes::audit` before a request reaches any handler.
 pub fn is_viewer(claims: &SessionClaims) -> bool {
     claims.groups.iter().any(|g| g == "viewer")
+}
+
+/// Whether reading a run is scoped to some callers (per workflow, per team).
+/// It is not: `GET /api/runs` and `GET /api/runs/{id}` ask [`AuthUser`]
+/// alone, and their docs point here. Whoever scopes them sets this, and
+/// [`may_name_holders`], which follows it, must then decide per caller (a
+/// test holds the two together).
+pub const RUN_READS_SCOPED: bool = false;
+
+/// Whether reading an action intent, and the runs the intent path made for
+/// it (marked `workflow_runs.action_intent_id`), is scoped to its readers:
+/// an admin, its proposer, and an approver its decision names
+/// (`crate::readscope`). It is (A4.4): anyone else is answered as if it were
+/// not there. Every other run is read as [`RUN_READS_SCOPED`] says.
+pub const ACTION_READS_SCOPED: bool = true;
+
+/// Whether proposing an action (`POST /api/actions/{name}/propose`) is held
+/// to a grant of that action, per caller. It is not yet: who may propose is
+/// the installation's one setting for every action ([`ActionProposers`]),
+/// and an agent's token may propose none
+/// (`routes::actions::agent_not_granted`). A proposal starts a plan run
+/// under the action's ServiceAccount, which reads the target and dry-runs
+/// the change, and writes nothing to it. Grants of actions to callers (A5)
+/// set this, and the propose route asserts against it, so turning it on
+/// stops the build until the route checks the grant.
+pub const ACTION_PROPOSE_SCOPED: bool = false;
+
+/// The one cap per target `DAGRON_ACTIONS_OPEN_PER_TARGET` takes: one open
+/// intent a target is an invariant, not a default.
+pub const OPEN_PER_TARGET: u32 = 1;
+
+/// How many open intents (`proposed`, `planned` or `awaiting_execute` until their
+/// plan's time passes; at their gate, applying or verifying whatever it is,
+/// as their apply run holds the target) one proposer, and one target, may
+/// hold at once (`DAGRON_ACTIONS_OPEN_PER_PROPOSER`,
+/// default 10, `0` no cap; `DAGRON_ACTIONS_OPEN_PER_TARGET`, `1` and only
+/// `1`, [`OPEN_PER_TARGET`]): what keeps a proposer from flooding the plan
+/// runs, and two intents from acting on one target at once. With more than
+/// one a target, an apply and a recovery, or two applies, could write one
+/// target at once, and nothing fences their writes yet. The tests' shared
+/// database constructs other values in process ([`ActionLimits::OFF`]); the
+/// setting never takes one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActionLimits {
+    pub open_per_proposer: u32,
+    pub open_per_target: u32,
+}
+
+impl Default for ActionLimits {
+    fn default() -> Self {
+        ActionLimits {
+            open_per_proposer: 10,
+            open_per_target: 1,
+        }
+    }
+}
+
+impl ActionLimits {
+    /// No cap on either: the shared live tests' database.
+    #[cfg(test)]
+    pub const OFF: ActionLimits = ActionLimits {
+        open_per_proposer: 0,
+        open_per_target: 0,
+    };
+
+    /// From the two values, unset being the default; one that is not a
+    /// whole number is an error, never a default, and so is a cap per target
+    /// other than [`OPEN_PER_TARGET`].
+    pub fn from_values(
+        per_proposer: Option<&str>,
+        per_target: Option<&str>,
+    ) -> anyhow::Result<Self> {
+        let read = |name: &str, raw: Option<&str>, default: u32| -> anyhow::Result<u32> {
+            match raw.map(str::trim) {
+                None | Some("") => Ok(default),
+                Some(v) => v.parse().map_err(|_| {
+                    anyhow::anyhow!("{name} '{v}' is not a whole number (0 is no cap)")
+                }),
+            }
+        };
+        let d = ActionLimits::default();
+        let open_per_target = read(
+            "DAGRON_ACTIONS_OPEN_PER_TARGET",
+            per_target,
+            d.open_per_target,
+        )?;
+        if open_per_target != OPEN_PER_TARGET {
+            anyhow::bail!(
+                "DAGRON_ACTIONS_OPEN_PER_TARGET is {open_per_target}, and only {OPEN_PER_TARGET} \
+                 is taken: one open action intent a target is what keeps an apply, a recovery or \
+                 another apply from writing one target at once, and no write fence does that \
+                 yet. Unset it, or set it to {OPEN_PER_TARGET}"
+            );
+        }
+        Ok(ActionLimits {
+            open_per_proposer: read(
+                "DAGRON_ACTIONS_OPEN_PER_PROPOSER",
+                per_proposer,
+                d.open_per_proposer,
+            )?,
+            open_per_target,
+        })
+    }
+
+    /// [`Self::from_values`] from the process environment.
+    pub fn from_env() -> anyhow::Result<Self> {
+        Self::from_values(
+            env_setting("DAGRON_ACTIONS_OPEN_PER_PROPOSER")?.as_deref(),
+            env_setting("DAGRON_ACTIONS_OPEN_PER_TARGET")?.as_deref(),
+        )
+    }
+}
+
+/// A setting from the process environment: `None` where `name` is not set
+/// (absent alone is unset), and an error naming it where its value is not
+/// Unicode, which would otherwise read as unset and fall to the default.
+pub(crate) fn env_setting(name: &str) -> anyhow::Result<Option<String>> {
+    env_setting_from(name, std::env::var(name))
+}
+
+/// [`env_setting`] of what `std::env::var` answered for `name`.
+pub(crate) fn env_setting_from(
+    name: &str,
+    read: Result<String, std::env::VarError>,
+) -> anyhow::Result<Option<String>> {
+    match read {
+        Ok(v) => Ok(Some(v)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("{name} is set to a value that is not Unicode text")
+        }
+    }
+}
+
+/// Who may propose an action, until each action is granted to its callers
+/// (A5): nobody (the default), any session but a viewer's, or the members
+/// of the groups named. An agent's token never, and a viewer's never.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ActionProposers {
+    #[default]
+    Off,
+    AnyNonViewer,
+    Groups(Vec<String>),
+}
+
+impl ActionProposers {
+    /// From `DAGRON_ACTIONS_PROPOSE` (`on`/`off`, `true`/`false`, `1`/`0`;
+    /// unset is off) and `DAGRON_ACTIONS_PROPOSERS` (groups, by commas, or
+    /// [`Self::ANY`], `*`, for every session but a viewer's). A value that
+    /// is neither is an error, never a default: a typo must not open
+    /// proposals, nor shut them without saying. Closed unless said open:
+    /// proposing on with no proposers set (unset or blank) is an error, and
+    /// open to all is `*`, said.
+    pub fn from_values(propose: Option<&str>, proposers: Option<&str>) -> anyhow::Result<Self> {
+        let on = match propose.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            None | Some("") | Some("off") | Some("false") | Some("0") => false,
+            Some("on") | Some("true") | Some("1") => true,
+            Some(other) => {
+                anyhow::bail!("DAGRON_ACTIONS_PROPOSE '{other}' is not on or off (true/false, 1/0)")
+            }
+        };
+        // Unset or blank is no list; `*` alone, any session but a viewer's.
+        // A list that names no group (`" , "`), or `*` among groups, is a
+        // mistake, and an error.
+        let who: Option<Self> = match proposers.map(str::trim) {
+            None | Some("") => None,
+            Some(Self::ANY) => Some(ActionProposers::AnyNonViewer),
+            Some(raw) => {
+                let groups: Vec<String> = raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|g| !g.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if groups.is_empty() {
+                    anyhow::bail!(
+                        "DAGRON_ACTIONS_PROPOSERS '{raw}' names no group: name the groups that \
+                         may propose, or `*` for any session but a viewer's"
+                    );
+                }
+                if groups.iter().any(|g| g == Self::ANY) {
+                    anyhow::bail!(
+                        "DAGRON_ACTIONS_PROPOSERS '{raw}' mixes `*` with groups: name the \
+                         groups that may propose, or `*` alone for any session but a viewer's"
+                    );
+                }
+                Some(ActionProposers::Groups(groups))
+            }
+        };
+        Ok(match (on, who) {
+            (false, _) => ActionProposers::Off,
+            (true, None) => anyhow::bail!(
+                "DAGRON_ACTIONS_PROPOSE is on and DAGRON_ACTIONS_PROPOSERS is not set: name the \
+                 groups that may propose, or `*` for any session but a viewer's"
+            ),
+            (true, Some(who)) => who,
+        })
+    }
+
+    /// The `DAGRON_ACTIONS_PROPOSERS` that opens proposing to every session
+    /// but a viewer's.
+    pub const ANY: &'static str = "*";
+
+    /// [`Self::from_values`] from the process environment, with a warning
+    /// where proposing is open to every session but a viewer's.
+    pub fn from_env() -> anyhow::Result<Self> {
+        let proposers = Self::from_values(
+            env_setting("DAGRON_ACTIONS_PROPOSE")?.as_deref(),
+            env_setting("DAGRON_ACTIONS_PROPOSERS")?.as_deref(),
+        )?;
+        if proposers == ActionProposers::AnyNonViewer {
+            tracing::warn!(
+                "DAGRON_ACTIONS_PROPOSERS is `*`: every session but a viewer's may propose an \
+                 action, which starts a plan run under the action's ServiceAccount; name the \
+                 groups that may instead"
+            );
+        }
+        Ok(proposers)
+    }
+
+    /// Whether `claims` may propose, or which refusal code says why not:
+    /// `actions_disabled` (off) or `proposer_not_allowed` (in none of the
+    /// groups, or a viewer, or an agent).
+    pub fn admits(&self, claims: &SessionClaims) -> Result<(), &'static str> {
+        use dagron_core::action_intent::refusal;
+        if matches!(self, ActionProposers::Off) {
+            return Err(refusal::ACTIONS_DISABLED);
+        }
+        if is_viewer(claims) || is_agent(claims) {
+            return Err(refusal::PROPOSER_NOT_ALLOWED);
+        }
+        match self {
+            ActionProposers::Groups(groups)
+                if !claims.groups.iter().any(|g| groups.contains(g)) =>
+            {
+                Err(refusal::PROPOSER_NOT_ALLOWED)
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Whether a refusal at `max_active_runs` of the workflow `name` may name
+/// the runs that hold the cap (`dagron_core::models::MaxActiveRunsReached::holders`).
+/// The holders are runs of that workflow. Where it is one dagron compiles
+/// from an action workflow (`dagron_core::action::is_reserved`), they are
+/// runs the intent path made, which only their intents' readers read
+/// ([`ACTION_READS_SCOPED`]): named here to an admin alone, and to no caller
+/// down a path that does not carry one. An action's execute names the ones
+/// its caller reads itself (`routes::actions`, `target_locked`). Any other
+/// workflow's are named while run reads are not scoped: any caller this API
+/// authenticates may read every such run, so a holder's id tells no one what
+/// they could not read. Scoping run reads (per workflow, per team) must
+/// decide here, for the caller, which holders may be named:
+/// `routes::control`'s refusals ask this before they name any (the error's
+/// own `Display` never does).
+///
+/// `who` is the request's caller where the refusal has it at hand (a rerun,
+/// a retry, a clear, a redrive), and `None` where the run was made down a
+/// submit path that does not carry the caller to the write (`submit_yaml_*`:
+/// a person's submit, and the installation's own, a schedule, a runner, a
+/// plan). Scoping reads must carry the caller down those paths too: a `None`
+/// is then a refusal to name.
+pub fn may_name_holders(who: Option<&AuthUser>, name: &str) -> bool {
+    if ACTION_READS_SCOPED && dagron_core::action::is_reserved(name) {
+        return who.is_some_and(|w| is_admin(&w.0));
+    }
+    !RUN_READS_SCOPED
 }
 
 /// The group whose members may say what started a run they submit.
@@ -86,11 +354,17 @@ pub fn is_control_mutation(method: &axum::http::Method, path: &str) -> bool {
         && !matches!(path, "/api/login" | "/api/logout")
 }
 
-/// The refusal a read-only session gets for a control mutation. JSON, per the error envelope
-/// `docs/API.md` documents — a middleware refusal is no less a client-facing error than a
-/// handler's.
-pub fn read_only_refusal() -> axum::response::Response {
+/// The refusal a read-only session gets for a control mutation to `path`. JSON, per the error
+/// envelope `docs/API.md` documents — a middleware refusal is no less a client-facing error
+/// than a handler's. Under `/api/actions/`, in those routes' refusal shape, with its code
+/// (`read_only`).
+pub fn read_only_refusal_for(path: &str) -> axum::response::Response {
     use axum::response::IntoResponse;
+    #[cfg(feature = "postgres")]
+    if path.starts_with("/api/actions/") {
+        return crate::routes::actions::read_only().into_response();
+    }
+    let _ = path;
     (
         axum::http::StatusCode::FORBIDDEN,
         axum::Json(serde_json::json!({ "error": "viewer role is read-only" })),
@@ -99,8 +373,16 @@ pub fn read_only_refusal() -> axum::response::Response {
 }
 
 /// Extractor that authenticates a request and yields the validated claims.
-/// Returns 401 on any missing/invalid/expired token.
+/// Returns 401 on any missing/invalid/expired token, and 503 when the
+/// datastore could not say whether a token is good ([`LookupFailed`]).
 pub struct AuthUser(pub SessionClaims);
+
+/// Claims a layer ahead of the route has authenticated this request with
+/// (`readscope::scope_run_reads`), by [`authenticate`], the one path:
+/// [`AuthUser`] takes them, so the request is authenticated once. Put on
+/// the request's extensions, which no client can set.
+#[derive(Clone)]
+pub struct Authenticated(pub SessionClaims);
 
 impl FromRequestParts<AppState> for AuthUser {
     type Rejection = StatusCode;
@@ -109,18 +391,69 @@ impl FromRequestParts<AppState> for AuthUser {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
+        if let Some(Authenticated(claims)) = parts.extensions.get::<Authenticated>() {
+            return Ok(AuthUser(claims.clone()));
+        }
         // `validate_exp` is on by default in `Validation::new`, so an expired
         // session fails inside `authenticate`; a token's expiry is checked there
         // too, against its own `expires_at` column.
-        authenticate(&parts.headers, state)
-            .await
-            .map(AuthUser)
-            .ok_or(StatusCode::UNAUTHORIZED)
+        match authenticate(&parts.headers, state).await {
+            Ok(Some(claims)) => Ok(AuthUser(claims)),
+            Ok(None) => Err(StatusCode::UNAUTHORIZED),
+            Err(LookupFailed) => Err(StatusCode::SERVICE_UNAVAILABLE),
+        }
     }
 }
 
-/// Authenticate a request by either credential. `None` means "no valid
-/// credential" — callers that must reject map it to 401 themselves.
+/// The path the caller sent: the `OriginalUri` where a layer rewrote it
+/// (`readscope::scope_run_reads` asks a non-reader's request of a stand-in
+/// run), else the request's own. What the audit middlewares gate and record.
+pub fn asked_path<B>(req: &axum::http::Request<B>) -> String {
+    req.extensions()
+        .get::<axum::extract::OriginalUri>()
+        .map_or_else(|| req.uri().path().to_string(), |o| o.path().to_string())
+}
+
+/// Who sent a request, by its extensions and headers: the claims a layer
+/// ahead already authenticated it with ([`Authenticated`], put there by
+/// `readscope::scope_run_reads`), else [`authenticate`]'s answer, a lookup
+/// that failed included. What the audit middlewares ask, so a request is
+/// authenticated once. (Its parts, not the request: a body is not `Sync`,
+/// and a middleware's future holds this across an await.)
+pub async fn authenticated(
+    extensions: &axum::http::Extensions,
+    headers: &axum::http::HeaderMap,
+    state: &AppState,
+) -> Result<Option<SessionClaims>, LookupFailed> {
+    if let Some(Authenticated(claims)) = extensions.get::<Authenticated>() {
+        return Ok(Some(claims.clone()));
+    }
+    authenticate(headers, state).await
+}
+
+/// A credential that could not be checked: the datastore did not answer
+/// the lookup of a personal access token. Not "no credential" and not "a
+/// bad one": a request is refused on it (`503`), never let on as one not
+/// authenticated, where a later lookup that does answer would see it
+/// through what was to check it first (`readscope::scope_run_reads`, the
+/// viewer and agent gates).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LookupFailed;
+
+/// The answer to a request whose credential could not be checked.
+pub fn lookup_failed_refusal() -> axum::response::Response {
+    use axum::response::IntoResponse;
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the credential could not be checked: try again",
+    )
+        .into_response()
+}
+
+/// Authenticate a request by either credential. `Ok(None)` means "no valid
+/// credential" — callers that must reject map it to 401 themselves;
+/// `Err` that it could not be told ([`LookupFailed`]), which no caller
+/// lets through.
 ///
 /// The single entry point for both the extractor and the audit middleware; see
 /// the module docs for why a second path would be a security bug rather than
@@ -128,27 +461,39 @@ impl FromRequestParts<AppState> for AuthUser {
 pub async fn authenticate(
     headers: &axum::http::HeaderMap,
     state: &AppState,
-) -> Option<SessionClaims> {
-    let presented = bearer_or_cookie(headers)?;
+) -> Result<Option<SessionClaims>, LookupFailed> {
+    let Some(presented) = bearer_or_cookie(headers) else {
+        return Ok(None);
+    };
     // A personal access token is recognised by its prefix; anything else is
     // tried as a JWT, so an ordinary session is untouched by this path.
     if crate::routes::tokens::prefix_of(presented).is_some() {
         return authenticate_token(presented, state).await;
     }
-    decode_session(presented, &state.jwt_secret)
+    Ok(decode_session(presented, &state.jwt_secret))
 }
 
 /// Resolve a personal access token to the owning user's live claims.
 ///
-/// Unknown, revoked and expired tokens all return `None` — "not authenticated",
-/// with no way for a caller to tell which, because that difference would confirm
-/// whether a guessed token exists.
-async fn authenticate_token(presented: &str, state: &AppState) -> Option<SessionClaims> {
-    let prefix = crate::routes::tokens::prefix_of(presented)?;
+/// Unknown, revoked and expired tokens all return `Ok(None)` — "not
+/// authenticated", with no way for a caller to tell which, because that
+/// difference would confirm whether a guessed token exists. A lookup the
+/// datastore did not answer is `Err` ([`LookupFailed`]).
+async fn authenticate_token(
+    presented: &str,
+    state: &AppState,
+) -> Result<Option<SessionClaims>, LookupFailed> {
+    let Some(prefix) = crate::routes::tokens::prefix_of(presented) else {
+        return Ok(None);
+    };
     let computed = crate::routes::tokens::hash_token(presented);
     if let Some(claims) = state.token_cache.get(&computed) {
-        return Some(claims);
+        return Ok(Some(claims));
     }
+    let failed = |e: sqlx::Error| {
+        tracing::error!(error = %e, "a token could not be looked up");
+        LookupFailed
+    };
     // What is read from here on is kept only if no token was revoked
     // meanwhile: a revoke as this reads would otherwise be undone by it.
     let generation = state.token_cache.generation();
@@ -156,32 +501,35 @@ async fn authenticate_token(presented: &str, state: &AppState) -> Option<Session
     // The cleartext prefix is a unique index, so this is one row read rather
     // than hashing the presented token against every row in the table.
     #[allow(clippy::type_complexity)]
-    let row: (
+    let row: Option<(
         String,
         String,
         Option<String>,
         Option<String>,
         Option<String>,
         Option<String>,
-    ) = sqlx::query_as(
+    )> = sqlx::query_as(
         "SELECT user_id, token_hash, expires_at, revoked_at, last_used_at, agent
          FROM api_tokens WHERE prefix = $1",
     )
     .bind(prefix)
     .fetch_optional(&state.read_pool)
     .await
-    .ok()??;
+    .map_err(failed)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
     let (user_id, stored_hash, expires_at, revoked_at, last_used_at, agent) = row;
 
     if revoked_at.is_some() {
-        return None;
+        return Ok(None);
     }
     if let Some(exp) = &expires_at {
         match chrono::DateTime::parse_from_rfc3339(exp) {
-            Ok(t) if chrono::Utc::now() >= t.with_timezone(&chrono::Utc) => return None,
+            Ok(t) if chrono::Utc::now() >= t.with_timezone(&chrono::Utc) => return Ok(None),
             // Fail closed on a corrupt expiry: a credential whose lifetime
             // cannot be established is not one to trust.
-            Err(_) => return None,
+            Err(_) => return Ok(None),
             Ok(_) => {}
         }
     }
@@ -189,18 +537,26 @@ async fn authenticate_token(presented: &str, state: &AppState) -> Option<Session
     // Constant-time compare. The prefix already narrowed this to a single row so
     // the timing channel is thin, but a hash comparison that leaks its match
     // length is free to get right and awkward to explain.
-    if computed.as_bytes().ct_eq(stored_hash.as_bytes()).unwrap_u8() != 1 {
-        return None;
+    if computed
+        .as_bytes()
+        .ct_eq(stored_hash.as_bytes())
+        .unwrap_u8()
+        != 1
+    {
+        return Ok(None);
     }
 
     // Groups are read live rather than frozen onto the token, so a user demoted
     // to `viewer` loses write access through their existing tokens immediately.
-    let user: (String, String, String) =
+    let user: Option<(String, String, String)> =
         sqlx::query_as("SELECT email, name, groups FROM users WHERE id = $1")
             .bind(&user_id)
             .fetch_optional(&state.read_pool)
             .await
-            .ok()??;
+            .map_err(failed)?;
+    let Some(user) = user else {
+        return Ok(None);
+    };
     let (email, name, groups_json) = user;
     let groups: Vec<String> = serde_json::from_str(&groups_json).unwrap_or_default();
 
@@ -218,13 +574,13 @@ async fn authenticate_token(presented: &str, state: &AppState) -> Option<Session
     // own subject, no email to be matched as a person's, and its owner's
     // groups less what no agent holds.
     if let Some(agent) = agent {
-        return Some(SessionClaims {
+        return Ok(Some(SessionClaims {
             sub: format!("{AGENT_PREFIX}{agent}"),
             email: String::new(),
             name: format!("{agent} (an agent of {email})"),
             groups: agent_groups(groups),
             exp: usize::MAX,
-        });
+        }));
     }
     let claims = SessionClaims {
         sub: user_id,
@@ -244,7 +600,7 @@ async fn authenticate_token(presented: &str, state: &AppState) -> Option<Session
             .map(|t| t.with_timezone(&chrono::Utc));
         state.token_cache.put(&computed, &claims, lasts, generation);
     }
-    Some(claims)
+    Ok(Some(claims))
 }
 
 /// How long a service's token is taken for who it was without asking the
@@ -391,6 +747,13 @@ pub async fn agent_gate(
         return None;
     }
     let Some(run_id) = agent_may_touch(method, path) else {
+        // An action is proposed only under a grant of it, which no agent's
+        // token holds yet: refused as the action routes refuse, with a code.
+        #[cfg(feature = "postgres")]
+        if path.starts_with("/api/actions/") {
+            use axum::response::IntoResponse;
+            return Some(crate::routes::actions::agent_not_granted().into_response());
+        }
         return Some(agent_refusal(
             "an agent's token reads, and reruns or cancels the runs it asked for; \
              its runs are made through dagron-ci, as the agent trust class",
@@ -427,6 +790,17 @@ fn decode_session(token: &str, jwt_secret: &str) -> Option<SessionClaims> {
     .map(|d| d.claims)
 }
 
+/// Whether the request's credential is the session cookie: it has no
+/// bearer `Authorization` ([`bearer_or_cookie`] takes that first), so what
+/// authenticated it, if anything, is the cookie a browser sends by itself.
+pub(crate) fn by_cookie(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(extract_bearer)
+        .is_none()
+}
+
 /// The presented credential, from the `Authorization` header or the session
 /// cookie, whichever is present.
 pub(crate) fn bearer_or_cookie(headers: &axum::http::HeaderMap) -> Option<&str> {
@@ -434,16 +808,20 @@ pub(crate) fn bearer_or_cookie(headers: &axum::http::HeaderMap) -> Option<&str> 
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(extract_bearer)
-        .or_else(|| {
-            headers.get(COOKIE).and_then(|v| v.to_str().ok()).and_then(|header| {
-                header.split(';').find_map(|kv| {
-                    kv.trim()
-                        .strip_prefix(SESSION_COOKIE)
-                        .and_then(|rest| rest.strip_prefix('='))
-                        .filter(|v| !v.is_empty())
-                })
-            })
+        .or_else(|| session_cookie(headers))
+}
+
+/// The session cookie's value, where the request sends one that is not
+/// empty, whatever else it sends.
+pub(crate) fn session_cookie(headers: &axum::http::HeaderMap) -> Option<&str> {
+    headers.get(COOKIE).and_then(|v| v.to_str().ok()).and_then(|header| {
+        header.split(';').find_map(|kv| {
+            kv.trim()
+                .strip_prefix(SESSION_COOKIE)
+                .and_then(|rest| rest.strip_prefix('='))
+                .filter(|v| !v.is_empty())
         })
+    })
 }
 
 /// Authenticate, accepting **only** a real session — a personal access token is
@@ -507,6 +885,24 @@ mod read_only_tests {
         }
     }
 
+    /// A refusal names the runs holding a cap exactly while run reads are
+    /// not scoped: scoping them (`RUN_READS_SCOPED`) without deciding who
+    /// may be told fails here.
+    #[test]
+    fn holders_are_named_exactly_while_run_reads_are_unscoped() {
+        let who = AuthUser(claims(&[]));
+        assert_eq!(may_name_holders(Some(&who), "nightly"), !RUN_READS_SCOPED);
+        assert_eq!(may_name_holders(None, "nightly"), !RUN_READS_SCOPED);
+        // A compiled action run's holders (the intent path's runs): to an
+        // admin alone, while action reads are scoped.
+        let admin = AuthUser(claims(&["admin"]));
+        for name in ["action-apply", "action-plan", "action-recover"] {
+            assert!(may_name_holders(Some(&admin), name));
+            assert_eq!(may_name_holders(Some(&who), name), !ACTION_READS_SCOPED);
+            assert_eq!(may_name_holders(None, name), !ACTION_READS_SCOPED);
+        }
+    }
+
     /// The console's three roles as the API sees them: `admin` and `viewer` are groups, and an
     /// operator is a user with none. Only the viewer is read-only — an operator authoring
     /// workflows is the role's whole purpose, so "no groups" must *not* be caught here.
@@ -546,7 +942,7 @@ mod read_only_tests {
     /// The refusal carries the documented JSON envelope, not a plain-text body.
     #[tokio::test]
     async fn the_refusal_is_a_json_envelope() {
-        let res = read_only_refusal();
+        let res = read_only_refusal_for("/api/runs");
         assert_eq!(res.status(), axum::http::StatusCode::FORBIDDEN);
         let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&body).expect("a JSON envelope");

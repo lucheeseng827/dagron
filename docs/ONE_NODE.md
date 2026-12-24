@@ -54,6 +54,10 @@ DAGRON_ADMIN_EMAIL=admin@example.com DAGRON_ADMIN_PASSWORD="$(cat /etc/dagron/ad
   `-shm` beside it.
 - `DAGRON_COOKIE_SECURE=false` where the console is reached over plain
   `http://`, as on a laptop; behind TLS, leave it.
+- dagron-api listens on every interface at `PORT`, for a console other
+  machines reach. Where only this machine should reach it, as on a laptop, or
+  behind a proxy on the same machine, set `DAGRON_API_ADDR=127.0.0.1:8080`
+  instead: it runs what a signed-in caller submits.
 - The console is served at `/` as the Postgres build serves it
   (`DAGRON_CONSOLE_DIR`).
 - The settings of the [edge profile](EDGE_PROFILE.md) (`profile: edge`, the
@@ -94,6 +98,7 @@ Restart=on-failure
 | Control | cancel, rerun, resubmit; a task's retry, clear, approve, reject |
 | Logs | a run's, a task's, a task's attempts |
 | Live updates | `/api/events/stream`, `/api/runs/{id}/stream` |
+| Agents | `/api/conversations`, `/api/agents`; a worker over the runner protocol (`/runner/v1`), its join tokens and its listing (`/api/runners`) |
 | Health | `/healthz`, `/readyz`, `/api/health` |
 
 **Live updates are polled.** SQLite has no `LISTEN/NOTIFY`. The file's triggers
@@ -115,6 +120,16 @@ process made the change: a gate approved or rejected in the console, a run
 submitted with no task left in it, as well as the engine's own writes. The
 engine takes those each tick and looks at those runs alone, and a slice of
 the running runs each `REAP_INTERVAL_MS` is the net under them.
+
+**A runner here serves agents alone.** A worker (the Python SDK's
+`dagron.worker`) enrols with an admin's join token, opens a session for its
+agents and takes their conversations, as against Postgres
+([AGENTS.md](AGENTS.md#serving-an-agent-the-worker)); a workflow's
+`type: agent` task is sent by the engine and answered by it. A session that
+serves no agent is refused (`501`): the engine on the file runs every task,
+so remote runners for tasks are the Postgres build's. A waiting claim looks
+for work every `DAGRON_RUNNER_CLAIM_RECHECK_MS` (1 s): nothing wakes it
+sooner here.
 
 **Run no `ANALYZE` on the file.** The engine keeps no statistics, and the
 indexes of its sweeps, its reap and its live counts are made for the plans
@@ -142,8 +157,12 @@ than a `404`:
 - bundles, sync to Git, badges, Git repositories;
 - schedules and backfills;
 - the fleet, the link, the artifact store's own routes;
-- remote runners (`/api/runners`, `/runner/v1`);
 - the audit log's list.
+
+A runner session that serves no agent (`POST /runner/v1/sessions` without
+`agents`) answers `501` too, as a problem document (`application/problem+json`,
+`title` "Not served on one node"): its tasks would be the engine's, so it would
+take nothing.
 
 An approval that a gate binds to artifacts (`approval_binds`) cannot be
 checked without the artifact index, so approving such a gate answers `501`
@@ -163,7 +182,8 @@ engine's: `CRON_CONFIG` fires them on one node as anywhere
   file; a person signs in, makes a token, stores a workflow and runs it, and
   submits another as YAML with the token; the engine runs both; dagron-api
   reads them back as succeeded, with each task's output, and a live update
-  names the run; `/api/schedules` answers `501`.
+  names the run; `/api/schedules` answers `501`; and a Python worker answers
+  a workflow's `type: agent` task, whose answer the next task reads.
 - Both in `.github/workflows/dagron-one-node-e2e.yml`, in every pull request
   that touches dagron-api, dagron-core, the engine or the script, and again
   as it merges.

@@ -7,13 +7,19 @@
 - **Runtime:** reads stdin, writes stdout · **no ports**, **no network**
 - **Website:** dagron.dev · **Source / full docs:** github.com/lucheeseng827/dagron (`crates/dagron-step-tf`) · Apache-2.0 · from 0.12.0
 
+## Where it fits
+
+This image is one of the steps inside a task: it turns a saved Terraform or OpenTofu plan into the graph an approver sees.
+
+![Where each dagron image runs. Browsers and scripts use dagron-api. An AI agent drives it through dagron-mcp. dagron-ci turns a Git forge's events into runs through dagron-api and reports statuses back; dagron-gitops syncs workflow files from Git into Postgres. dagron-api and dagron-engine share that Postgres. The engine runs each task as a subprocess, container or pod, and dagron-runner takes tasks for other machines by dialling dagron-api. Inside tasks, dagron-ci-exec runs a CI job's steps and the dagron-step images do one job each: sql, spark, mcp, http, fetch, csv and tf.](https://mancube.net/assets/dockerhub/dagron-images.svg)
+
 ## This is a step, not a service
 
 It carries neither Terraform nor OpenTofu: your task's image already has one, with its providers and credentials. Copy the binary in:
 
 ```dockerfile
 FROM your-task-image:1.2.3
-COPY --from=mancube/dagron-step-tf:0.12 \
+COPY --from=mancube/dagron-step-tf:0.13 \
      /usr/local/bin/dagron-step-tf /usr/local/bin/dagron-step-tf
 ```
 
@@ -48,7 +54,7 @@ Edges come from the plan's configuration (references and `depends_on`, through m
 | Tag | What |
 |---|---|
 | `latest` | newest release |
-| `0.12` | floating minor — newest `0.12.x` |
+| `0.13` | floating minor — newest `0.13.x` |
 
 Pin in production — pick the newest published tag rather than copying a version from this page, which ages.
 

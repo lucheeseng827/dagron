@@ -382,10 +382,44 @@ pub async fn get_workflow(
     Ok(Json(wf))
 }
 
+/// An action workflow (`action:`) runs only for an intent, never on a
+/// schedule: a schedule's every fire would be refused, and its slots skipped.
+/// So a workflow that has schedules is not made into one by an edit (`409`,
+/// naming them): they are deleted first. [`crate::routes::schedules`]
+/// refuses a schedule of an action workflow the other way round.
+pub(crate) async fn refuse_action_with_schedules(
+    conn: &mut <crate::db::Db as sqlx::Database>::Connection,
+    workflow_id: &str,
+    spec: &str,
+) -> Result<(), (StatusCode, String)> {
+    if !dagron_core::action::declares_action(spec) {
+        return Ok(());
+    }
+    let schedules: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM schedules WHERE workflow_id = $1 ORDER BY created_at")
+            .bind(workflow_id)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")))?;
+    if schedules.is_empty() {
+        return Ok(());
+    }
+    Err((
+        StatusCode::CONFLICT,
+        format!(
+            "this spec is an action workflow, which runs only for an intent and never on a \
+             schedule, and workflow '{workflow_id}' has {} schedule(s): {}. Delete them first \
+             (DELETE /api/schedules/{{id}})",
+            schedules.len(),
+            schedules.join(", ")
+        ),
+    ))
+}
+
 /// A spec with a `use:` block is only fully checkable once its libraries are
 /// merged in: resolve them and validate the result, so a missing library, a
 /// missing template or a name clash is a 400 on save rather than at the first run.
-async fn validate_imports(
+pub(crate) async fn validate_imports(
     state: &AppState,
     spec: &control::DagSpecInput,
     yaml: &str,
@@ -555,7 +589,7 @@ async fn refuse_if_managed(
     let body = serde_json::json!({
         "error": format!(
             "this workflow is managed by the git repository {url}: change it there. \
-             POST /api/workflows/{id}/sync-to-git opens a pull request from the console; \
+             POST /api/workflows/{id}/sync-to-git with {{\"spec\": …}} proposes the edit as a pull request; \
              an admin can override with ?force=true (git wins again at the next sync)"
         ),
         "repo": url,
@@ -602,6 +636,7 @@ pub async fn update_workflow(
     if locked.is_none() {
         return Err((StatusCode::NOT_FOUND, format!("workflow '{id}' not found")).into());
     }
+    refuse_action_with_schedules(&mut tx, &id, &body.spec).await?;
 
     sqlx::query(
         "UPDATE workflows SET name = $1, spec = $2, description = $3, updated_at = $4 WHERE id = $5",
@@ -888,7 +923,7 @@ pub struct WorkflowRunsParams {
 /// renamed workflow starts a fresh history (documented in API.md).
 /// Backs the read-oriented workflow detail page.
 pub async fn workflow_runs(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
     Path(id): Path<String>,
     axum::extract::Query(params): axum::extract::Query<WorkflowRunsParams>,
@@ -921,9 +956,13 @@ pub async fn workflow_runs(
         format!("${n}")
     });
     let bounds: String = bounds.iter().map(|b| format!(" AND {b}")).collect();
+    // As `GET /api/runs`: a run the intent path made that the caller does
+    // not read is not listed (`crate::readscope`).
+    let scope = crate::readscope::ActionScope::of(&auth.0);
+    let scoped = crate::readscope::ActionScope::sql("wr.action_intent_id", n + 1);
     let sql = format!(
         "{}
-         WHERE d.name = $1{bounds}
+         WHERE d.name = $1 AND {scoped}{bounds}
          {}
          LIMIT $2 OFFSET $3",
         crate::routes::runs::SUMMARY_SELECT,
@@ -936,6 +975,7 @@ pub async fn workflow_runs(
     for value in values {
         read = read.bind(value);
     }
+    read = crate::readscope::bind_scope!(read, scope);
     // As `GET /api/runs` reads a page: from the read replica where it can
     // hold only runs made before the horizon.
     let pool = state.reads.made_by(window.newest(), chrono::Utc::now());
@@ -1033,5 +1073,57 @@ param_schema:
 ");
         assert!(p.is_empty());
         assert_eq!(s["env"].choices, vec!["a", "b"], "a malformed parameters map keeps the schema");
+    }
+
+    /// `type`, `min` and `max` reach a client as `GET /api/workflows/{id}`
+    /// serializes them, beside the string rules.
+    #[test]
+    fn typed_parameters_are_returned_with_their_type_and_bounds() {
+        let (_, schema) = parse_params(
+            "name: w\nparameters: { n: \"3\", on: \"false\" }\nparam_schema:\n  n: { type: int, min: 1, max: 10 }\n  on: { type: bool }\ntasks: []\n",
+        );
+        let body = serde_json::to_value(&schema).unwrap();
+        assert_eq!(
+            body["n"],
+            serde_json::json!({ "type": "int", "min": 1, "max": 10 })
+        );
+        assert_eq!(body["on"], serde_json::json!({ "type": "bool" }));
+    }
+
+    /// A workflow with schedules is not made into an action workflow by an
+    /// edit, and one without any is.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn a_scheduled_workflow_does_not_become_an_action() {
+        use axum::http::StatusCode;
+        let (_, state) = crate::one_node_tests::one_node().await;
+        let action = include_str!("../../../../examples/actions/k8s_scale.yaml");
+        let mut conn = state.write_pool.acquire().await.unwrap();
+        for id in ["wf-sched", "wf-free"] {
+            sqlx::query("INSERT INTO workflows (id, name, spec, created_at, updated_at) VALUES ($1, $1, 'name: w\ntasks: []', 't', 't')")
+                .bind(id)
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+        }
+        sqlx::query("INSERT INTO schedules (id, workflow_id, cron_expr, created_at, updated_at) VALUES ('s-1', 'wf-sched', '0 * * * * *', 't', 't')")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        let (status, msg) = super::refuse_action_with_schedules(&mut conn, "wf-sched", action)
+            .await
+            .unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(
+            msg.contains("has 1 schedule(s): s-1") && msg.contains("Delete them first"),
+            "{msg}"
+        );
+        // A workflow of tasks keeps its schedules; an unscheduled one may become an action.
+        super::refuse_action_with_schedules(&mut conn, "wf-sched", "name: w\ntasks: []\n")
+            .await
+            .unwrap();
+        super::refuse_action_with_schedules(&mut conn, "wf-free", action)
+            .await
+            .unwrap();
     }
 }

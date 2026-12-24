@@ -1,0 +1,25 @@
+[package]
+name = "dagron-receipt"
+version = "0.1.0"
+edition = "2021"
+# MSRV — see the root Cargo.toml for how 1.88 was measured.
+rust-version = "1.88"
+license = "Apache-2.0"
+description = "The evidence of one comparison of two tables: the SQL that ran, what each side answered and the verdict, in a file that can be checked with no database, and signed."
+
+[features]
+default = ["sign"]
+# Sign a receipt, and check a signature. Without it a receipt is written and checked, and
+# nothing here does public-key cryptography.
+sign = ["dep:ring", "dep:base64"]
+
+[dependencies]
+# The spec and the walk, under the names the copied source calls them by.
+row_digest_spec = { package = "dagron-digest", path = "../dagron-digest", features = ["native"] }
+row_walk = { package = "dagron-bisect", path = "../dagron-bisect" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+# Both are in the lock already, for what else dagron signs.
+ring = { version = "0.17", optional = true }
+base64 = { version = "0.22", optional = true }

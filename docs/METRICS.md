@@ -122,6 +122,7 @@ standard `process_` names.
 | `scheduler_workflow_last_run_finished_timestamp_seconds` | gauge | `workflow` | Unix time that run finished. |
 | `scheduler_workflow_last_run_success` | gauge | `workflow` | `1` if that run succeeded, `0` if it failed. |
 | `scheduler_runs_deadline_exceeded_total` | counter | | Runs failed by `run_timeout_secs`. |
+| `scheduler_worker_self_fenced_total` | counter | | Tasks this engine stopped because it could not renew their lease for half its length (`DAGRON_ENGINE_SELF_FENCE`, off by default). Each says nothing afterwards and is handed on by the lease sweep. Always `0` with the switch off. |
 | `scheduler_runs_admitted_total` | counter | | Runs this scheduler let in after they waited for their workflow's `max_active_runs` (`when_full`). |
 | `scheduler_image_pulls_total` | counter | | Pulls of a task's, a service's or a step's image the Docker executor made (each of the engine's own two images too). One image is pulled once at a time on a host however many tasks want it. |
 | `scheduler_image_pull_failures_total` | counter | | Those pulls that failed. |
@@ -166,7 +167,8 @@ or `scheduler_tasks_failed_total`. Either way it records no sample in
 |---|---|---|---|
 | `scheduler_queue_depth` | gauge (datastore) | | Ready tasks waiting for a worker. |
 | `scheduler_ready_tasks_by_class` | gauge (datastore) | `runner_class` | The same backlog, by the pool that must serve it. |
-| `scheduler_ready_oldest_age_seconds` | gauge (datastore) | `runner_class` | Age of the longest-waiting ready task in the class. A class no engine serves only ever grows here. |
+| `scheduler_ready_oldest_age_seconds` | gauge (datastore) | `runner_class` | Age of the longest-waiting ready task in the class. A class no engine serves only ever grows here, unless `DAGRON_UNSERVED_SECS` is set. |
+| `scheduler_unserved_failures_total` | counter | `runner_class` | Ready tasks failed because no engine or runner served their class for `DAGRON_UNSERVED_SECS` ([CONFIG.md](CONFIG.md)). Counted on the leader that failed them, so sum across engines. The first 20 classes to fail on an engine each keep a series of their own while it runs; a class that first fails after that is counted in `other`, so every series only goes up. Each is also a `config` fault on `scheduler_task_faults_total`. |
 
 The two per-class gauges are emitted only while there is at least one ready
 task. In an alert, an absent series means an empty queue, not a broken scrape.
@@ -185,14 +187,26 @@ is at its `ResourceQuota` is not a failed attempt. The task goes back to
 
 A dispatch held back because an earlier attempt of its task is still stopping
 goes the same way, on Docker and on Kubernetes, and is counted and shown with
-these. Its refusal text says which it is: "an earlier attempt of this task may
-still be running". Such a wait lasts a task's grace, not a queue's length.
+these. Its refusal text says which it is: "waiting on the executor's API: an
+earlier attempt of this task may still be running". Such a wait lasts a
+task's grace, not a queue's length.
+
+**The names are historical: these four count every wait, not only quota's.**
+A task held to an allowlist whose namespace's network sentinel has no pod up
+or moved under its gate (refusal `not started: waiting on the namespace's
+network sentinel: …`), and one handed back because a read or write of its pod
+failed, its pod kept changing while it was cleared, or an earlier attempt is
+not yet gone (`not started: waiting on the executor's API: …`), are counted
+here as a full quota is. They carry no cause label: the gauges are counts of
+task rows, which keep the refusal text and not a cause, and a label added now
+would split the series that dashboards and alerts already sum. Each task's
+refusal, and the engine's log lines of it, say which wait it is.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `scheduler_quota_refusals_total` | counter | | Dispatches refused by a full namespace quota and returned to the queue. No attempt was consumed. |
-| `scheduler_quota_wait_expired_total` | counter | | Tasks failed because they waited on quota past `DAGRON_QUOTA_WAIT_MAX_SECS`. |
-| `scheduler_tasks_waiting_on_quota` | gauge (datastore) | | Ready tasks whose last dispatch was refused for quota. |
+| `scheduler_quota_refusals_total` | counter | | Dispatches refused and returned to the queue to wait (a full namespace quota, a network sentinel, the executor's API, an earlier attempt still stopping). No attempt was consumed. |
+| `scheduler_quota_wait_expired_total` | counter | | Tasks failed because they waited past `DAGRON_QUOTA_WAIT_MAX_SECS`, on any of those. |
+| `scheduler_tasks_waiting_on_quota` | gauge (datastore) | | Ready tasks whose last dispatch was refused to wait, on any of those. |
 | `scheduler_quota_wait_oldest_age_seconds` | gauge (datastore) | | Seconds since the first refusal of the task that has waited longest. `0` when none is waiting. |
 
 All four are emitted at zero from the first scrape, whatever the executor.
@@ -239,7 +253,7 @@ quiet engine reads under 1.
 
 The reconcile loop's maintenance sweeps, each by name in the `sweep` label:
 `orphans`, `leases`, `sessions`, `stops`, `quota_summary`, `deadlines`,
-`stopped_runs`, `admissions`, `alerts`, `approvals`, `finishes`, `subworkflows`, `fanouts`,
+`stopped_runs`, `admissions`, `alerts`, `approvals`, `agent_deadlines`, `finishes`, `subworkflows`, `fanouts`,
 `waits`, `url_waits`,
 `external_polls`, `external_cancels`, `dataset_waits`, `dataset_triggers`,
 `teardowns`, `gangs` and `reap`. Each runs at its own interval
@@ -254,7 +268,7 @@ takes the sweep's slot. Every sweep is emitted from the first scrape, at zero.
 | `scheduler_sweep_rows_total` | counter | `sweep` | Rows this engine's passes acted on: leases recovered, runs failed, sensors resolved, barriers expanded or joined, workloads deleted. |
 | `scheduler_sweep_last_pass_timestamp_seconds` | gauge | `sweep` | Unix time each sweep last ran on this engine, whether or not it found anything to do (the stops of an engine that holds no task, the teardowns of one with no room for any, and the reap a tick that looked at every running run did in full, all count); `0` for never. |
 | `scheduler_sweep_interval_seconds` | gauge | `sweep` | Each sweep's interval on this engine; `0` for a sweep switched off here (`orphans` with no `DAGRON_INSTALLATION`, `gangs` without gangs, `quota_summary` with `DAGRON_QUOTA_WAIT_MAX_SECS=0`, `dataset_triggers` with `DATASET_TRIGGERS=0`), and for `reap` with `REAP_INTERVAL_MS=0`. |
-| `scheduler_sweep_lateness_seconds` | histogram | `sweep`, `le` | How long after it fell due a sweep acted on what it did: a time sensor's `wake_at`, an HTTP sensor's next poll, a run's deadline or soft deadline, an approval's timeout. Buckets 0.05 s to 300 s. For `waits`, `url_waits`, `deadlines`, `alerts` and `approvals` alone. |
+| `scheduler_sweep_lateness_seconds` | histogram | `sweep`, `le` | How long after it fell due a sweep acted on what it did: a time sensor's `wake_at`, an HTTP sensor's next poll, a run's deadline or soft deadline, an approval's timeout, a `type: agent` task's deadline. Buckets 0.05 s to 300 s. For `waits`, `url_waits`, `deadlines`, `alerts`, `approvals` and `agent_deadlines` alone. |
 | `scheduler_db_invalid_indexes` | gauge | | Indexes of the datastore that a `CREATE INDEX CONCURRENTLY` cut short left INVALID, as the engine last looked (not those of a table an index is being built on as it looks, which are INVALID until the build ends; a build by another role than the engine's does not show so, and its index counts while it runs): as it starts, and every five minutes after. Postgres keeps such an index up to date and never reads it, so the sweep it was made for reads every running row again; nothing rebuilds it but `REINDEX INDEX CONCURRENTLY <name>`, which the engine's log names, and once that is done the gauge clears at the next look, with no restart. The copies a `REINDEX INDEX CONCURRENTLY` makes while it runs (`<name>_ccnew`, `<name>_ccold`) are not counted; one that a REINDEX cut short leaves behind is dropped by hand. Always 0 on SQLite. |
 | `scheduler_db_connection_limit` | gauge | `scope` | The connection limits over the engine's sessions, as it last read them (as it starts, and every five minutes after; Postgres only): `database`, its database's `CONNECTION LIMIT`; `login`, its login's; `server`, `max_connections` less `superuser_reserved_connections` and `reserved_connections`. A build that adds control-database checks adds the same of the control database its meter and run sink write to (`control_database`, `control_login`, `control_server`). A scope with no limit has no sample, and a read that fails leaves the last one's. The engine's log says, once for each set of limits, where its pool and its LISTEN session are past one, or past half of one, where a rollout's second pod beside it would be refused sessions; it never stops on it. |
 | `scheduler_db_connection_sessions` | gauge | `scope` | The sessions under each scope of `scheduler_db_connection_limit`, as the engine last read them. Any login sees every session's database and login, so `database` and `login` count every login's sessions, `database` with its autovacuum and parallel workers too (which its `CONNECTION LIMIT` does not count, so it may read a little high); only a login with `pg_read_all_stats` sees another login's backend type, so `server`, which counts client sessions, is every login's with it and the engine's own without. Alert on `scheduler_db_connection_sessions / scheduler_db_connection_limit` near 1. |
@@ -557,7 +571,8 @@ Start with these. Thresholds are starting points; tune them to your workload.
 |---|---|---|---|
 | Engine down | `up{job="dagron-engine"} == 0` | 2m | A scheduler replica is unreachable. |
 | Backlog growing | `max(deriv(scheduler_queue_depth[10m])) > 0` | 10m | Ready tasks arrive faster than they drain. |
-| Task stuck in a class | `max by (runner_class) (scheduler_ready_oldest_age_seconds) > 600` | 5m | A runner class no engine is serving. |
+| Task stuck in a class | `max by (runner_class) (scheduler_ready_oldest_age_seconds) > 600` | 5m | A runner class no engine is serving, or one whose pool is full: it fires for a busy class too. |
+| Tasks failed for a class nothing serves | `sum by (runner_class) (increase(scheduler_unserved_failures_total[1h])) > 0` | 0m | With `DAGRON_UNSERVED_SECS` set: a runner class had no engine or runner for the bound, and its ready tasks were failed. |
 | Reconcile loop saturated | `histogram_quantile(0.95, sum by (le) (rate(scheduler_reconcile_tick_seconds_bucket[5m]))) > 1` | 5m | The control plane is falling behind. |
 | DB pool saturated | `max(scheduler_db_pool_in_use / scheduler_db_pool_max) > 0.9` | 5m | The engine is starved of connections. |
 | Dead letters parked | `max(scheduler_dead_letters) > 0` | 15m | Submissions are being rejected and nobody has redriven them. |
@@ -567,8 +582,8 @@ Start with these. Thresholds are starting points; tune them to your workload.
 | Workloads outliving tasks | `increase(scheduler_orphan_workloads_reaped_total[1h]) > 0` | 0m | A scheduler died mid-task. |
 | Claims paused | `max(scheduler_claims_paused) == 1` | 15m | The pressure file has been holding work for a long time. |
 | Clock drifted | `scheduler_clock_confidence == 1` | 5m | New runs are being stamped with a clock that stepped. |
-| Tasks waiting on quota | `max(scheduler_quota_wait_oldest_age_seconds) > 900` | 5m | A task has waited more than 15 minutes for room in its namespace's `ResourceQuota`. |
-| Quota wait gave up | `increase(scheduler_quota_wait_expired_total[30m]) > 0` | 0m | A task failed after waiting on quota for `DAGRON_QUOTA_WAIT_MAX_SECS`. |
+| Tasks waiting on quota | `max(scheduler_quota_wait_oldest_age_seconds) > 900` | 5m | A task has waited more than 15 minutes for room in its namespace's `ResourceQuota`, or on its network sentinel or the executor's API (its refusal says which). |
+| Quota wait gave up | `increase(scheduler_quota_wait_expired_total[30m]) > 0` | 0m | A task failed after waiting (on quota, a network sentinel or the executor's API) for `DAGRON_QUOTA_WAIT_MAX_SECS`. |
 | Log store removals failing | `max(scheduler_log_sweeps_failing) > 0` | 30m | The log store refuses the GC's deletes (credentials without delete, an object lock) or does not answer: logs no one reads pile up. See [`OPERATIONS.md`](OPERATIONS.md). |
 | Log store GC behind | `max(scheduler_log_sweeps_oldest_age_seconds) > 7200` | 0m | Tasks have waited two hours for the GC: no engine with the store sweeps it, or its removals keep failing. |
 | Sweep not running | the "sweep that no engine of an installation has run" recipe under [Sweeps](#sweeps) | 5m | No engine of an installation has run one of its maintenance sweeps for ten of the sweep's intervals, or five minutes where that is longer: leases are not recovered, sensors not resolved, or deadlines not enforced. |

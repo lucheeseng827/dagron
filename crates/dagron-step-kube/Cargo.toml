@@ -1,0 +1,46 @@
+[package]
+name = "dagron-step-kube"
+version = "0.1.0"
+edition = "2021"
+# MSRV — see the root Cargo.toml for how 1.88 was measured.
+rust-version = "1.88"
+description = "dagron Kubernetes action step — one operation of an action (snapshot, check, plan, apply, verify, rollback, record) on a Deployment, StatefulSet, DaemonSet or Node, as an action workflow compiles it."
+
+[[bin]]
+name = "dagron-step-kube"
+path = "src/main.rs"
+
+[lib]
+name = "dagron_step_kube"
+path = "src/lib.rs"
+
+[dependencies]
+# The Kubernetes client, as the executor and dagron-step-spark have it: the
+# same versions and features, so the lock gains no second tree. Not optional,
+# unlike dagron-step-spark's: talking to the API server is all this step does.
+kube = { version = "3", default-features = false, features = ["client", "rustls-tls"] }
+k8s-openapi = { version = "0.27", features = ["v1_31"] }
+# kube's rustls client needs a process-wide crypto provider installed first:
+# ring, which reqwest's rustls already brings, and no aws-lc build in the image.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+# The artifact API (`DAGRON_ARTIFACTS_API`): the house feature set, as
+# dagron-step-spark has it, so the lock's two reqwest trees stay two.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+# The plan's digest, as dagron-api's approval `binds` computes it.
+sha2 = "0.10"
+chrono = "0.4"
+# `--version`, answered as every dagron binary answers it.
+dagron-logging = { path = "../dagron-logging" }
+
+# Deliberately NOT a dependency: dagron-core. Its `default = ["sqlite"]` would
+# link a bundled SQLite into the image every action task runs, to reuse the
+# contract this step reads. The contract is the doc comment on `OPS` in
+# `dagron-core/src/action.rs`; this crate's tests read the compiled golden
+# workflows in `dagron-core/tests/fixtures/actions/` to hold the two together.
+
+[dev-dependencies]
+serde_yaml = "0.9"

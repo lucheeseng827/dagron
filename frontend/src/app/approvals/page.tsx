@@ -7,12 +7,19 @@ import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import dynamic from "next/dynamic";
 import { useToast } from "@/components/Toasts";
+import ActionGatePlan from "@/components/ActionGatePlan";
 import { approveTask, listApprovals, rejectTask } from "@/lib/dagron-api";
 import { errMsg } from "@/lib/err";
 import { absTime, timeAgo } from "@/lib/time";
 import { envelopeOf, gateHref } from "@/lib/state-pending";
 import { tfGraphOf } from "@/lib/tf-graph";
 import type { PendingApproval } from "@/types/dagron";
+
+/// The artifact an action's gate binds: its plan, staged by the apply run.
+const ACTION_PLAN = "plan/plan.json";
+
+/// The plan an action's gate binds, as the list gives it.
+const boundPlan = (a: PendingApproval) => a.show.find((s) => s.bound && s.path === ACTION_PLAN) ?? null;
 
 // React Flow is loaded only when a gate has a plan graph to draw.
 const PlanGraph = dynamic(() => import("@/components/tf/PlanGraph"), { ssr: false });
@@ -23,6 +30,21 @@ export default function ApprovalsPage() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [comments, setComments] = useState<Record<string, string>>({});
+  // An action's gate: the digest of the plan its preview read and checked
+  // against the gate's, by task; approved only by that, once checked.
+  const [verified, setVerified] = useState<Record<string, string | null>>({});
+  const verifiedFor = useCallback(
+    (task: string) => (digest: string | null) => setVerified((v) => ({ ...v, [task]: digest })),
+    [],
+  );
+  // Whether an action's gate is approved from here now, and why not.
+  const actionHeld = (a: PendingApproval): string | null => {
+    if (!a.intent_id) return null;
+    const plan = boundPlan(a);
+    if (!plan?.sha256) return "The plan this gate binds is not there yet";
+    if (verified[a.task_id] !== plan.sha256) return "The plan shown has not been checked against the one this gate binds";
+    return null;
+  };
 
   const load = useCallback(() => {
     listApprovals()
@@ -47,9 +69,11 @@ export default function ApprovalsPage() {
       const comment = comments[a.task_id];
       // Approve exactly the bytes this page showed: the server refuses if a bound
       // artifact has changed since.
-      const digests = Object.fromEntries(
-        a.show.filter((s) => s.bound && s.sha256).map((s) => [s.path, s.sha256 as string]),
-      );
+      // An action's gate: the digest of the bytes its preview showed and
+      // checked, and nothing else.
+      const digests = a.intent_id
+        ? { [ACTION_PLAN]: verified[a.task_id] as string }
+        : Object.fromEntries(a.show.filter((s) => s.bound && s.sha256).map((s) => [s.path, s.sha256 as string]));
       if (approve) await approveTask(a.run_id, a.task_id, comment, digests);
       else await rejectTask(a.run_id, a.task_id, comment);
       toast(approve ? `Approved "${a.task_name}"` : `Rejected "${a.task_name}"`);
@@ -92,6 +116,16 @@ export default function ApprovalsPage() {
                 <Link href={`/runs/detail/?id=${a.run_id}&task=${encodeURIComponent(a.task_name)}`} className="mono" style={{ color: "var(--blue)" }}>
                   run {a.run_id.slice(0, 8)}
                 </Link>
+                {/* An action's gate: its plan, blast radius and decision are
+                    the intent's, read there. */}
+                {a.intent_id && (
+                  <>
+                    {" · "}
+                    <Link href={`/actions/detail/?id=${encodeURIComponent(a.intent_id)}`} style={{ color: "var(--blue)" }}>
+                      open the action&apos;s plan
+                    </Link>
+                  </>
+                )}
                 {/* A state plan's gate: its envelope reads as a table of models,
                     with the SQL and the warnings, under State plans. */}
                 {envelopeOf(a) && (
@@ -117,7 +151,7 @@ export default function ApprovalsPage() {
                 {!a.can_approve && !a.can_reject && " — you are not permitted to decide this gate"}
               </div>
             )}
-            {(a.message || a.show.length > 0) && (
+            {(a.message || a.show.length > 0 || a.intent_id) && (
               <div style={{ flexBasis: "100%", display: "flex", flexDirection: "column", gap: 6, fontSize: 13 }}>
                 {a.message && <div style={{ whiteSpace: "pre-wrap" }}>{a.message}</div>}
                 {a.show.length > 0 && (
@@ -142,6 +176,16 @@ export default function ApprovalsPage() {
                       </a>
                     ))}
                   </div>
+                )}
+                {a.intent_id && (
+                  <ActionGatePlan
+                    intentId={a.intent_id}
+                    artifact={(() => {
+                      const p = boundPlan(a);
+                      return p ? { url: p.url, sha256: p.sha256 } : null;
+                    })()}
+                    onVerified={verifiedFor(a.task_id)}
+                  />
                 )}
                 {/* A Terraform/OpenTofu plan's gate: what it changes, drawn. */}
                 {(() => {
@@ -170,13 +214,15 @@ export default function ApprovalsPage() {
             <div style={{ marginLeft: "auto", display: "flex", gap: 8 }}>
               <button
                 onClick={() => resolve(a, true)}
-                disabled={busy === a.task_id || !a.can_approve || a.show.some((s) => s.bound && !s.sha256)}
+                disabled={
+                  busy === a.task_id || !a.can_approve || a.show.some((s) => s.bound && !s.sha256) || actionHeld(a) !== null
+                }
                 title={
                   !a.can_approve
                     ? "You are not allowed to approve this gate"
                     : a.show.some((s) => s.bound && !s.sha256)
                       ? "A bound artifact does not exist yet, so there is nothing to approve"
-                      : undefined
+                      : (actionHeld(a) ?? undefined)
                 }
                 className="dy-btn dy-btn-primary"
               >

@@ -83,10 +83,12 @@ echo "== starting the stack (engine on the Docker executor, MinIO, the shop)"
 # The bucket, made once MinIO answers: waited for, its failure the run's.
 "${compose[@]}" run --rm --no-deps minio-seed >/dev/null || fail "seeding MinIO's etl bucket failed"
 
-# The API, signed in as the stack's seeded admin.
+# The API, signed in as the stack's seeded admin. Origin goes with every
+# call, reads too: dagron-api takes a write made with the session cookie only
+# from its own origin (CSRF), and a read ignores it.
 api() {
   local method=$1 path=$2 body=${3:-}
-  curl -fsS -b "$jar" -X "$method" "$API$path" -H 'Content-Type: application/json' ${body:+-d "$body"}
+  curl -fsS -b "$jar" -H "Origin: $API" -X "$method" "$API$path" -H 'Content-Type: application/json' ${body:+-d "$body"}
 }
 for _ in $(seq 1 90); do
   curl -fsS -o /dev/null "$API/readyz" 2>/dev/null && break

@@ -5,7 +5,7 @@
 #
 # This image holds the deploy's secrets while it runs: what goes into it is
 # checked. OpenTofu's archive against the release's SHA256SUMS; pin the two
-# dagron images below by digest (`…:0.12@sha256:…`) once you have pulled them.
+# dagron images below by digest (`…:0.13@sha256:…`) once you have pulled them.
 FROM docker.io/library/debian:bookworm-slim
 ARG TOFU_VERSION=1.13.9
 # amd64 or arm64: set by `podman build --platform` / buildx, amd64 otherwise.
@@ -20,7 +20,7 @@ RUN apt-get update -q && apt-get install -y -q --no-install-recommends \
     && grep " $zip\$" SHA256SUMS | sha256sum -c - \
     && unzip -q "$zip" tofu -d /usr/local/bin && rm "$zip" SHA256SUMS \
     && apt-get purge -y unzip && rm -rf /var/lib/apt/lists/*
-COPY --from=docker.io/mancube/dagron-step-tf:0.12 /usr/local/bin/dagron-step-tf /usr/local/bin/dagron-step-tf
+COPY --from=docker.io/mancube/dagron-step-tf:0.13 /usr/local/bin/dagron-step-tf /usr/local/bin/dagron-step-tf
 # dagron-ci-exec runs the steps, and reads their reports and summaries.
-COPY --from=docker.io/mancube/dagron-ci-exec:0.12 /usr/local/bin/dagron-ci-exec /dagron/bin/dagron-ci-exec
+COPY --from=docker.io/mancube/dagron-ci-exec:0.13 /usr/local/bin/dagron-ci-exec /dagron/bin/dagron-ci-exec
 USER 65532:65532

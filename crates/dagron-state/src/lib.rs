@@ -118,7 +118,9 @@
 //! assert_eq!(spec.tasks[1].command[2], "dbt run --select mart_revenue --strategy ");
 //! ```
 
+pub mod checks;
 pub mod compile;
+pub mod costs;
 pub mod explain;
 pub mod moves;
 #[cfg(feature = "http")]

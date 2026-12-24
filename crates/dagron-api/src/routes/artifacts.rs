@@ -95,6 +95,198 @@ pub(crate) async fn artifact_sha256(
     Ok(Some(format!("{:x}", hasher.finalize())))
 }
 
+/// Refuse a person's (or a token's) write to the artifacts of a run
+/// compiled from an action workflow (`dagron_core::action::is_reserved`
+/// names it): `PUT`, `DELETE`, and a direct upload begun or completed. Such
+/// a run's artifacts are its own tasks' to write, each under its own name
+/// (`/task/v1/artifacts`), and dagron-api's own (an approval's digests):
+/// the plan an intent is decided and approved on is the plan its task
+/// wrote, and no one may put another in its place. `403`, before anything is
+/// touched. A run that is not there is let through, as before: the write
+/// answers for itself.
+pub(crate) async fn refuse_action_run_write(
+    state: &AppState,
+    run_id: &str,
+) -> Result<(), (StatusCode, String)> {
+    if is_compiled_action_run(state, run_id).await? {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!(
+                "run '{run_id}' is a run compiled from an action workflow: its artifacts are \
+                 written by its own tasks alone"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// `404` for a run that is not there: an artifact is written (`PUT`, a
+/// direct upload begun or completed) to a run there is, asked before a byte
+/// of the body is read or anything is written. So a request about a run its
+/// caller may not read, which the read scope asks of a stand-in that names
+/// no run (`crate::readscope`), writes nothing.
+pub(crate) async fn refuse_unknown_run(
+    state: &AppState,
+    run_id: &str,
+) -> Result<(), (StatusCode, String)> {
+    let there: Option<i64> =
+        sqlx::query_scalar("SELECT CAST(1 AS BIGINT) FROM workflow_runs WHERE id = $1")
+            .bind(run_id)
+            .fetch_optional(&state.write_pool)
+            .await
+            .map_err(|e| internal("a run could not be read", e))?;
+    if there.is_none() {
+        return Err((StatusCode::NOT_FOUND, format!("run '{run_id}' not found")));
+    }
+    Ok(())
+}
+
+/// Whether run `run_id` is a run compiled from an action workflow (its
+/// workflow's name is `action-plan` or `action-apply`); `false` for a run
+/// that is not there. Read from the database written to, so a run just
+/// made is seen, and kept ([`CompiledRuns`]) once read: what the artifact
+/// writes and the person routes that would run one again
+/// (`routes::control`'s rerun, retry and clear) ask.
+///
+/// Postgres's alone: this module is compiled only with the `postgres`
+/// feature (`routes/mod.rs`), so a SQLite build neither serves these
+/// artifact routes nor asks this; `routes::control::refuse_action_run_again`,
+/// which a SQLite build compiles, answers "not an action run" there without
+/// a read.
+pub(crate) async fn is_compiled_action_run(
+    state: &AppState,
+    run_id: &str,
+) -> Result<bool, (StatusCode, String)> {
+    Ok(match compiled_runs().get(run_id) {
+        Some(reserved) => reserved,
+        None => {
+            // From the database written to: the gate must see a run just
+            // made.
+            let name: Option<String> = sqlx::query_scalar(
+                "SELECT d.name FROM workflow_runs r JOIN workflow_definitions d ON d.id = r.definition_id
+                  WHERE r.id = $1",
+            )
+            .bind(run_id)
+            .fetch_optional(&state.write_pool)
+            .await
+            .map_err(|e| internal("a run's workflow could not be read", e))?;
+            // A run's definition never changes, so what one is is kept;
+            // a run not there (yet) is not, and is asked again.
+            match name {
+                Some(name) => {
+                    let reserved = dagron_core::action::is_reserved(&name);
+                    compiled_runs().put(run_id, reserved);
+                    reserved
+                }
+                None => false,
+            }
+        }
+    })
+}
+
+/// How many runs [`CompiledRuns`] keeps the answer for.
+const COMPILED_RUNS_KEPT: usize = 4096;
+
+/// Whether each run is a compiled action run, as the database answered it
+/// ([`refuse_action_run_write`]): a run's definition never changes, so an
+/// answer stays true for the run's life. At most [`COMPILED_RUNS_KEPT`],
+/// the oldest let go first. Per process.
+#[derive(Default)]
+struct CompiledRuns {
+    kept: std::collections::HashMap<String, bool>,
+    order: std::collections::VecDeque<String>,
+}
+
+/// The one [`CompiledRuns`] of this process, behind its lock.
+fn compiled_runs() -> &'static CompiledRunsLock {
+    static RUNS: std::sync::OnceLock<CompiledRunsLock> = std::sync::OnceLock::new();
+    RUNS.get_or_init(CompiledRunsLock::default)
+}
+
+#[derive(Default)]
+struct CompiledRunsLock(std::sync::Mutex<CompiledRuns>);
+
+impl CompiledRunsLock {
+    // A poisoned lock is taken all the same: what it guards is a cache of
+    // answers that never change, whole after every insert, so a panic
+    // elsewhere must not turn the cache off for good.
+    fn get(&self, run_id: &str) -> Option<bool> {
+        let runs = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        runs.kept.get(run_id).copied()
+    }
+
+    fn put(&self, run_id: &str, reserved: bool) {
+        let mut runs = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if runs.kept.insert(run_id.to_string(), reserved).is_none() {
+            runs.order.push_back(run_id.to_string());
+            while runs.order.len() > COMPILED_RUNS_KEPT {
+                if let Some(oldest) = runs.order.pop_front() {
+                    runs.kept.remove(&oldest);
+                }
+            }
+        }
+    }
+}
+
+/// What the artifact index recorded of `key`: `None` where it has no row,
+/// `Some(None)` where the row has no digest (an upload begun, not yet
+/// recorded), `Some(Some(sha256))` once recorded.
+pub(crate) async fn indexed_sha256(
+    state: &AppState,
+    key: &ArtifactKey,
+) -> Result<Option<Option<String>>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT sha256 FROM artifacts WHERE run_id = $1 AND task_name = $2 AND name = $3",
+    )
+    .bind(&key.run_id)
+    .bind(&key.task)
+    .bind(&key.name)
+    .fetch_optional(&state.write_pool)
+    .await
+}
+
+/// Why an artifact's bytes could not be read whole ([`read_capped`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReadError {
+    /// No artifact store is configured (`DAGRON_ARTIFACT_DIR` unset).
+    NoStore,
+    /// It is past the bytes the reader takes.
+    TooLarge,
+    /// The store could not be read (logged).
+    Failed,
+}
+
+/// The (decrypted) bytes stored under `key`, read whole up to `cap`; past
+/// it, [`ReadError::TooLarge`], having read no more than one byte past it.
+/// `Ok(None)` where there is no such artifact.
+pub(crate) async fn read_capped(
+    state: &AppState,
+    key: &ArtifactKey,
+    cap: usize,
+) -> Result<Option<Vec<u8>>, ReadError> {
+    use tokio::io::AsyncReadExt;
+
+    let s = state.artifact_store.as_deref().ok_or(ReadError::NoStore)?;
+    let reader = match s.get_stream(key).await {
+        Ok(r) => r,
+        Err(e) if is_not_found(&e) => return Ok(None),
+        Err(e) => {
+            tracing::error!(error = %e, "artifact read: open failed");
+            return Err(ReadError::Failed);
+        }
+    };
+    let mut bytes = Vec::new();
+    let limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
+    if let Err(e) = reader.take(limit).read_to_end(&mut bytes).await {
+        tracing::error!(error = %e, "artifact read: read failed");
+        return Err(ReadError::Failed);
+    }
+    if bytes.len() > cap {
+        return Err(ReadError::TooLarge);
+    }
+    Ok(Some(bytes))
+}
+
 /// `PUT /api/runs/{run_id}/artifacts/{task}/{name}` — store the request body under
 /// the key (encrypted at rest when a KEK provider is configured), and record it
 /// in the artifact index: its size, its sha256 and when it expires
@@ -106,6 +298,11 @@ pub async fn put_artifact(
     Query(keep): Query<Keep>,
     body: Body,
 ) -> Result<(StatusCode, String), (StatusCode, String)> {
+    // What is refused without a read is refused first: no store (503); a
+    // body past its limit, by the route's layer before this runs.
+    store(&state)?;
+    refuse_unknown_run(&state, &run_id).await?;
+    refuse_action_run_write(&state, &run_id).await?;
     put_body(
         &state,
         ArtifactKey::new(run_id, task, name),
@@ -262,4 +459,27 @@ pub async fn sync_artifacts(
         .map_err(|e| internal("artifact tier sync failed", e))?;
     tracing::info!(moved, "artifact tier sync (on demand)");
     Ok(Json(json!({ "moved": moved })))
+}
+
+#[cfg(test)]
+mod compiled_runs_tests {
+    use super::*;
+
+    /// What is kept is the database's answer, at most so many, the oldest
+    /// let go first; a second answer for one run does not count twice.
+    #[test]
+    fn a_run_s_answer_is_kept_and_the_oldest_let_go() {
+        let runs = CompiledRunsLock::default();
+        assert_eq!(runs.get("r0"), None);
+        runs.put("r0", true);
+        runs.put("r0", true);
+        assert_eq!(runs.get("r0"), Some(true));
+        for i in 1..=COMPILED_RUNS_KEPT {
+            runs.put(&format!("r{i}"), false);
+        }
+        assert_eq!(runs.get("r0"), None, "the oldest is let go");
+        assert_eq!(runs.get("r1"), Some(false));
+        assert_eq!(runs.get(&format!("r{COMPILED_RUNS_KEPT}")), Some(false));
+        assert_eq!(runs.0.lock().unwrap().kept.len(), COMPILED_RUNS_KEPT);
+    }
 }

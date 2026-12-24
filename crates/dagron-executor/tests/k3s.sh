@@ -12,14 +12,22 @@
 # that what the engine reads as it starts, and what holds the task's pod, is
 # the object a user of the chart gets. And an allowlist of the chart's
 # (engine.taskNetworkAllowlists), which a task held to it runs under: it
-# reaches the pod the list names, and neither another pod nor the API server.
+# reaches the pod the list names, and neither another pod nor the API server;
+# its gate asks the chart's network sentinel, and one under a list that allows
+# the API server is held and starts.
 # And tests/kube_services.rs: a task's services are sidecars of its pod, each
 # ready before the task starts, and the task has ended when its own container
 # has. And tests/kube_watch.rs: tasks that run together are each told of their
 # pod by the executor's one watch, and ask the API server for a pod only until
 # the watch has seen it. And tests/kube_follow.rs: a task's log is followed as
 # it writes it, a task that runs out of time keeps what it wrote, and a line
-# the runtime writes in parts is whole.
+# the runtime writes in parts is whole. And tests/kube_ends.rs: how a pod
+# ended, named (R3): a task container the OOM killer ended is `host-oom`,
+# with its memory limit, and a pod the taint manager deletes is
+# `preemption`, at once (DAGRON_KUBE_LIVE_NODE_TAINT=1: it taints the
+# node). Last, alone, tests/kube_node_lost.rs deletes the
+# node under a running task, whose attempt ends `node-fail`: nothing runs on
+# the cluster after it.
 #
 #   crates/dagron-executor/tests/k3s.sh            # from the repository root
 #   KEEP=1 crates/dagron-executor/tests/k3s.sh     # leave the cluster running
@@ -176,21 +184,30 @@ helm template dagron "$chart" \
   --set 'engine.extraEnv[0].name=DAGRON_CI_EXEC_IMAGE' \
   --set "engine.extraEnv[0].value=$EXEC_IMAGE" \
   --set-json "engine.taskNetworkAllowlists={\"$ALLOWLIST\":{\"egress\":[{\"to\":[{\"podSelector\":{\"matchLabels\":{\"dagron-test/allowed\":\"yes\"}}}],\"ports\":[{\"protocol\":\"TCP\",\"port\":8080}]}]}}" \
-  --show-only templates/task-network-policy.yaml > "$dir/task-network-policy.yaml" \
+  --show-only templates/task-network-policy.yaml \
+  --show-only templates/task-network-sentinel.yaml > "$dir/task-network-policy.yaml" \
   || fail "the chart does not render with engine.taskNetworkPolicy and an allowlist"
 [ "$(grep -c '^kind: NetworkPolicy$' "$dir/task-network-policy.yaml")" = 2 ] \
   || fail "the chart did not render the two NetworkPolicies: the one that takes a task's network, and the allowlist's"
+# And the network sentinel an allowlist's gate asks, from the same image.
+grep -q '^  name: dagron-task-network-sentinel$' "$dir/task-network-policy.yaml" \
+  || fail "the chart did not render the network sentinel beside the allowlist"
 k apply -n "$NAMESPACE" -f - < "$dir/task-network-policy.yaml" >/dev/null \
   || fail "the chart's NetworkPolicy was not applied"
-log "applied the chart's $(k get networkpolicy -n "$NAMESPACE" -o name | tr '\n' ' ')"
+log "applied the chart's $(k get networkpolicy,service,deployment -n "$NAMESPACE" -o name | tr '\n' ' ')"
+sentinel_ready() {
+  [ "$(k get deploy -n "$NAMESPACE" dagron-task-network-sentinel -o jsonpath='{.status.readyReplicas}')" = 2 ]
+}
+wait_for "the network sentinel to be ready" 120 sentinel_ready
 
-log "running tests/kube_workspace.rs, tests/kube_network.rs, tests/kube_services.rs, tests/kube_watch.rs and tests/kube_follow.rs"
+log "running tests/kube_workspace.rs, tests/kube_network.rs, tests/kube_services.rs, tests/kube_watch.rs, tests/kube_follow.rs and tests/kube_ends.rs"
 cd "$root"
 # Built first, with this environment as it is; then run without HTTPS_PROXY,
 # which the kube client would send even 127.0.0.1 through (it reads no
 # NO_PROXY).
 cargo test --locked -p dagron-executor --features kubernetes,dagron-core/sqlite \
-  --test kube_workspace --test kube_network --test kube_services --test kube_watch --test kube_follow --no-run
+  --test kube_workspace --test kube_network --test kube_services --test kube_watch --test kube_follow \
+  --test kube_ends --test kube_node_lost --no-run
 env -u HTTPS_PROXY -u https_proxy \
   KUBECONFIG="$kubeconfig" \
   DAGRON_KUBE_LIVE="$NAMESPACE" \
@@ -199,6 +216,17 @@ env -u HTTPS_PROXY -u https_proxy \
   DAGRON_KUBE_LIVE_STORAGE_CLASS=local-path \
   DAGRON_KUBE_LIVE_CHECKOUT_IMAGE="$CHECKOUT_IMAGE" \
   DAGRON_KUBE_LIVE_HOST="$host" \
+  DAGRON_KUBE_LIVE_NODE_TAINT=1 \
   cargo test --locked -p dagron-executor --features kubernetes,dagron-core/sqlite \
-  --test kube_workspace --test kube_network --test kube_services --test kube_watch --test kube_follow
+  --test kube_workspace --test kube_network --test kube_services --test kube_watch --test kube_follow \
+  --test kube_ends
+# Last, and alone: it deletes the node, which its kubelet does not register
+# again until it restarts.
+log "running tests/kube_node_lost.rs: the node goes, and the cluster with it"
+env -u HTTPS_PROXY -u https_proxy \
+  KUBECONFIG="$kubeconfig" \
+  DAGRON_KUBE_LIVE="$NAMESPACE" \
+  DAGRON_KUBE_LIVE_NODE_LOSS=1 \
+  cargo test --locked -p dagron-executor --features kubernetes,dagron-core/sqlite \
+  --test kube_node_lost -- --nocapture
 log "ok"

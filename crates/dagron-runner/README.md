@@ -24,13 +24,27 @@ dagron-runner            ──HTTPS──▶  dagron-api  ──▶  Postgres  
 - **A runner that dies loses only what it ran.** Its session's lease lapses,
   and an engine takes its tasks back to `ready`, where another runner takes
   them.
+- **A runner cut off from dagron-api stops its tasks before they can be
+  handed on.** It counts from the last heartbeat that was answered (from when
+  that heartbeat was sent). Half the session's lease later, with no answer
+  since, it fences the session: it stops every task the session holds,
+  within a budget meant to have them gone before the lease can lapse, and says
+  nothing more of them, neither log nor result. A result a task reached
+  before the fence is still said, with its log, while its claim holds. The
+  session's lease then lapses as a dead
+  runner's does, each task goes back to `ready` once, counted as a lost
+  worker (`DAGRON_LOST_WORKER_LIMIT`), and the runner opens a new session
+  once it reaches dagron-api again. So a partition does not run a task twice
+  at once, within the limits [Self-fencing](#self-fencing) names.
+  `DAGRON_RUNNER_SELF_FENCE=off` turns this off: see
+  [Self-fencing](#self-fencing).
 
 ## Running one
 
 1. **An admin mints a join token** for the labels the runner will serve:
 
    ```bash
-   curl -b cookies.txt -X POST "$API/api/runners/join-tokens" \
+   curl -b cookies.txt -H "Origin: $API" -X POST "$API/api/runners/join-tokens" \
      -H 'Content-Type: application/json' \
      -d '{"labels": ["gpu"], "max_uses": 1, "ttl_secs": 86400}'
    # → {"id": "…", "token": "dgrj_…", …}   (shown once)
@@ -56,7 +70,10 @@ dagron-runner            ──HTTPS──▶  dagron-api  ──▶  Postgres  
 3. **The engines leave the class to it.** An engine whose `RUNNER_CLASSES`
    lists `gpu` would race the runners for those tasks, and one with no
    `RUNNER_CLASSES` serves every class: give each engine the classes it
-   serves, and the runners theirs.
+   serves, and the runners theirs. An engine on Postgres with no
+   `RUNNER_CLASSES` warns once as it starts where runners are registered,
+   naming the classes they serve that it will claim too (`agent-*` labels,
+   which serve conversations, left out).
 
 A workflow sends a task to it by its class:
 
@@ -81,6 +98,7 @@ tasks:
 | `DAGRON_RUNNER_CAPACITY` | `1` | Tasks at once, 1 to 256 |
 | `DAGRON_RUNNER_EXECUTOR` | `docker` | `local`, `docker` or `k8s` |
 | `DAGRON_RUNNER_SECRETS` | `server` | `server`, or `home`: see [Secrets](#secrets) |
+| `DAGRON_RUNNER_SELF_FENCE` | `on` | Whether a session whose heartbeats go unanswered for half its lease has its tasks stopped and says nothing more of them: see [Self-fencing](#self-fencing). `on`/`true`/`1`/`yes` or `off`/`false`/`0`/`no`; any other value stops the start. `off` is 0.12's behaviour |
 | `DAGRON_RUNNER_DRAIN_TIMEOUT_SECS` | — (as long as the tasks run) | How long a drain waits before it stops the tasks |
 | `DAGRON_RUNNER_INSECURE` | — | `allow`: plain `http://` to another host. The credential, and every secret under `server`, would cross the network in the clear |
 | `DAGRON_RUNNER_OIDC_REQUEST_URL` | `$DAGRON_RUNNER_URL/oidc/token` | Where a task that asks for an identity trades its request credential for tokens, as the task's network reaches dagron-api: `https://`, or `http://` where `DAGRON_RUNNER_INSECURE` allows it |
@@ -98,12 +116,107 @@ The executor is set as the engine's is, by the same variables: `DOCKER_IMAGE`
 
 A task's log goes up as it is written: what it writes waits a second, then
 goes up a segment (up to 1 MiB) at each quarter-second tick while any waits,
-and
-what waits of it when the task is over, the end of a log past its cap
-among it, goes up before its result, tried again for about four seconds
-where an answer is lost; past that the result is said without it. Upgrade
-dagron-api before its runners: an older one keeps a runner's log up to its
-cap alone, and refuses the segments that carry a log's end.
+and what waits of it when the task is over, the end of a log past its cap
+among it, goes up before its result. The result waits for it:
+
+- **A passing failure holds the result.** Where a segment gets no answer,
+  or a 5xx, 429 or 408, it is sent again, as the same segment, after
+  250 ms and then twice as long each time, up to a minute between tries.
+  The log and the result share one give-up, 15 minutes from when the
+  result is ready: the log is held until then, and the result has what is
+  left, and one try however little that is. At the give-up the result is
+  said without the rest of the log, with a warning that says how much was
+  left. A hold is logged once it passes 4 s ("the end of a task's log is
+  held for its answer"), and again at most once a minute while it lasts.
+- **A refusal does not.** A log dagron-api keeps no more of (409, 410,
+  401), or will not take at all (any other 4xx, such as 422 for a text
+  Postgres will not store, with a warning), is dropped, and the result is
+  said at once.
+- **Its place is kept while it waits.** A task whose result is held still
+  counts in `DAGRON_RUNNER_CAPACITY`, so the runner takes no more work for
+  it, and what it holds of the task's log stays within its share: about
+  capacity × (`DAGRON_LOG_TASK_CAP_BYTES` + `DAGRON_LOG_TAIL_BYTES`) at the
+  most, with dagron's own lines.
+  A drain waits for it too (see [Drain](#drain)).
+
+Upgrade dagron-api before its runners: an older one keeps a runner's log up
+to its cap alone, and refuses the segments that carry a log's end; and only
+one of 0.13 takes a log from a session whose lease has lapsed while its task
+is still held under its claim, as it takes the result, so that the end of a
+log held through a cut is not lost for the lease alone.
+
+## Self-fencing
+
+A session's lease is dagron-api's `DAGRON_SESSION_LEASE_SECS` (90 s by
+default), and dagron-api asks for a heartbeat every third of it. While it
+can reach dagron-api a runner runs as it always has. When it cannot, it
+does not keep its tasks running past the point where they may be handed to
+another runner:
+
+- **The fence** trips half a lease after the last heartbeat that was
+  answered was sent: 45 s at the default lease. The heartbeat that trips it
+  need not come back: one that hangs does not hold the fence off.
+- **The beat is faster**: every sixth of the lease (15 s at the default,
+  not 30 s), each call given up after 5 s (or the beat, if shorter), and a
+  failed one tried again 2 s later. So a short blip does not trip the fence:
+  at the default lease, a cut of about 23 s is always ridden out, and one of
+  up to about 38 s where it starts just after a heartbeat was answered.
+- **The stop.** Within a second of the fence every task of the session is
+  told to stop, and given its grace (`CI_STEP_GRACE_SECS`, 10 s by default)
+  but no more than what is left of half the lease less 10 s: 35 s at the
+  default lease. The local executor kills the task at the end of it; Docker
+  and Kubernetes take up to 5 s more. At the default lease the task is gone
+  by 56 s after its last answered heartbeat with the default grace (61 s
+  under Docker or Kubernetes), and by 86 s at the most, before the session
+  lapses at 90 s.
+- **Nothing more is said** of a fenced task: no log, no result. A task
+  whose result reached the uplink before the fence is not fenced: the end
+  of its log and its result are still said, past the lapse of the
+  session's lease, until the sweep takes the task back (dagron-api then
+  answers 409, and both are dropped). A task claimed into a fenced session
+  is not run. A task that is still being
+  stopped keeps its place in `DAGRON_RUNNER_CAPACITY`, so the runner does not
+  take more work than it can run.
+
+| `DAGRON_SESSION_LEASE_SECS` | Heartbeat | Fence after | Stop budget | Ridden out (about) |
+|---|---|---|---|---|
+| 15 (the floor) | 2.5 s | 7.5 s | 0 (killed at once) | 0.5-3 s |
+| 30 | 5 s | 15 s | 5 s | 3-8 s |
+| 60 | 10 s | 30 s | 20 s | 13-23 s |
+| 90 (default) | 15 s | 45 s | 35 s | 23-38 s |
+| 120 | 20 s | 60 s | 50 s | 33-53 s |
+
+Below 20 s there is no stop budget and the margin before the lease lapses is
+thinner than 4 s (1.5 s at 15). A longer lease rides out longer cuts, and a
+dead runner's tasks wait longer to be handed on.
+
+What it cannot do: a process that is frozen (stopped, a VM paused, a host
+asleep) cannot fence until it runs again; a stop the executor cannot confirm
+within the budget is recorded as unseen, and that work may outlive the lease
+and run beside the task's next attempt (a Kubernetes runner cut off from its
+own apiserver, a process stuck in the kernel that no signal ends, a Docker
+daemon that does not answer), which only a hold across the whole cluster
+could prevent, and 0.13 has none; and the margin assumes the clocks of the
+hosts that stamp and sweep the lease agree within 3.5 s. The same holds for
+an engine's own workers that fence. On Kubernetes, a pod lost with its node
+is `node-fail`, and one the taint manager is deleting is `preemption`; both
+end their attempt at once, and the retry starts without waiting to see the
+old pod gone, as the Job controller's does; the check for an earlier attempt's pod covers
+the same namespace only. A fenced task counts as a lost worker, as a dead
+runner's does: at `DAGRON_LOST_WORKER_LIMIT` (3 by default) such a task
+fails. The count covers its attempts since its last reported end; an
+automatic retry, or a retry or rerun from the UI, sets it back.
+
+`DAGRON_RUNNER_SELF_FENCE=off` restores 0.12's behaviour: a heartbeat every
+third of the lease, a call given up after 30 s, a failed heartbeat simply
+tried at the next beat, and the tasks run on, their results said, however
+long dagron-api is out of reach.
+
+An engine's own workers can fence their task leases the same way, under
+`DAGRON_ENGINE_SELF_FENCE`. That one is off by default: at the engine's
+30 s `LEASE_SECS` it would ride out only some 6-8 s without the database,
+less than a Postgres failover. See its row in
+[`docs/CONFIG.md`](../../docs/CONFIG.md).
 
 ## Executors
 
@@ -117,6 +230,12 @@ cap alone, and refuses the segments that carry a log's end.
 host's floor (`DAGRON_TASK_ISOLATION_FLOOR`, read as the engine reads it), and
 a task this executor cannot hold to it is failed, never run believing itself
 sandboxed. A floor this executor cannot hold stops the runner as it starts.
+
+**A task's clock is the engine's.** A task that names no `timeout_secs` is
+held to 25 s, or to 15 minutes where its `command[0]` is `dagron-step-mcp`,
+under the runner's `DAGRON_MAX_TASK_TIMEOUT_SECS`, as on an engine: the
+executor applies it. A `dagron-step-mcp` run through a shell (`sh -c`) is not
+seen, and gets 25 s.
 
 ## Secrets
 
@@ -136,8 +255,12 @@ leave the runner.
 ## Drain
 
 `SIGTERM` (or Ctrl-C) drains: the runner takes nothing more, lets what runs
-finish, closes its session and exits 0. A second signal stops the running
-tasks now; each is said `cancelled`. An admin can drain a runner from
+finish, closes its session and exits 0. A task whose work is over but whose
+result is still held for its log (above) is waited for too, up to the
+result's 15 minutes while dagron-api cannot be reached:
+`DAGRON_RUNNER_DRAIN_TIMEOUT_SECS` and a second signal stop running work,
+not that wait, so give a supervisor's grace period room for it. A second
+signal stops the running tasks now; each is said `cancelled`. An admin can drain a runner from
 dagron-api (`POST /api/runners/{id}/drain`), and it does the same once its
 next heartbeat says so. A runner that is drained exits: what supervises it
 starts it again, as a new session, for an upgrade say.
@@ -176,7 +299,7 @@ The enterprise build sizes a cloud's VM pools the same way.
 | `POST /runner/v1/sessions` | A process opens a session: its labels, capacity, release, protocols and secrets mode. `426` where there is no protocol in common, or the runner is older than `DAGRON_RUNNER_MIN_VERSION` |
 | `POST /runner/v1/sessions/{id}/claim?wait=30` | Long-polls for up to its free capacity of tasks |
 | `POST /runner/v1/sessions/{id}/heartbeat` | Renews the session, and every task it holds, in one statement; says which tasks to stop, and whether to drain. `410` for a session that is gone |
-| `POST /runner/v1/tasks/{id}/logs/{seq}` | A segment of a task's log, numbered 0, 1, 2, … through the attempt; segment 0, and a seal (`reset`), replace it. One whose answer was lost is sent again with the same number and text, and written once |
+| `POST /runner/v1/tasks/{id}/logs/{seq}` | A segment of a task's log, numbered 0, 1, 2, … through the attempt; segment 0, and a seal (`reset`), replace it. One whose answer was lost is sent again with the same number and text, and written once. Taken from a session whose lease has lapsed while the task is still held under its claim, as a result is. `422` for a text Postgres will not store (a NUL in it) |
 | `POST /runner/v1/tasks/{id}/result` | How a task came out, kept for an engine to apply, and whether a failure may be tried again (`retryable`). `409` where the fence is not the task's any more |
 | `DELETE /runner/v1/sessions/{id}` | Drain: no more tasks; the session ends once what it runs is over |
 | `GET /runner/v1/queue?labels=` | The work there is for some labels (the autoscaler's) |

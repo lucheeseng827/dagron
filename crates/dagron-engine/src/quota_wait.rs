@@ -26,9 +26,18 @@
 //! return, and the summary counts waiters whichever replica left them. The
 //! summary is the reconcile loop's `quota_summary` sweep, once a minute where
 //! `SWEEP_INTERVALS` does not say otherwise.
+//!
+//! A task held to an allowlist is handed back the same way while its
+//! namespace's network sentinel has no pod up, or moved under its gate. Its
+//! refusal says so ([`dagron_core::quota_wait::SENTINEL_WAIT`]), and what is
+//! said of the wait, and of its end, names the sentinel and its remedy, not
+//! the quota's. So with a task handed back because a read or write of its pod
+//! failed, its pod kept changing, or an earlier attempt is not yet gone
+//! ([`dagron_core::quota_wait::API_WAIT`]): what is said names the executor's
+//! API.
 
 use anyhow::Result;
-use dagron_core::quota_wait::{clip_detail, QuotaRequeue};
+use dagron_core::quota_wait::{clip_detail, waiting_on, QuotaRequeue};
 use tracing::{info, warn};
 
 use crate::metrics::Metrics;
@@ -108,6 +117,10 @@ pub(crate) async fn settle(
     result: &TaskResult,
 ) -> Result<Settled> {
     let detail = result.output.as_deref().unwrap_or_default();
+    // Quota, the network sentinel or the executor's API: what is said of the
+    // wait names it.
+    let waiting = waiting_on(detail);
+    let on = waiting.what();
 
     if !applies(max_wait_secs, gangs_on, result.spec.as_deref()) {
         // The worker logged this refusal at DEBUG, as back-pressure. Here it is
@@ -118,7 +131,7 @@ pub(crate) async fn settle(
             max_wait_secs,
             gang_member = result.spec.as_ref().is_some_and(|s| s.gang_member.is_some()),
             refusal = %detail,
-            "pod refused for namespace quota and this task does not wait — taking the failure path"
+            "task handed back for {on} and this task does not wait — taking the failure path"
         );
         return Ok(Settled::NotApplicable);
     }
@@ -147,8 +160,7 @@ pub(crate) async fn settle(
                         waited_secs,
                         retry_in_secs,
                         refusal = %detail,
-                        "task still waiting on namespace quota — returned to the queue, no \
-                         attempt consumed"
+                        "task still waiting on {on} — returned to the queue, no attempt consumed"
                     );
                 } else {
                     info!(
@@ -157,8 +169,7 @@ pub(crate) async fn settle(
                         waited_secs,
                         retry_in_secs,
                         refusal = %detail,
-                        "task waiting on namespace quota — returned to the queue, no attempt \
-                         consumed"
+                        "task waiting on {on} — returned to the queue, no attempt consumed"
                     );
                 }
             }
@@ -166,17 +177,17 @@ pub(crate) async fn settle(
         }
         QuotaRequeue::Expired { waits, waited_secs } => {
             let reason = format!(
-                "gave up waiting for namespace quota after {waited_secs}s ({waits} refusals); \
-                 the command never started. Last refusal: {}. Raise the quota, lower this \
-                 task's resources, or raise DAGRON_QUOTA_WAIT_MAX_SECS.",
-                clip_detail(detail)
+                "gave up waiting for {on} after {waited_secs}s ({waits} refusals); the command \
+                 never started. Last refusal: {}. {}",
+                clip_detail(detail),
+                waiting.remedy()
             );
             warn!(
                 task_id = %result.task_id,
                 waits,
                 waited_secs,
                 max_wait_secs,
-                "gave up waiting on namespace quota — failing the task"
+                "gave up waiting on {on} — failing the task"
             );
             // The datastore wrote nothing at the bound, so the claim is still
             // this result's and the failure is fenced on it like any other.
@@ -217,14 +228,17 @@ pub(crate) async fn log_summary(pool: &db::Pool) {
                 warn!(
                     waiting = stats.waiting,
                     oldest_wait_secs,
-                    "tasks are waiting on namespace quota — raise the quota, lower their \
-                     resources, or cap how many run at once with POOLS"
+                    "tasks are waiting to start, on namespace quota, a network sentinel with no \
+                     pod up, or the executor's API (each task's refusal says which) — raise the \
+                     quota, lower their resources, or cap how many run at once with POOLS; bring \
+                     the sentinel's pods up; or check the API server and the engine's Role"
                 );
             } else {
                 info!(
                     waiting = stats.waiting,
                     oldest_wait_secs,
-                    "tasks are waiting on namespace quota"
+                    "tasks are waiting to start, on namespace quota, a network sentinel with no \
+                     pod up, or the executor's API (each task's refusal says which)"
                 );
             }
         }
@@ -396,12 +410,15 @@ mod tests {
                 retry_max_delay_secs: None,
                 retry_on_timeout: true,
                 retryable: true,
+                end_unconfirmed: false,
                 fence: task.version + 1,
                 finished: std::time::Instant::now(),
                 spec: None,
                 stopped: dagron_executor::worker::Stopped::No,
                 teardown: false,
                 confined: false,
+                fenced: false,
+                fault: None,
             }
         }
 
@@ -507,6 +524,116 @@ mod tests {
             );
             assert_eq!(counted(&metrics), (1, 1, 1, 0, 0));
             assert_eq!(meter.seen(), (0, 1));
+
+            pool.close().await;
+            let _ = std::fs::remove_file(&path);
+        }
+
+        /// A task handed back for its network sentinel, not for quota, ends
+        /// at the bound saying so, and what to do about the sentinel: not a
+        /// word of the quota.
+        #[tokio::test]
+        async fn at_the_bound_a_task_waiting_on_the_sentinel_is_told_of_the_sentinel() {
+            let (pool, path, id) = one_ready_task().await;
+            let (metrics, _meter, seams) = harness();
+            let sentinel = format!(
+                "not started: {}: this task asked for the allowlist 'narrow' \
+                 (isolation.network: allow:narrow), and the network sentinel has no pod up",
+                dagron_core::quota_wait::SENTINEL_WAIT
+            );
+
+            let mut first = refused_dispatch(&pool, &id).await;
+            first.output = Some(sentinel.clone());
+            assert_eq!(
+                settle(&pool, &metrics, &seams, 600, false, &first).await.unwrap(),
+                Settled::Requeued
+            );
+            let since = (chrono::Utc::now() - chrono::TimeDelta::seconds(900)).to_rfc3339();
+            sqlx::query("UPDATE task_runs SET quota_wait_since = ? WHERE id = ?")
+                .bind(&since)
+                .bind(&id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let mut last = refused_dispatch(&pool, &id).await;
+            last.output = Some(sentinel.clone());
+            assert_eq!(
+                settle(&pool, &metrics, &seams, 600, false, &last).await.unwrap(),
+                Settled::Expired
+            );
+
+            let (_, _, _, output) = row(&pool, &id).await;
+            let output = output.expect("the reason is the task's output");
+            assert!(
+                output.starts_with("gave up waiting for the namespace's network sentinel after"),
+                "{output}"
+            );
+            assert!(
+                output.ends_with(&format!(
+                    "Last refusal: {sentinel}. Bring the network sentinel's pods up (the \
+                     Service dagron-task-network-sentinel, which the chart makes with \
+                     engine.taskNetworkSentinel), or raise DAGRON_QUOTA_WAIT_MAX_SECS."
+                )),
+                "{output}"
+            );
+            assert!(!output.contains("quota,") && !output.contains("Raise the quota"), "{output}");
+
+            pool.close().await;
+            let _ = std::fs::remove_file(&path);
+        }
+
+        /// A task handed back because the API failed it (a read of its pod,
+        /// here) ends at the bound naming the executor's API and pointing at
+        /// the API server and the engine's Role: neither quota nor sentinel.
+        #[tokio::test]
+        async fn at_the_bound_a_task_waiting_on_the_api_is_told_of_the_api() {
+            let (pool, path, id) = one_ready_task().await;
+            let (metrics, _meter, seams) = harness();
+            let api = format!(
+                "not started: {}: this task asked for the allowlist 'narrow', and in namespace \
+                 'dagron' its pod 'sched-1' could not be read (no answer in 10 s): tried again \
+                 later",
+                dagron_core::quota_wait::API_WAIT
+            );
+
+            let mut first = refused_dispatch(&pool, &id).await;
+            first.output = Some(api.clone());
+            assert_eq!(
+                settle(&pool, &metrics, &seams, 600, false, &first)
+                    .await
+                    .unwrap(),
+                Settled::Requeued
+            );
+            let since = (chrono::Utc::now() - chrono::TimeDelta::seconds(900)).to_rfc3339();
+            sqlx::query("UPDATE task_runs SET quota_wait_since = ? WHERE id = ?")
+                .bind(&since)
+                .bind(&id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let mut last = refused_dispatch(&pool, &id).await;
+            last.output = Some(api.clone());
+            assert_eq!(
+                settle(&pool, &metrics, &seams, 600, false, &last)
+                    .await
+                    .unwrap(),
+                Settled::Expired
+            );
+
+            let (_, _, _, output) = row(&pool, &id).await;
+            let output = output.expect("the reason is the task's output");
+            assert!(
+                output.starts_with("gave up waiting for the executor's API"),
+                "{output}"
+            );
+            assert!(
+                output.ends_with(dagron_core::quota_wait::WaitingOn::Api.remedy()),
+                "{output}"
+            );
+            assert!(
+                !output.contains("Raise the quota") && !output.contains("Bring the"),
+                "{output}"
+            );
 
             pool.close().await;
             let _ = std::fs::remove_file(&path);

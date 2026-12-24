@@ -22,6 +22,11 @@
 //!   engine's, for a remote task as for a local one. A word under a fence that
 //!   is not the task's any more gets 409.
 //!
+//! - **On one node (SQLite)** a session serves agents alone: it must name
+//!   `agents` ([`open_session`]), and is given their conversations, never a
+//!   task, which the engine on the file runs (`db::claim_for_session` and
+//!   its kin there hold no task).
+//!
 //! Errors are RFC 9457 problem documents.
 
 pub mod admin;
@@ -50,6 +55,7 @@ use dagron_core::runner::{
     StepRecorded, StepReport, TokensReserve, TokensReserved, TokensSettle,
 };
 
+use crate::db::{self as api_db, items, list, list_col, ListCol};
 use crate::routes::tokens::hash_token;
 use crate::state::AppState;
 
@@ -262,14 +268,19 @@ async fn caller(headers: &HeaderMap, state: &AppState) -> Result<Caller, Respons
         .and_then(crate::auth::extract_bearer)
         .ok_or_else(unauthorized)?;
     let prefix = prefix_of(presented, proto::CREDENTIAL_PREFIX).ok_or_else(unauthorized)?;
-    let row: Option<(String, String, Vec<String>, Option<String>)> =
-        sqlx::query_as("SELECT id, token_hash, labels, revoked_at FROM runners WHERE prefix = $1")
-            .bind(prefix)
+    let row: Option<(String, String, ListCol, Option<String>)> = sqlx::query_as(&format!(
+        "SELECT id, token_hash, {}, revoked_at FROM runners WHERE prefix = $1",
+        list_col("labels")
+    ))
+    .bind(prefix)
             .fetch_optional(&state.read_pool)
             .await
             .map_err(internal)?;
     match row {
-        Some((id, hash, labels, None)) if matches(presented, &hash) => Ok(Caller { id, labels }),
+        Some((id, hash, labels, None)) if matches(presented, &hash) => Ok(Caller {
+            id,
+            labels: items(labels),
+        }),
         _ => Err(unauthorized()),
     }
 }
@@ -288,10 +299,12 @@ struct SessionRow {
 
 async fn session_of(state: &AppState, runner: &Caller, id: &str) -> Result<SessionRow, Response> {
     #[allow(clippy::type_complexity)]
-    let row: Option<(String, Vec<String>, i32, String, String, Option<String>, Vec<String>)> = sqlx::query_as(
-        "SELECT holder, labels, capacity, secrets, lease_expires_at, draining_at, agents
+    let row: Option<(String, ListCol, i32, String, String, Option<String>, ListCol)> = sqlx::query_as(&format!(
+        "SELECT holder, {}, capacity, secrets, lease_expires_at, draining_at, {}
          FROM runner_sessions WHERE id = $1 AND runner_id = $2",
-    )
+        list_col("labels"),
+        list_col("agents"),
+    ))
     .bind(id)
     .bind(&runner.id)
     .fetch_optional(&state.read_pool)
@@ -305,12 +318,37 @@ async fn session_of(state: &AppState, runner: &Caller, id: &str) -> Result<Sessi
     }
     Ok(SessionRow {
         holder,
-        labels,
+        labels: items(labels),
         capacity,
         secrets,
         draining: draining_at.is_some(),
-        agents,
+        agents: items(agents),
     })
+}
+
+/// The holder of a session of the caller's, its lease lapsed or not: what a
+/// task's log and result are taken under while the task is still held under
+/// its claim. Its row is there until the sweep takes it, and the fence says
+/// whether the word is in time. 410 once the row is gone.
+async fn holder_of(state: &AppState, runner: &Caller, id: &str) -> Result<String, Response> {
+    let holder: Option<String> =
+        sqlx::query_scalar("SELECT holder FROM runner_sessions WHERE id = $1 AND runner_id = $2")
+            .bind(id)
+            .bind(&runner.id)
+            .fetch_optional(&state.read_pool)
+            .await
+            .map_err(internal)?;
+    holder.ok_or_else(session_gone)
+}
+
+/// Whether `e` is a value Postgres will not store (SQLSTATE class 22, a data
+/// exception: a NUL in a text value is 22021). Sending it again changes
+/// nothing.
+fn is_data_exception(e: &anyhow::Error) -> bool {
+    e.chain()
+        .filter_map(|cause| cause.downcast_ref::<sqlx::Error>())
+        .filter_map(|e| e.as_database_error())
+        .any(|db| db.code().is_some_and(|code| code.starts_with("22")))
 }
 
 /// The agents a session asks to serve: each a valid agent's name the runner
@@ -376,15 +414,17 @@ pub async fn register(
     let row: Option<(
         String,
         String,
-        Vec<String>,
+        ListCol,
         i32,
         i32,
         String,
         Option<String>,
-    )> = match sqlx::query_as(
-        "SELECT id, token_hash, labels, max_uses, uses, expires_at, revoked_at
-             FROM runner_join_tokens WHERE prefix = $1 FOR UPDATE",
-    )
+    )> = match sqlx::query_as(&format!(
+        "SELECT id, token_hash, {}, max_uses, uses, expires_at, revoked_at
+             FROM runner_join_tokens WHERE prefix = $1{}",
+        list_col("labels"),
+        api_db::FOR_UPDATE,
+    ))
     .bind(prefix)
     .fetch_optional(&mut *tx)
     .await
@@ -399,6 +439,7 @@ pub async fn register(
     if !matches(&body.join_token, &hash) || uses >= max_uses || expires_at < now {
         return refused();
     }
+    let allowed = items(allowed);
     let labels = match valid_labels(&body.labels, &allowed) {
         Ok(labels) => labels,
         Err(e) => return bad_request(e),
@@ -417,7 +458,7 @@ pub async fn register(
     .bind(&name)
     .bind(&token_prefix)
     .bind(&token_hash)
-    .bind(&labels)
+    .bind(list(&labels))
     .bind(short(body.os.as_deref(), 32))
     .bind(short(body.arch.as_deref(), 32))
     .bind(capacity)
@@ -498,6 +539,17 @@ pub async fn open_session(
         Ok(agents) => agents,
         Err(e) => return bad_request(e),
     };
+    // One node's engine runs every task on the file: a session here takes
+    // conversations alone, so one that serves no agent would take nothing.
+    if cfg!(feature = "sqlite") && agents.is_empty() {
+        return problem(
+            StatusCode::NOT_IMPLEMENTED,
+            "Not served on one node",
+            "a one-node (SQLite) dagron-api gives a runner conversations alone, and its engine \
+             runs every task: open the session with the `agents` it serves, or run tasks on \
+             remote runners against a Postgres dagron-api",
+        );
+    }
     let session_id = uuid::Uuid::new_v4().to_string();
     let holder = format!("runner:{}/{session_id}", runner.id);
     let lease_secs = proto::session_lease_secs();
@@ -516,7 +568,7 @@ pub async fn open_session(
     .bind(&session_id)
     .bind(&runner.id)
     .bind(&holder)
-    .bind(&labels)
+    .bind(list(&labels))
     .bind(capacity)
     .bind(&version)
     .bind(protocol as i32)
@@ -525,7 +577,7 @@ pub async fn open_session(
     .bind(&arch)
     .bind(&lease_expires_at)
     .bind(&now)
-    .bind(&agents)
+    .bind(list(&agents))
     .execute(&state.write_pool)
     .await;
     if let Err(e) = opened {
@@ -1168,7 +1220,7 @@ pub async fn close_session(
             .into_response();
     }
     let ended = sqlx::query(
-        "DELETE FROM runner_sessions s WHERE s.id = $1 AND s.runner_id = $2
+        "DELETE FROM runner_sessions AS s WHERE s.id = $1 AND s.runner_id = $2
            AND NOT EXISTS (
                SELECT 1 FROM task_runs t
                WHERE t.session_id = s.id AND t.status = 'running' AND t.claimed_by = s.holder
@@ -1197,6 +1249,13 @@ pub async fn close_session(
 /// and a MiB ([`dagron_core::runner::session_log_most`]): a log past its cap
 /// is its beginning, of the cap, and its end, of at most the cap, whatever
 /// the runner's host keeps of it.
+///
+/// Taken from a session whose lease has lapsed, as its result is, while the
+/// task is still held under its claim and that fence: a runner says a task's
+/// result only once its log is in, and its log should not be lost for the
+/// lease alone. 422 for text Postgres will not store, a NUL in it, say: sent
+/// again it is refused again, so the runner gives the log up and says the
+/// result without the rest.
 pub async fn logs(
     State(state): State<AppState>,
     Path((task_id, seq)): Path<(String, u64)>,
@@ -1207,14 +1266,14 @@ pub async fn logs(
         Ok(r) => r,
         Err(r) => return r,
     };
-    let session = match session_of(&state, &runner, &body.session_id).await {
-        Ok(s) => s,
+    let holder = match holder_of(&state, &runner, &body.session_id).await {
+        Ok(h) => h,
         Err(r) => return r,
     };
     match db::append_session_log(
         &state.write_pool,
         &task_id,
-        &session.holder,
+        &holder,
         body.fence,
         seq,
         body.reset,
@@ -1234,6 +1293,15 @@ pub async fn logs(
             "the task is not this session's under that fence, or its log is past what dagron-api \
              keeps of one (twice DAGRON_LOG_TASK_CAP_BYTES and 1 MiB)",
         ),
+        Err(e) if is_data_exception(&e) => {
+            tracing::warn!(task_id = %task_id, seq, error = %e, "a runner sent a log segment Postgres will not store");
+            problem(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Not storable",
+                "the segment's text is not one Postgres stores (a NUL in it, say): it is refused \
+                 again if sent again",
+            )
+        }
         Err(e) => internal(e),
     }
 }
@@ -1241,6 +1309,8 @@ pub async fn logs(
 /// `POST /runner/v1/tasks/{id}/result`: how a task came out, kept for an
 /// engine to apply. 409 where the session's claim on it, under that fence, is
 /// gone: the word changes nothing, and the runner is done with the task.
+/// Taken from a session whose lease has lapsed while the task is still held
+/// under its claim, as its log is ([`logs`]).
 pub async fn result(
     State(state): State<AppState>,
     Path(task_id): Path<String>,
@@ -1252,21 +1322,10 @@ pub async fn result(
         Err(r) => return r,
     };
     // A session that has expired may still say how a task came out, while the
-    // task is still held under its claim: its row is there until the sweep
-    // takes it, and the fence says whether the word is in time.
-    let holder: Option<String> = match sqlx::query_scalar(
-        "SELECT holder FROM runner_sessions WHERE id = $1 AND runner_id = $2",
-    )
-    .bind(&body.session_id)
-    .bind(&runner.id)
-    .fetch_optional(&state.read_pool)
-    .await
-    {
+    // task is still held under its claim.
+    let holder = match holder_of(&state, &runner, &body.session_id).await {
         Ok(h) => h,
-        Err(e) => return internal(e),
-    };
-    let Some(holder) = holder else {
-        return session_gone();
+        Err(r) => return r,
     };
     let output = tail(&body.output, settings().log_cap);
     match db::record_runner_result(
@@ -1278,6 +1337,7 @@ pub async fn result(
         body.exit_code,
         output,
         body.retryable,
+        body.unconfirmed_end(),
     )
     .await
     {
@@ -1342,6 +1402,14 @@ pub async fn queue(
         Ok(labels) => labels,
         Err(e) => return bad_request(e),
     };
+    // What a scaler asks for is served while it asks: a pool scaled to zero
+    // boots its runners with no session yet, and its classes must not be
+    // failed as unserved (`DAGRON_UNSERVED_SECS`). Only after the runner's
+    // credential is accepted, and only labels it is registered for. Best
+    // effort: a stamp that fails does not keep the scaler from its answer.
+    if let Err(e) = db::stamp_class_asks(&state.write_pool, &labels).await {
+        tracing::warn!(error = %e, "could not record the classes asked for (runner_class_asks)");
+    }
     match db::runner_queue(&state.read_pool, &labels).await {
         Ok(labels) => Json(proto::Queue { labels }).into_response(),
         Err(e) => internal(e),
@@ -1357,5 +1425,6 @@ pub async fn not_found() -> Response {
     )
 }
 
-#[cfg(test)]
+// Against a Postgres database; one node's are in `one_node_tests`.
+#[cfg(all(test, feature = "postgres"))]
 mod tests;

@@ -21,15 +21,18 @@
 //! | `POST /plans/submit` | `/api/state/plans/submit` | Compile, then submit through the host |
 //! | `POST /moves` | `/api/state/moves` | Compile a warehouse move → workflow YAML. Submits nothing. |
 //! | `POST /moves/submit` | `/api/state/moves/submit` | Compile a move, then submit it through the host |
+//! | `POST /checks` | `/api/state/checks` | Compile the check of a rebuild → workflow YAML. Submits nothing. |
+//! | `POST /checks/submit` | `/api/state/checks/submit` | Compile a check, then submit it through the host |
 //!
 //! The compile-only route is the explainability surface: it answers "what would
 //! this SQL change rebuild, and as what run graph" without side effects, which is
 //! the same question `dagron-plan` answers for workflow changes.
 //!
 //! **Authentication is the host's job.** This router adds none, because it has no
-//! way to know what a credential means here. `POST /plans/submit` creates runs, so
-//! a host MUST layer its own auth over this router — dagron-api does exactly that
-//! at the mount — and a standalone deployment must not expose it open.
+//! way to know what a credential means here. `POST /plans/submit` creates runs, and so
+//! do the move's and the check's, so a host MUST layer its own auth over this router —
+//! dagron-api does exactly that at the mount — and a standalone deployment must not
+//! expose it open.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -40,6 +43,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Serialize;
 
+use crate::checks::{compile_check, CheckEnvelope, NotChecked, CHECK_CONTRACT_VERSION};
 use crate::compile::{compile, CompileError, PlanEnvelope};
 use crate::explain::{explain, Explanation};
 use crate::moves::{compile_move, MoveCompileError, MoveEnvelope, MOVE_CONTRACT_VERSION};
@@ -88,6 +92,8 @@ pub struct ContractView {
     pub wire_contract: &'static str,
     /// The `freshet move` document this build compiles.
     pub move_contract: &'static str,
+    /// The `freshet plan --check` document this build compiles.
+    pub check_contract: &'static str,
 }
 
 /// A compiled move, not submitted, or one that became a run (`run_id`).
@@ -99,6 +105,23 @@ pub struct MoveView {
     pub yaml: Option<String>,
     pub unit_count: usize,
     pub task_count: usize,
+}
+
+/// A compiled check, not submitted, or one that became a run (`run_id`). With neither,
+/// there was nothing to compare, and `message` says so.
+#[derive(Debug, Serialize)]
+pub struct CheckView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub yaml: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<&'static str>,
+    pub unit_count: usize,
+    pub task_count: usize,
+    /// The models the plan rebuilds that nothing here compares, and why. Always there, so
+    /// that a reply of a run never reads as "every model is checked" when one is not.
+    pub not_checked: Vec<NotChecked>,
 }
 
 /// A compiled plan, not submitted.
@@ -144,6 +167,8 @@ pub fn router<S: PlanSubmitter>(submitter: Arc<S>) -> Router {
         .route("/plans/submit", post(submit::<S>))
         .route("/moves", post(moves::<S>))
         .route("/moves/submit", post(submit_move::<S>))
+        .route("/checks", post(checks::<S>))
+        .route("/checks/submit", post(submit_check::<S>))
         .with_state(submitter)
 }
 
@@ -152,6 +177,7 @@ async fn contract() -> Json<ContractView> {
         component: "dagron-state",
         wire_contract: WIRE_CONTRACT_VERSION,
         move_contract: MOVE_CONTRACT_VERSION,
+        check_contract: CHECK_CONTRACT_VERSION,
     })
 }
 
@@ -190,6 +216,53 @@ fn compile_move_to_yaml(envelope: &MoveEnvelope) -> Result<(String, usize), (Sta
         .to_yaml()
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to render YAML: {e}")))?;
     Ok((yaml, spec.tasks.len()))
+}
+
+/// `POST /api/state/checks` — compile a check only.
+async fn checks<S: PlanSubmitter>(
+    State(_submitter): State<Arc<S>>,
+    Json(envelope): Json<CheckEnvelope>,
+) -> Result<Json<CheckView>, (StatusCode, String)> {
+    let (yaml, view) = compile_check_to_yaml(envelope)?;
+    Ok(Json(CheckView { yaml, ..view }))
+}
+
+/// `POST /api/state/checks/submit` — compile a check, then hand the YAML to the host.
+///
+/// A check with nothing to compare is a `200` with no `run_id`, where a check that became
+/// a run is a `201`. It is not the `422` of an empty move: a plan of views alone is one its
+/// caller did nothing wrong in making, and its rebuild has run.
+async fn submit_check<S: PlanSubmitter>(
+    State(submitter): State<Arc<S>>,
+    Json(envelope): Json<CheckEnvelope>,
+) -> Result<(StatusCode, Json<CheckView>), (StatusCode, String)> {
+    let (yaml, view) = compile_check_to_yaml(envelope)?;
+    let Some(yaml) = yaml else {
+        return Ok((StatusCode::OK, Json(view)));
+    };
+    let run_id = submitter.submit(yaml).await.map_err(SubmitError::into_response)?;
+    Ok((StatusCode::CREATED, Json(CheckView { run_id: Some(run_id), ..view })))
+}
+
+/// The YAML of a check, or `None` when it has no task, and the rest of what a reply says.
+fn compile_check_to_yaml(envelope: CheckEnvelope) -> Result<(Option<String>, CheckView), (StatusCode, String)> {
+    let spec = compile_check(&envelope).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let yaml = match spec.tasks.is_empty() {
+        true => None,
+        false => Some(
+            spec.to_yaml()
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to render YAML: {e}")))?,
+        ),
+    };
+    let view = CheckView {
+        run_id: None,
+        yaml: None,
+        message: yaml.is_none().then_some("nothing to check: the plan rebuilds no model that can be compared, so there is no run"),
+        unit_count: envelope.check.units.len(),
+        task_count: spec.tasks.len(),
+        not_checked: envelope.check.not_checked,
+    };
+    Ok((yaml, view))
 }
 
 /// `POST /api/state/plans` — compile only.
@@ -240,7 +313,9 @@ fn compile_status(e: CompileError) -> (StatusCode, String) {
         CompileError::PlannerFailed { .. }
         | CompileError::NoCommand
         | CompileError::MissingSql { .. }
-        | CompileError::EnvConflict { .. } => StatusCode::BAD_REQUEST,
+        | CompileError::EnvConflict { .. }
+        | CompileError::BadLink(_)
+        | CompileError::LinkEnvConflict => StatusCode::BAD_REQUEST,
     };
     (status, e.to_string())
 }

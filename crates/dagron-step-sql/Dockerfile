@@ -15,6 +15,9 @@
 #        /usr/local/bin/dagron-step-sql /usr/local/bin/dagron-step-sql
 FROM rust:1.94-slim-bookworm AS builder
 WORKDIR /app/crates/dagron-step-sql
+COPY crates/dagron-digest /app/crates/dagron-digest
+COPY crates/dagron-bisect /app/crates/dagron-bisect
+COPY crates/dagron-receipt /app/crates/dagron-receipt
 COPY crates/dagron-logging /app/crates/dagron-logging
 COPY crates/dagron-recipe /app/crates/dagron-recipe
 COPY crates/dagron-extract /app/crates/dagron-extract

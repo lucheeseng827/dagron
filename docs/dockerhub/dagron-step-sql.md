@@ -7,13 +7,19 @@
 - **Runtime:** runs one statement and exits · **no ports** · built with the `mysql` and `postgres` features, so every transport is present
 - **Website:** dagron.dev · **Source / full docs:** github.com/lucheeseng827/dagron · Apache-2.0
 
+## Where it fits
+
+This image is one of the steps inside a task: it runs one SQL statement against your store and returns a bounded result.
+
+![Where each dagron image runs. Browsers and scripts use dagron-api. An AI agent drives it through dagron-mcp. dagron-ci turns a Git forge's events into runs through dagron-api and reports statuses back; dagron-gitops syncs workflow files from Git into Postgres. dagron-api and dagron-engine share that Postgres. The engine runs each task as a subprocess, container or pod, and dagron-runner takes tasks for other machines by dialling dagron-api. Inside tasks, dagron-ci-exec runs a CI job's steps and the dagron-step images do one job each: sql, spark, mcp, http, fetch, csv and tf.](https://mancube.net/assets/dockerhub/dagron-images.svg)
+
 ## This is a step, not a service
 
 You usually do **not** deploy this image. You copy the binary into whatever image your task already uses:
 
 ```dockerfile
 FROM your-task-image:1.2.3
-COPY --from=mancube/dagron-step-sql:0.12 \
+COPY --from=mancube/dagron-step-sql:0.13 \
      /usr/local/bin/dagron-step-sql /usr/local/bin/dagron-step-sql
 ```
 
@@ -64,7 +70,11 @@ both binaries.
 `dagron-step-sql parity` compares one relation's rows on two stores: row count and an
 order-independent checksum over each value's canonical text, per side, computed where
 the data is. Exit `0` equal, `2` different, `1` not compared. Each side is configured
-as `PARITY_SOURCE_*` / `PARITY_TARGET_*`, with the same variables as `SQL_*`.
+as `PARITY_SOURCE_*` / `PARITY_TARGET_*`, with the same variables as `SQL_*`. Its
+report, `parity.json`, is kept with the run's artifacts when the task has
+`artifact_api: true`. With `PARITY_RECEIPT=true` so is a receipt, `receipt.json`: the
+queries that the verdict and the keys come from, and what each side answered, which
+`dagron-step-sql receipt` checks with no database, and which `PARITY_RECEIPT_PRIVATE_KEY` signs.
 
 For the statement APIs, `SQL_DSN` is the API's host with the session as query parameters (`https://<account>.snowflakecomputing.com/?warehouse=…&database=…`, `https://bigquery.googleapis.com/?project=…&dataset=…`, `https://<workspace>.cloud.databricks.com/?warehouse_id=…`), and `SQL_PASSWORD` is the bearer token. BigQuery with no `SQL_PASSWORD` takes its token from the GCE metadata server. Values arrive as the APIs' text. The crate README has the details.
 
@@ -131,7 +141,7 @@ An export (Postgres to CSV, JSON lines or Parquet) is also a step dagron knows, 
 | Tag | Notes |
 |---|---|
 | `latest` | newest release |
-| `0.12` | floating minor — newest `0.12.x` |
+| `0.13` | floating minor — newest `0.13.x` |
 
 Pin in production — pick the newest published tag rather than copying a version from this page, which ages.
 

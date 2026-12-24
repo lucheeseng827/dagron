@@ -1,6 +1,13 @@
 //! "Sync to Git" — commit a workflow's raw DAG spec to the configured GitOps
 //! repo on a new branch and open a pull request, via the GitHub REST API.
 //!
+//! A proposal: the body's `spec`, when given, is the edit proposed, committed as
+//! written and never stored, so a git-managed workflow (whose `PUT` is refused)
+//! can be changed by pull request, and the datastore keeps git's definition until
+//! the merge comes back through the pull. It is checked as a `PUT` would check it,
+//! and keeps the workflow's name: the file it lands in is named for it. With no
+//! body, the stored spec is committed, as before.
+//!
 //! Server-side auth: dagron-api holds a single GitHub token (env), so PRs are
 //! authored by that identity. The committed file is the **raw DAG spec** at
 //! `<GIT_PATH_PREFIX><name>.yaml` — it is version history, not a Workflow CR, so
@@ -19,7 +26,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use base64::Engine;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -89,6 +96,59 @@ fn env(key: &str) -> Result<String, ApiError> {
     })
 }
 
+/// `POST /api/workflows/:id/sync-to-git`'s optional body: the spec proposed.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ProposeBody {
+    #[serde(default)]
+    pub spec: Option<String>,
+}
+
+/// The spec a request proposes, read from its raw body: none for an empty body (or one with no
+/// `spec`), which commits the stored spec. Any other body must be that JSON, whatever its
+/// `Content-Type` says: an `Option<Json<_>>` reads a body sent with no `Content-Type` as no body,
+/// and would open a pull request of the stored spec in place of the edit, as a success.
+fn proposed_spec(body: &[u8]) -> Result<Option<String>, ApiError> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+    serde_json::from_slice::<ProposeBody>(body).map(|b| b.spec).map_err(|e| {
+        (StatusCode::BAD_REQUEST, format!("the body is not {{\"spec\": \"<yaml>\"}}: {e}"))
+    })
+}
+
+/// What the pull request commits: the proposed spec, checked, or else the stored one.
+///
+/// A proposal is validated as an edit would be, and must keep the workflow's name, the one it is
+/// stored under: the file is named for it, and the pull applies a file to the workflow its spec's
+/// `name:` names, so a renamed spec would come back from the merge as a second workflow. (That
+/// name, not the stored spec's `name:`, which a `PUT` with `name` lets differ.)
+fn proposal_content(
+    name: &str,
+    stored_spec: &str,
+    proposed: Option<&str>,
+) -> Result<(String, Option<crate::routes::control::DagSpecInput>), ApiError> {
+    let Some(proposed) = proposed else {
+        return Ok((stored_spec.to_string(), None));
+    };
+    if proposed.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "spec is empty: propose a workflow, or send no body to commit the stored one".into()));
+    }
+    let spec = crate::routes::control::parse_and_validate(proposed)?;
+    if spec.name != name {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "a proposal keeps the workflow's name: the spec's `name:` must be '{name}', the \
+                 name it is stored under, and it says '{}'. To rename the workflow, rename it in \
+                 git, or create a new one",
+                spec.name
+            ),
+        ));
+    }
+    Ok((proposed.to_string(), Some(spec)))
+}
+
 #[derive(Serialize)]
 pub struct SyncResponse {
     pub pr_url: String,
@@ -96,12 +156,16 @@ pub struct SyncResponse {
     pub path: String,
 }
 
-/// `POST /api/workflows/:id/sync-to-git`
+/// `POST /api/workflows/:id/sync-to-git`, with an optional `{"spec": "<yaml>"}` to propose.
 pub async fn sync_to_git(
     AuthUser(claims): AuthUser,
     State(state): State<AppState>,
     Path(id): Path<String>,
+    raw: axum::body::Bytes,
 ) -> Result<Json<SyncResponse>, ApiError> {
+    // Who may: any session but a `viewer`, as for a `PUT`. Neither handler checks a role; the
+    // read-only gate is `routes::audit::audit_mutations`, layered over every route in main.rs.
+    let proposed = proposed_spec(&raw)?;
     let mut cfg = GitConfig::from_env()?;
     if std::env::var("GIT_PATH_PREFIX").is_err() {
         if let Some(prefix) = connected_repo_prefix(&state.read_pool, &cfg.repo).await? {
@@ -116,9 +180,13 @@ pub async fn sync_to_git(
             .fetch_optional(&state.read_pool)
             .await
             .map_err(|e| internal(format!("db: {e}")))?;
-    let Some((name, spec)) = row else {
+    let Some((name, stored)) = row else {
         return Err((StatusCode::NOT_FOUND, format!("workflow '{id}' not found")));
     };
+    let (spec, parsed) = proposal_content(&name, &stored, proposed.as_deref())?;
+    if let Some(parsed) = &parsed {
+        crate::routes::workflows::validate_imports(&state, parsed, &spec).await?;
+    }
 
     let slug = slugify(&name);
     let path = format!("{}{}.yaml", cfg.path_prefix, slug);
@@ -172,8 +240,13 @@ pub async fn sync_to_git(
 
     // 5) open the PR.
     // Attribute by display name only; keep the requester's email out of repo metadata.
+    let what = if parsed.is_some() {
+        "Proposes an edit to"
+    } else {
+        "Updates"
+    };
     let body = format!(
-        "Synced from the dagron UI by {}.\n\nUpdates the raw DAG spec for `{name}`.",
+        "Synced from the dagron UI by {}.\n\n{what} the raw DAG spec for `{name}`.",
         claims.name
     );
     let pr = gh_post(
@@ -291,7 +364,63 @@ fn internal(msg: String) -> ApiError {
 
 #[cfg(test)]
 mod tests {
-    use super::url_is_repo;
+    use super::{proposal_content, proposed_spec, url_is_repo};
+    use axum::http::StatusCode;
+
+    const STORED: &str = "name: nightly\ntasks:\n  - name: a\n    command: [echo, a]\n";
+
+    /// No body commits the stored spec; a proposal is committed as written, and nothing is
+    /// stored (the function has no datastore to write to).
+    #[test]
+    fn a_proposal_is_committed_as_written_and_no_body_commits_the_stored_spec() {
+        let (spec, parsed) = proposal_content("nightly", STORED, None).unwrap();
+        assert_eq!(spec, STORED);
+        assert!(parsed.is_none());
+
+        let edit = "# a comment kept\nname: nightly\ntasks:\n  - name: b\n    command: [echo, b]\n";
+        let (spec, parsed) = proposal_content("nightly", STORED, Some(edit)).unwrap();
+        assert_eq!(spec, edit, "the author's text, comments and all");
+        assert_eq!(parsed.unwrap().name, "nightly");
+    }
+
+    /// A proposal is checked as an edit is, keeps the workflow's name, and is not empty.
+    #[test]
+    fn a_proposal_is_refused_when_it_is_invalid_renamed_or_empty() {
+        let bad = proposal_content("nightly", STORED, Some("name: nightly\ntasks: [")).unwrap_err();
+        assert_eq!(bad.0, StatusCode::BAD_REQUEST);
+
+        let renamed = "name: weekly\ntasks:\n  - name: a\n    command: [echo, a]\n";
+        let refused = proposal_content("nightly", STORED, Some(renamed)).unwrap_err();
+        assert_eq!(refused.0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(refused.1.contains("'nightly'") && refused.1.contains("'weekly'"), "{}", refused.1);
+
+        assert_eq!(proposal_content("nightly", STORED, Some("  \n")).unwrap_err().0, StatusCode::BAD_REQUEST);
+    }
+
+    /// The name kept is the one the workflow is stored under, whatever its stored spec says.
+    #[test]
+    fn the_name_kept_is_the_one_the_workflow_is_stored_under() {
+        // Renamed by a PUT with `name`: stored as `renamed-in-ui`, its spec still says `nightly`.
+        // The pull applies a file by its spec's name, so the proposal must say `renamed-in-ui`.
+        let edit = "name: renamed-in-ui\ntasks:\n  - name: a\n    command: [echo, a]\n";
+        assert!(proposal_content("renamed-in-ui", STORED, Some(edit)).is_ok());
+        let as_stored = proposal_content("renamed-in-ui", STORED, Some(STORED)).unwrap_err();
+        assert_eq!(as_stored.0, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    /// No body, or one with no `spec`, commits the stored spec; any other body must be the JSON,
+    /// so an edit is never replaced by the stored spec without a word.
+    #[test]
+    fn a_body_is_the_proposal_or_refused_never_read_as_no_body() {
+        assert_eq!(proposed_spec(b"").unwrap(), None);
+        assert_eq!(proposed_spec(b" \n").unwrap(), None);
+        assert_eq!(proposed_spec(b"{}").unwrap(), None);
+        assert_eq!(proposed_spec(b"{\"spec\": null}").unwrap(), None);
+        assert_eq!(proposed_spec(b"{\"spec\": \"name: x\"}").unwrap().as_deref(), Some("name: x"));
+        for bad in [&b"name: nightly"[..], b"{\"spec\": ", b"{\"spec\": 3}", b"spec=name%3A+x", b"{\"yaml\": \"name: x\"}"] {
+            assert_eq!(proposed_spec(bad).unwrap_err().0, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(bad));
+        }
+    }
 
     /// The connected repo is found from the forms a URL is stored in, and only when `owner/name` matches whole.
     #[test]

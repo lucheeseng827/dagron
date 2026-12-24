@@ -101,7 +101,7 @@ curl -sS -c cookies.txt -X POST http://localhost:8080/api/login \
   -d '{"email":"admin@local","password":"dagron-admin"}'
 
 # 2. submit a workflow (YAML embedded as the "yaml" string field)
-curl -sS -b cookies.txt -X POST http://localhost:8080/api/runs \
+curl -sS -b cookies.txt -H 'Origin: http://localhost:8080' -X POST http://localhost:8080/api/runs \
   -H 'Content-Type: application/json' \
   -d "$(jq -Rn --arg y "$(cat workflow.yaml)" '{yaml:$y}')"
 # -> 201 {"run_id":"d90c9ce3-..."}
@@ -123,7 +123,7 @@ parent task's upstreams/downstreams rewired around the sub-DAG.
 workflow's `name`, so it must exist first):
 
 ```console
-curl -sS -b cookies.txt -X POST http://localhost:8080/api/workflows \
+curl -sS -b cookies.txt -H 'Origin: http://localhost:8080' -X POST http://localhost:8080/api/workflows \
   -H 'Content-Type: application/json' \
   -d "$(jq -Rn --arg s "$(cat etl.yaml)" '{name:"etl", spec:$s}')"
 ```
@@ -199,7 +199,7 @@ curl -sS -b cookies.txt http://localhost:8080/api/metrics
 
 # tasks that exhausted retries — inspect, redrive, or delete
 curl -sS -b cookies.txt "http://localhost:8080/api/dead-letters?limit=50"
-curl -sS -b cookies.txt -X POST http://localhost:8080/api/dead-letters/$ID/redrive
+curl -sS -b cookies.txt -H 'Origin: http://localhost:8080' -X POST http://localhost:8080/api/dead-letters/$ID/redrive
 ```
 
 Prometheus scrape metrics (`text/plain; version=0.0.4`) are exposed by the
@@ -220,7 +220,7 @@ on its own, and optionally expiring.
 
 ```bash
 # Create one (needs a password login — see below for why).
-curl -s -X POST localhost:8080/api/tokens -b cookies.txt \
+curl -s -X POST localhost:8080/api/tokens -b cookies.txt -H 'Origin: http://localhost:8080' \
   -H 'content-type: application/json' \
   -d '{"name":"nightly-ci","expires_in_days":90}'
 # -> 201 {"id":"…","name":"nightly-ci","prefix":"dgp_D-5E8bxXpY",
@@ -244,7 +244,7 @@ curl -s localhost:8080/api/tokens -b cookies.txt
 
 # Revoke one. Effective immediately; the row is kept so an audit can still see
 # that the token existed and when it was stopped.
-curl -s -X DELETE localhost:8080/api/tokens/<id> -b cookies.txt
+curl -s -X DELETE localhost:8080/api/tokens/<id> -b cookies.txt -H 'Origin: http://localhost:8080'
 ```
 
 `last_used_at` (to the minute) is how you tell whether a token is still wired
@@ -264,7 +264,7 @@ to an admin *is* an admin. Give automation its own user.
 `agent`:
 
 ```bash
-curl -s -X POST localhost:8080/api/tokens -b cookies.txt \
+curl -s -X POST localhost:8080/api/tokens -b cookies.txt -H 'Origin: http://localhost:8080' \
   -H 'content-type: application/json' \
   -d '{"name":"fixer","expires_in_days":30,"agent":"fixer"}'
 ```
@@ -307,13 +307,13 @@ export DAGRON_ENV_SECRET_KEY="$(openssl rand -base64 32)"   # same value for api
 
 ```console
 # environment with plain variables
-curl -sS -b cookies.txt -X POST http://localhost:8080/api/environments \
+curl -sS -b cookies.txt -H 'Origin: http://localhost:8080' -X POST http://localhost:8080/api/environments \
   -H 'Content-Type: application/json' \
   -d '{"name":"prod","variables":{"AWS_REGION":"ap-southeast-1"}}'
 # -> {"id":"<env-id>", ...}
 
 # add an encrypted secret (write-only; value never returned; 503 if no key)
-curl -sS -b cookies.txt -X PUT \
+curl -sS -b cookies.txt -H 'Origin: http://localhost:8080' -X PUT \
   http://localhost:8080/api/environments/$ENV_ID/secrets/prod_api_token \
   -H 'Content-Type: application/json' \
   -d '{"value":"s3cr3t-token"}'
@@ -396,7 +396,7 @@ an admin writes a policy that names its class.
 
 ```console
 # only main and the release tags of the pipeline "release" read this environment
-curl -sS -b cookies.txt -X PUT http://localhost:8080/api/environments/$ENV_ID/policy \
+curl -sS -b cookies.txt -H 'Origin: http://localhost:8080' -X PUT http://localhost:8080/api/environments/$ENV_ID/policy \
   -H 'Content-Type: application/json' \
   -d '{"allowed_trust":["trusted"],"allowed_refs":["refs/heads/main","refs/tags/v*"],"allowed_pipelines":["release"]}'
 ```
@@ -438,7 +438,7 @@ alone:
   nothing.
 
 ```console
-curl -sS -b cookies.txt -X PUT http://localhost:8080/api/environments/$ENV_ID/policy \
+curl -sS -b cookies.txt -H 'Origin: http://localhost:8080' -X PUT http://localhost:8080/api/environments/$ENV_ID/policy \
   -H 'Content-Type: application/json' \
   -d '{"allowed_trust":["trusted","agent"],"allowed_identity":["agent"],"approvers":["group:release"]}'
 ```
@@ -505,13 +505,21 @@ run is not given, and does not fail for having written:
   a run's cap is counted among such runs, so it waits for none of yours
   and none of yours waits for it.
 - **`retry_budgets`**, and the attempts a failure's class gives. The class
-  is read off what the task printed, so its task has its `max_attempts`.
+  is read off what the task printed, or, for a Kubernetes end (OOMKilled,
+  evicted, node lost, unschedulable), off what the cluster said. The task
+  prints what its author likes, and can provoke an eviction too, so for such
+  a run the class is recorded and decides nothing: its task has its
+  `max_attempts`.
 
 **An engine runs such work only where its operator has said it may.**
 `DAGRON_UNTRUSTED_ISOLATION_FLOOR` is a floor for those runs' tasks, written
 as `DAGRON_TASK_ISOLATION_FLOOR` is and applied over it. An engine with none
-fails every task of such a run, with the reason. An engine that is given
-one starts only where it can hold such a task:
+fails every task of such a run, with the reason. Where engines are up and
+none of them has one, dagron-api refuses the run as it is submitted
+(`422`, naming the setting and what each executor needs) rather than make a
+run whose every task would fail. Where it sees no engine up (engines from
+before 0.13, or SQLite) it takes the run, and the engine decides. An engine
+that is given one starts only where it can hold such a task:
 
 - never with `EXECUTOR=local`, where a task is the engine's own process;
 - on Docker, with `DAGRON_DOCKER_NETWORK` set, since a container joins the
@@ -1154,6 +1162,8 @@ tasks:
 - [`STREAMING.md`](STREAMING.md) — events → workflows: the built-in stream
   source, delivery semantics, and five case studies
   ([`../examples/streaming/`](../examples/streaming/)).
+- [`STATEFUL.md`](STATEFUL.md) — a job that keeps state between runs: window,
+  cursor, batch source, long-running task or conversation, and which to choose.
 - [`AI_WORKLOADS.md`](AI_WORKLOADS.md) — long/checkpointed tasks, the resume
   contract, GPU routing, and five case studies
   ([`../examples/ai/`](../examples/ai/)).

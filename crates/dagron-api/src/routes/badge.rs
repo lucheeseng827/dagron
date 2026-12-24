@@ -19,7 +19,8 @@ pub async fn workflow_badge(State(state): State<AppState>, Path(name): Path<Stri
     let status: Option<String> = sqlx::query_scalar(
         "SELECT wr.status FROM workflow_runs wr
          JOIN workflow_definitions wd ON wd.id = wr.definition_id
-         WHERE wd.name = $1 ORDER BY wr.created_at DESC LIMIT 1",
+         WHERE wd.name = $1 AND wr.action_intent_id IS NULL
+         ORDER BY wr.created_at DESC LIMIT 1",
     )
     .bind(&name)
     .fetch_optional(&state.read_pool)

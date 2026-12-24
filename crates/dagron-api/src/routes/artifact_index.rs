@@ -11,14 +11,17 @@
 //! expires it, until someone records it (`POST …/complete`).
 //!
 //! **A row is begun before its bytes are written.** An upload first takes
-//! the row's expiry away, and its size, in one statement ([`begin`]). So the
-//! sweep, which deletes bytes only under a lock on a row that has expired,
-//! never deletes bytes that are being written again; and a row never
-//! describes bytes that an upload has since replaced. An upload that is
-//! begun under a key that held nothing, and is never finished, expires in a
-//! day: whatever arrived of it is deleted with its row. One begun over an
-//! artifact that was complete is kept, as that artifact was: nothing deletes
-//! an earlier upload because a later one failed.
+//! the row's size away, and puts its expiry no sooner than the upload's own
+//! window, in one statement ([`begin`]). So the sweep, which deletes bytes
+//! only under a lock on a row that has expired, never deletes bytes that are
+//! being written again; and a row never describes bytes that an upload has
+//! since replaced. An upload that is begun under a key that held nothing,
+//! and is never finished, expires in a day: whatever arrived of it is
+//! deleted with its row. One begun over an artifact that was complete keeps
+//! that artifact's expiry, or the upload's window where that is later, and
+//! one kept for good is still kept: nothing deletes an earlier upload sooner
+//! because a later one failed, and an overwrite never finished (its run
+//! purged meanwhile, say) still expires where the artifact did.
 //!
 //! **Direct transfer.** `POST …/upload` and `GET …/download` answer with a
 //! URL and whether it is direct. A direct URL is signed by the store for one
@@ -252,12 +255,15 @@ pub fn expires_at(
 /// Say that `key`'s bytes are about to be written: before the first of them.
 ///
 /// The row loses its size and its digest, which described bytes that are
-/// being replaced, and its expiry, so that the sweep leaves the key alone
-/// from here. A key that held nothing gets a row that expires in a day,
-/// which is what clears up an upload that never finishes: or later, where a
-/// signed URL is good for longer, so that no upload is cleared up while the
-/// URL it was given still works. A row that was complete, or was begun over
-/// one that was, is kept: bytes of an earlier upload may be under it.
+/// being replaced, and its expiry is put no sooner than the upload's
+/// window, so that the sweep leaves the key alone while the upload may be
+/// live. A key that held nothing gets a row that expires in a day, which is
+/// what clears up an upload that never finishes: or later, where a signed
+/// URL is good for longer, so that no upload is cleared up while the URL it
+/// was given still works. A row that had an expiry (complete, or begun)
+/// keeps it, or takes that window where it is later: bytes of an earlier
+/// upload may be under it, and go no sooner than they would have. A row
+/// kept for good (no expiry) stays kept.
 pub async fn begin(
     pool: &PgPool,
     key: &ArtifactKey,
@@ -275,9 +281,11 @@ pub async fn begin(
              size_bytes = NULL,
              sha256 = NULL,
              expires_at = CASE
-                 WHEN artifacts.size_bytes IS NULL AND artifacts.expires_at IS NOT NULL
-                 THEN EXCLUDED.expires_at
-                 ELSE NULL
+                 WHEN artifacts.expires_at IS NULL THEN NULL
+                 WHEN CAST(artifacts.expires_at AS TIMESTAMPTZ)
+                      > CAST(EXCLUDED.expires_at AS TIMESTAMPTZ)
+                 THEN artifacts.expires_at
+                 ELSE EXCLUDED.expires_at
              END",
     )
     .bind(run)
@@ -525,6 +533,7 @@ pub async fn delete_artifact(
     Path((run_id, task, name)): Path<(String, String, String)>,
 ) -> Result<StatusCode, Refusal> {
     let s = store(&state)?;
+    crate::routes::artifacts::refuse_action_run_write(&state, &run_id).await?;
     let key = ArtifactKey::new(run_id, task, name);
     let held = match s.delete(&key).await {
         Ok(held) => held,
@@ -596,6 +605,8 @@ pub async fn artifact_upload(
     Path((run_id, task, name)): Path<(String, String, String)>,
 ) -> Result<Json<serde_json::Value>, Refusal> {
     let s = store(&state)?;
+    crate::routes::artifacts::refuse_unknown_run(&state, &run_id).await?;
+    crate::routes::artifacts::refuse_action_run_write(&state, &run_id).await?;
     let key = ArtifactKey::new(run_id, task, name);
     let here = route(&key);
     let Some(direct) = signed(&state, s, &key, Transfer::Put).await else {
@@ -624,9 +635,14 @@ pub async fn artifact_upload(
 /// It also records a file that was never sent through the API (one a task
 /// wrote into the run's directory), which is how such a file comes to be
 /// listed and to expire. An artifact that is already complete is answered
-/// as it is. `404` where the store holds nothing under the key; `409` where
-/// the store cannot say what an artifact holds without reading it (one that
-/// seals what it keeps): there the bytes are sent with `PUT`.
+/// as it is, its run there or not: a retry after the run was purged learns
+/// that its upload was recorded (an artifact's row outlives its run). Only a
+/// new record asks for a run that is there, `404` (`run not found`) for one
+/// that is gone; an upload begun before the purge and never completed is
+/// cleared by the sweep of abandoned uploads. `404` where the store holds
+/// nothing under the key; `409` where the store cannot say what an artifact
+/// holds without reading it (one that seals what it keeps): there the bytes
+/// are sent with `PUT`.
 pub async fn artifact_complete(
     _auth: AuthUser,
     State(state): State<AppState>,
@@ -634,6 +650,7 @@ pub async fn artifact_complete(
     Query(keep): Query<Keep>,
 ) -> Result<Json<Indexed>, Refusal> {
     let s = store(&state)?;
+    crate::routes::artifacts::refuse_action_run_write(&state, &run_id).await?;
     let key = ArtifactKey::new(run_id, task, name);
     let now = Utc::now();
     let expires = expires_at(&state.artifacts, keep.retention_days, now)?;
@@ -643,6 +660,7 @@ pub async fn artifact_complete(
     {
         return Ok(Json(row));
     }
+    crate::routes::artifacts::refuse_unknown_run(&state, &key.run_id).await?;
     let size = match s.size(&key).await {
         Ok(Some(size)) => size,
         Ok(None) => {
@@ -711,8 +729,8 @@ pub struct Swept {
 /// Delete what has expired by `now`: each artifact's bytes, then its row.
 ///
 /// A row is taken under a lock, in a transaction that ends only after its
-/// bytes are dealt with, and an upload begins by taking the row's expiry
-/// away ([`begin`]), which waits for that lock. So the bytes deleted here
+/// bytes are dealt with, and an upload begins by putting the row's expiry
+/// past its own window ([`begin`]), which waits for that lock. So the bytes deleted here
 /// are those of the row that expired, and never those of an upload that
 /// came after. Two replicas sweep at once without meeting: each skips the
 /// rows the other holds.
@@ -860,12 +878,21 @@ mod tests {
         })
     }
 
-    /// A directory of this test's own, and a run nothing else has.
-    fn fresh(tag: &str) -> (std::path::PathBuf, String) {
+    /// A store's directory of this test's own, and a run that is there to
+    /// write to.
+    async fn fresh(state: &AppState, tag: &str) -> (std::path::PathBuf, String) {
         let id = uuid::Uuid::new_v4();
+        let yaml = format!(
+            "name: idx-{tag}-{}\ntasks:\n  - name: a\n    command: [\"true\"]\n",
+            id.simple()
+        );
+        let dag = dagron_core::dag::DagGraph::from_yaml(&yaml).unwrap();
+        let run = dagron_core::db::create_run(&state.write_pool, &dag, &yaml)
+            .await
+            .unwrap();
         (
             std::env::temp_dir().join(format!("dagron-idx-{tag}-{id}")),
-            format!("run-{tag}-{id}"),
+            run,
         )
     }
 
@@ -1111,7 +1138,7 @@ mod tests {
         let Some(mut state) = test_state("artifact-index-1").await else {
             return;
         };
-        let (dir, run) = fresh("put");
+        let (dir, run) = fresh(&state, "put").await;
         state.artifact_store = Some(Arc::new(LocalFsStore::new(&dir)));
 
         assert_eq!(
@@ -1129,7 +1156,7 @@ mod tests {
             .await
             .unwrap();
         // Another run's artifact is another run's.
-        let (_, other) = fresh("put");
+        let (_, other) = fresh(&state, "put").await;
         put(&state, &other, "build", "app.tar", None, b"x")
             .await
             .unwrap();
@@ -1252,12 +1279,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Once its run is purged, a completion said again learns its upload was
+    /// recorded; one never recorded is `404`, its run not found, and nothing
+    /// is written.
+    #[tokio::test]
+    async fn a_completion_after_its_run_is_purged() {
+        let Some(mut state) = test_state("artifact-index-purged").await else {
+            return;
+        };
+        let (dir, run) = fresh(&state, "purged").await;
+        state.artifact_store = Some(Arc::new(Signing(LocalFsStore::new(&dir))));
+        let complete = |state: &AppState, name: &'static str| {
+            artifact_complete(
+                user(),
+                State(state.clone()),
+                at(&run, "build", name),
+                Query(Keep {
+                    retention_days: None,
+                }),
+            )
+        };
+        for name in ["kept.bin", "lost.bin"] {
+            let _ = artifact_upload(user(), State(state.clone()), at(&run, "build", name))
+                .await
+                .unwrap();
+            LocalFsStore::new(&dir)
+                .put(&ArtifactKey::new(run.as_str(), "build", name), b"bytes")
+                .await
+                .unwrap();
+        }
+        let done = complete(&state, "kept.bin").await.unwrap().0;
+        // Purged: the run, with its tasks (its artifacts' rows outlive it).
+        for sql in [
+            "DELETE FROM task_dependencies WHERE dependent_id IN
+               (SELECT id FROM task_runs WHERE run_id = $1)",
+            "DELETE FROM task_runs WHERE run_id = $1",
+            "DELETE FROM workflow_runs WHERE id = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(&run)
+                .execute(&state.write_pool)
+                .await
+                .unwrap();
+        }
+        assert_eq!(complete(&state, "kept.bin").await.unwrap().0, done);
+        assert_eq!(
+            complete(&state, "lost.bin").await.unwrap_err(),
+            (StatusCode::NOT_FOUND, format!("run '{run}' not found"))
+        );
+        assert_eq!(
+            row(&state, &run, "lost.bin").await.unwrap().0,
+            None,
+            "still only begun, for the sweep of abandoned uploads"
+        );
+        forget_run(&state, &run).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn bytes_go_straight_to_a_store_that_signs_and_are_relayed_by_one_that_does_not() {
         let Some(mut state) = test_state("artifact-index-2").await else {
             return;
         };
-        let (dir, run) = fresh("direct");
+        let (dir, run) = fresh(&state, "direct").await;
         let upload = |state: &AppState, name: &'static str| {
             artifact_upload(user(), State(state.clone()), at(&run, "build", name))
         };
@@ -1351,18 +1435,33 @@ mod tests {
         );
 
         // Uploaded over: the row no longer says what the old bytes were, and
-        // is kept, as bytes of the earlier upload are still under it.
+        // keeps the artifact's expiry (three days, past the upload's day), as
+        // bytes of the earlier upload are still under it; an overwrite never
+        // finished still expires.
         let _ = upload(&state, "app.tar").await.unwrap();
         assert_eq!(
             row(&state, &run, "app.tar").await.unwrap(),
-            (None, None, None)
+            (None, None, done.expires_at.clone())
         );
         let _ = upload(&state, "app.tar").await.unwrap();
         assert_eq!(
             row(&state, &run, "app.tar").await.unwrap().2,
-            None,
-            "still kept, however often it is begun"
+            done.expires_at.clone(),
+            "kept as long, however often it is begun"
         );
+        // One kept for good is still kept, uploaded over.
+        let kept_key = ArtifactKey::new(run.as_str(), "build", "kept.bin");
+        LocalFsStore::new(&dir).put(&kept_key, b"k").await.unwrap();
+        let _ = complete(&state, "kept.bin", None).await.unwrap();
+        sqlx::query(
+            "UPDATE artifacts SET expires_at = NULL WHERE run_id = $1 AND name = 'kept.bin'",
+        )
+        .bind(&run)
+        .execute(&state.write_pool)
+        .await
+        .unwrap();
+        let _ = upload(&state, "kept.bin").await.unwrap();
+        assert_eq!(row(&state, &run, "kept.bin").await.unwrap().2, None);
         // One begun under a key that held nothing has its day begun again.
         let _ = upload(&state, "other.bin").await.unwrap();
         let _ = upload(&state, "other.bin").await.unwrap();
@@ -1417,7 +1516,7 @@ mod tests {
         let Some(mut state) = test_state("artifact-index-3").await else {
             return;
         };
-        let (dir, run) = fresh("sweep");
+        let (dir, run) = fresh(&state, "sweep").await;
         let local = Arc::new(LocalFsStore::new(&dir));
         state.artifact_store = Some(local.clone());
         state.artifacts.retention_days = Some(2);
@@ -1476,16 +1575,15 @@ mod tests {
         assert!(!local.exists(&key("half.bin")).await.unwrap());
 
         // An artifact that expired and is being sent again is left alone:
-        // the upload took its expiry away before its first byte.
+        // the upload put its expiry past its own window before its first byte.
         expire("new.tar").await;
         begin(&state.write_pool, &key("new.tar"), now, &state.artifacts)
             .await
             .unwrap();
         sweep(&state.write_pool, local.as_ref(), now).await.unwrap();
-        assert_eq!(
-            row(&state, &run, "new.tar").await.unwrap(),
-            (None, None, None)
-        );
+        let (size, sha, until) = row(&state, &run, "new.tar").await.unwrap();
+        assert_eq!((size, sha), (None, None));
+        assert!(until.unwrap() > now.to_rfc3339(), "put past its window");
         assert!(local.exists(&key("new.tar")).await.unwrap());
 
         // A store that fails to delete: the row is left, and put off, so

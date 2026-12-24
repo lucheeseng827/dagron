@@ -239,6 +239,19 @@ struct WorkflowRunStats {
     last_succeeded: bool,
 }
 
+/// `scheduler_unserved_failures_total`'s counts. The first
+/// READY_CLASS_SERIES_CAP classes to fail each keep a series of their own
+/// for the life of the process; a class first failed after that is counted
+/// in `other`. Ranking by count at each scrape instead would move a class
+/// between its own series and `other` as the counts change, and `other`
+/// could then go down, which Prometheus reads as a counter reset.
+#[cfg(feature = "ops")]
+#[derive(Debug, Default)]
+struct UnservedFailures {
+    by_class: std::collections::BTreeMap<String, u64>,
+    other: u64,
+}
+
 /// Monotonic process-lifetime counters. Cheap relaxed atomics — exactness across
 /// threads is unnecessary for counters that only ever grow.
 #[derive(Debug)]
@@ -380,6 +393,10 @@ pub struct Metrics {
     /// on), as it last read them (`crate::connections`): `(limit, sessions)`,
     /// a limit of `None` being none. A read that fails leaves the last one.
     db_connections: std::sync::Mutex<std::collections::BTreeMap<String, (Option<i64>, i64)>>,
+    /// Ready tasks this engine failed because nothing served their runner
+    /// class for `DAGRON_UNSERVED_SECS` ([`crate::unserved`]), by class.
+    #[cfg(feature = "ops")]
+    unserved_failures: std::sync::Mutex<UnservedFailures>,
     /// Files and objects the log store's GC removed: what no
     /// reader could name any more, of tasks that are gone and of writings a
     /// later one took the place of. A file:// store's directories count.
@@ -397,6 +414,11 @@ pub struct Metrics {
     /// The bytes that line said were left out, of them all, counted as the
     /// task wrote them, before masking.
     pub log_bytes_omitted: AtomicU64,
+    /// Attempts this engine's workers gave up because their lease could not
+    /// be renewed for half its length (`DAGRON_ENGINE_SELF_FENCE`): stopped,
+    /// and their results not recorded. Each is a task the lease sweep hands
+    /// on, and a lost worker to it.
+    pub worker_self_fenced: AtomicU64,
     /// Runs created by the auto-backfill catch-up sweep (QW3 auto-catchup). A schedule that
     /// missed fires while the scheduler was down has them materialized here.
     #[cfg(feature = "enterprise")]
@@ -506,11 +528,14 @@ impl Default for Metrics {
             reaped_by_sweep: AtomicU64::new(0),
             db_invalid_indexes: AtomicU64::new(0),
             db_connections: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            #[cfg(feature = "ops")]
+            unserved_failures: std::sync::Mutex::new(UnservedFailures::default()),
             log_store_removed_objects: AtomicU64::new(0),
             log_store_removed_bytes: AtomicU64::new(0),
             log_sweep_failures: AtomicU64::new(0),
             logs_capped: AtomicU64::new(0),
             log_bytes_omitted: AtomicU64::new(0),
+            worker_self_fenced: AtomicU64::new(0),
             #[cfg(feature = "enterprise")]
             catchup_runs: AtomicU64::new(0),
             #[cfg(feature = "enterprise")]
@@ -580,6 +605,19 @@ impl Metrics {
     pub fn inc_fault(&self, class: crate::fault::FaultClass) {
         if let Some(i) = crate::fault::FaultClass::ALL.iter().position(|c| *c == class) {
             Self::bump(&self.task_faults[i]);
+        }
+    }
+    /// One ready task failed because nothing served its runner `class` for
+    /// `DAGRON_UNSERVED_SECS`. Its fault is counted apart ([`Self::inc_fault`]).
+    #[cfg(feature = "ops")]
+    pub fn inc_unserved_failure(&self, class: &str) {
+        let mut counts = self.unserved_failures.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = counts.by_class.get_mut(class) {
+            *n += 1;
+        } else if counts.by_class.len() < READY_CLASS_SERIES_CAP {
+            counts.by_class.insert(class.to_string(), 1);
+        } else {
+            counts.other += 1;
         }
     }
     pub fn inc_dead_letters(&self) {
@@ -763,6 +801,10 @@ impl Metrics {
         self.log_bytes_omitted
             .fetch_add(omitted as u64, Ordering::Relaxed);
     }
+    /// One attempt a worker gave up on its fence: its lease went unrenewed.
+    pub fn inc_worker_self_fenced(&self) {
+        Self::bump(&self.worker_self_fenced);
+    }
     /// One run materialized by the auto-backfill catch-up sweep (QW3 auto-catchup).
     #[cfg(feature = "enterprise")]
     pub fn inc_catchup_runs(&self) {
@@ -850,7 +892,7 @@ impl Metrics {
     pub fn render(&self, snap: &MetricsSnapshot, pool: Option<&DbPoolStats>) -> String {
         let mut out = String::with_capacity(2048);
 
-        let counters: [(&str, &str, u64); 35] = [
+        let counters: [(&str, &str, u64); 36] = [
             ("scheduler_runs_created_total", "Runs created by this scheduler since boot.",
              self.runs_created.load(Ordering::Relaxed)),
             ("scheduler_tasks_dispatched_total", "Tasks dispatched to the worker pool.",
@@ -903,9 +945,9 @@ impl Metrics {
              self.gc_runs_purged.load(Ordering::Relaxed)),
             ("scheduler_clock_steps_total", "Wall-clock steps caught by the clock detector (wall vs monotonic past DAGRON_CLOCK_STEP_TOLERANCE_MS).",
              self.clock_steps.load(Ordering::Relaxed)),
-            ("scheduler_quota_refusals_total", "Dispatches refused by a full Kubernetes namespace ResourceQuota and returned to the queue without consuming an attempt.",
+            ("scheduler_quota_refusals_total", "Dispatches refused and returned to the queue to wait without consuming an attempt: a full Kubernetes namespace ResourceQuota, a network sentinel, or the executor's API (the name is historical).",
              self.quota_refusals.load(Ordering::Relaxed)),
-            ("scheduler_quota_wait_expired_total", "Tasks failed after waiting on namespace quota past DAGRON_QUOTA_WAIT_MAX_SECS.",
+            ("scheduler_quota_wait_expired_total", "Tasks failed after waiting past DAGRON_QUOTA_WAIT_MAX_SECS (on namespace quota, a network sentinel or the executor's API).",
              self.quota_wait_expired.load(Ordering::Relaxed)),
             ("scheduler_notifications_total", "Datastore notifications the reconcile loop took (Postgres LISTEN/NOTIFY). Those waiting together are taken together and make one tick.",
              self.notifications.load(Ordering::Relaxed)),
@@ -921,6 +963,8 @@ impl Metrics {
              self.logs_capped.load(Ordering::Relaxed)),
             ("scheduler_task_log_bytes_omitted_total", "Bytes of task output left out of the middle of logs past their cap, counted before masking.",
              self.log_bytes_omitted.load(Ordering::Relaxed)),
+            ("scheduler_worker_self_fenced_total", "Attempts this engine's workers stopped because their lease went unrenewed for half its length (DAGRON_ENGINE_SELF_FENCE); their results are not recorded.",
+             self.worker_self_fenced.load(Ordering::Relaxed)),
         ];
         for (name, help, value) in counters {
             let _ = writeln!(out, "# HELP {name} {help}");
@@ -1046,10 +1090,10 @@ impl Metrics {
             waiting: snap.quota_waiting,
             oldest_since: snap.quota_wait_oldest_since.clone(),
         };
-        let _ = writeln!(out, "# HELP scheduler_tasks_waiting_on_quota Ready tasks whose pod was refused by a full Kubernetes namespace ResourceQuota and are waiting to be dispatched again (a subset of scheduler_queue_depth).");
+        let _ = writeln!(out, "# HELP scheduler_tasks_waiting_on_quota Ready tasks whose dispatch was refused to wait (a full Kubernetes namespace ResourceQuota, a network sentinel, or the executor's API; the name is historical) and are waiting to be dispatched again (a subset of scheduler_queue_depth).");
         let _ = writeln!(out, "# TYPE scheduler_tasks_waiting_on_quota gauge");
         let _ = writeln!(out, "scheduler_tasks_waiting_on_quota {}", quota_wait.waiting);
-        let _ = writeln!(out, "# HELP scheduler_quota_wait_oldest_age_seconds Seconds since the first refusal of the task that has waited on namespace quota longest (0 when none is waiting).");
+        let _ = writeln!(out, "# HELP scheduler_quota_wait_oldest_age_seconds Seconds since the first refusal of the task that has waited longest, on namespace quota, a network sentinel or the executor's API (0 when none is waiting).");
         let _ = writeln!(out, "# TYPE scheduler_quota_wait_oldest_age_seconds gauge");
         let _ = writeln!(out, "scheduler_quota_wait_oldest_age_seconds {}", quota_wait.oldest_age_secs(chrono::Utc::now()));
 
@@ -1125,6 +1169,22 @@ impl Metrics {
             }
             if !tail.is_empty() {
                 let _ = writeln!(out, "scheduler_ready_oldest_age_seconds{{runner_class=\"other\"}} {tail_age}");
+            }
+        }
+
+        // Ready tasks failed for a class nothing served (DAGRON_UNSERVED_SECS),
+        // capped as the ready-class series are, as the class comes from specs;
+        // but a counter's series must only go up, so a class keeps the series
+        // it was first counted under ([`UnservedFailures`]).
+        {
+            let counts = self.unserved_failures.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = writeln!(out, "# HELP scheduler_unserved_failures_total Ready tasks this engine failed because no engine or runner served their runner class for DAGRON_UNSERVED_SECS (the first classes to fail; later ones as \"other\").");
+            let _ = writeln!(out, "# TYPE scheduler_unserved_failures_total counter");
+            for (class, n) in &counts.by_class {
+                let _ = writeln!(out, "scheduler_unserved_failures_total{{runner_class=\"{class}\"}} {n}");
+            }
+            if counts.other > 0 {
+                let _ = writeln!(out, "scheduler_unserved_failures_total{{runner_class=\"{OTHER}\"}} {}", counts.other);
             }
         }
 
@@ -1678,6 +1738,80 @@ mod tests {
         assert!(text.contains("scheduler_db_pool_connections 5"));
         assert!(text.contains("scheduler_db_pool_in_use 3"));
         assert!(text.contains("scheduler_db_pool_max 10"));
+    }
+
+    /// Unserved-class failures are counted by class, the first
+    /// READY_CLASS_SERIES_CAP classes to fail each a series of its own and
+    /// the rest as `other`; with none, the metric is still described.
+    #[test]
+    fn unserved_failures_are_counted_by_class_and_capped() {
+        let snap = MetricsSnapshot::default();
+        let m = Metrics::new();
+        let text = m.render(&snap, None);
+        assert!(text.contains("# HELP scheduler_unserved_failures_total "));
+        assert!(text.contains("# TYPE scheduler_unserved_failures_total counter"));
+        assert!(!text.contains("scheduler_unserved_failures_total{"), "no failure, no class");
+
+        m.inc_unserved_failure("tpu");
+        m.inc_unserved_failure("tpu");
+        m.inc_unserved_failure("arm");
+        let text = m.render(&snap, None);
+        assert!(text.contains("scheduler_unserved_failures_total{runner_class=\"tpu\"} 2"), "{text}");
+        assert!(text.contains("scheduler_unserved_failures_total{runner_class=\"arm\"} 1"));
+
+        let m = Metrics::new();
+        for i in 0..READY_CLASS_SERIES_CAP + 2 {
+            for _ in 0..(READY_CLASS_SERIES_CAP + 2 - i) {
+                m.inc_unserved_failure(&format!("class-{i:02}"));
+            }
+        }
+        let text = m.render(&snap, None);
+        let lines: Vec<&str> = text.lines().filter(|l| l.starts_with("scheduler_unserved_failures_total{")).collect();
+        assert_eq!(lines.len(), READY_CLASS_SERIES_CAP + 1, "cap + one 'other' bucket");
+        assert!(text.contains("scheduler_unserved_failures_total{runner_class=\"class-00\"} 22"));
+        assert!(!text.contains("{runner_class=\"class-20\"}") && !text.contains("{runner_class=\"class-21\"}"));
+        // The tail: class-20 (2) and class-21 (1).
+        assert!(text.contains("scheduler_unserved_failures_total{runner_class=\"other\"} 3"), "{text}");
+    }
+
+    /// A class keeps the series it was first counted under, however its
+    /// count later compares: every series, `other` too, only goes up from
+    /// one scrape to the next.
+    #[test]
+    fn unserved_failure_series_only_go_up() {
+        let snap = MetricsSnapshot::default();
+        let series = |m: &Metrics| -> std::collections::BTreeMap<String, u64> {
+            m.render(&snap, None)
+                .lines()
+                .filter_map(|l| l.strip_prefix("scheduler_unserved_failures_total{runner_class=\""))
+                .map(|l| {
+                    let (class, n) = l.split_once("\"} ").unwrap();
+                    (class.to_string(), n.parse().unwrap())
+                })
+                .collect()
+        };
+        let m = Metrics::new();
+        for i in 0..READY_CLASS_SERIES_CAP {
+            for _ in 0..3 {
+                m.inc_unserved_failure(&format!("class-{i:02}"));
+            }
+        }
+        for _ in 0..5 {
+            m.inc_unserved_failure("late");
+        }
+        m.inc_unserved_failure("later");
+        let before = series(&m);
+        assert_eq!(before.get("other"), Some(&6));
+        // `late` comes to fail far more than any class with a series.
+        for _ in 0..30 {
+            m.inc_unserved_failure("late");
+        }
+        let after = series(&m);
+        assert_eq!(after.keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>(), "no series comes or goes");
+        for (class, n) in &before {
+            assert!(after[class] >= *n, "{class} went down: {n} to {}", after[class]);
+        }
+        assert_eq!(after.get("other"), Some(&36));
     }
 
     /// The per-class series cap: with more classes than READY_CLASS_SERIES_CAP,

@@ -88,7 +88,7 @@ pub async fn list(
 /// `GET /api/workflow-artifacts/{id}`: the complete artifact numbered `id`,
 /// with its run.
 pub async fn by_number(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Json<serde_json::Value>, Refusal> {
@@ -103,6 +103,17 @@ pub async fn by_number(
     .await
     .map_err(|e| internal("workflow artifacts: lookup failed", e))?
     .ok_or((StatusCode::NOT_FOUND, format!("no workflow artifact {id}")))?;
+    // Read as its run is (`crate::readscope`): one of a run its caller does
+    // not read is not there.
+    let run: String = row
+        .try_get("run_id")
+        .map_err(|e| internal("workflow artifacts: a row could not be read", e))?;
+    let reads = crate::readscope::run_readable(&state.write_pool, &auth.0, &run)
+        .await
+        .map_err(|e| internal("workflow artifacts: whether its run is read", e))?;
+    if !reads {
+        return Err((StatusCode::NOT_FOUND, format!("no workflow artifact {id}")));
+    }
     let mut artifact =
         listed(&row).map_err(|e| internal("workflow artifacts: a row could not be read", e))?;
     artifact["run_id"] = json!(row

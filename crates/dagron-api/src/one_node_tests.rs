@@ -61,6 +61,9 @@ pub(crate) async fn one_node() -> (Router, AppState) {
         relay: Arc::new(crate::relay::Relay::new(Default::default())),
         inflight: dagron_core::inflight::Caps::OFF,
         team_caps: Arc::new(dagron_core::inflight::TeamCaps::off()),
+        action_proposers: Default::default(),
+        action_limits: Default::default(),
+        action_plan_ttl_secs: dagron_core::action_intent::DEFAULT_PLAN_TTL_SECS,
     };
     (crate::build_app(state.clone(), "").unwrap(), state)
 }
@@ -77,6 +80,11 @@ pub(crate) async fn call(
     let mut req = Request::builder().method(method).uri(uri);
     if let Some(s) = session {
         req = req.header(header::COOKIE, format!("{}={s}", crate::auth::SESSION_COOKIE));
+        // As the console's browser sends it, from this API's own origin
+        // (`csrf`), unless the call says where it came from itself.
+        if !extra.iter().any(|(k, _)| k.eq_ignore_ascii_case("sec-fetch-site")) {
+            req = req.header("sec-fetch-site", "same-origin");
+        }
     }
     for (k, v) in extra {
         req = req.header(*k, *v);
@@ -199,6 +207,11 @@ async fn a_person_works_a_one_node_install() {
     assert_eq!(status, StatusCode::OK, "{detail}");
     let tasks = detail["tasks"].as_array().expect("tasks");
     assert_eq!(tasks.len(), 2, "{detail}");
+    // No engine runs here, so no worker has claimed a task: none has started.
+    assert!(
+        tasks.iter().all(|t| t.get("started_at") == Some(&serde_json::Value::Null)),
+        "{detail}"
+    );
     let task_id = tasks[0]["id"].as_str().unwrap().to_string();
     let (status, _, _) = call(&app, "GET", &format!("/api/runs/{run_id}/logs"), Some(&s), None, &[]).await;
     assert_eq!(status, StatusCode::OK);
@@ -258,10 +271,19 @@ async fn a_person_works_a_one_node_install() {
     assert_eq!(status, StatusCode::OK, "{health}");
 
     // What the Postgres build alone serves says so; what no build serves is 404.
-    for uri in ["/api/schedules", "/api/runners", &format!("/api/runs/{run_id}/graph"), "/runner/v1"] {
+    for uri in ["/api/schedules", &format!("/api/runs/{run_id}/graph")] {
         let (status, _, body) = call(&app, "GET", uri, Some(&s), None, &[]).await;
         assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{uri}: {body}");
         assert!(body["error"].as_str().unwrap_or("").contains("SQLite"), "{uri}: {body}");
+    }
+    // An action is proposed only where it can be saved: the Postgres build.
+    for (method, uri) in [
+        ("POST", "/api/actions/k8s-scale/propose"),
+        ("GET", "/api/actions/intents/some-intent"),
+    ] {
+        let body = (method == "POST").then(|| json!({ "reason": "r" }));
+        let (status, _, body) = call(&app, method, uri, Some(&s), body, &[]).await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{uri}: {body}");
     }
     assert_eq!(call(&app, "GET", "/api/no-such-thing", Some(&s), None, &[]).await.0, StatusCode::NOT_FOUND);
 
@@ -623,4 +645,182 @@ async fn a_conversation_is_kept_on_one_node() {
     assert_eq!(status, StatusCode::CONFLICT);
     let (status, _, _) = call(&app, "GET", "/api/conversations/nope", None, None, &[]).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "signed in only");
+}
+
+/// A2: a worker serves a conversation on one node, over the runner
+/// protocol, as on Postgres: registered with an admin's join token, its
+/// session opened for its agent (one that serves none is refused: the engine
+/// runs every task here), the conversation claimed under a fence, held by
+/// its heartbeat, a step journaled once, and the activation completed.
+#[tokio::test]
+async fn a_worker_serves_a_conversation_on_one_node() {
+    let (app, _state) = one_node().await;
+    let s = signed_in(&app).await;
+    let (status, _, about) = call(&app, "GET", "/runner/v1", None, None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{about}");
+
+    let (status, _, minted) = call(&app, "POST", "/api/runners/join-tokens", Some(&s),
+        Some(json!({ "labels": ["agent-triage"], "max_uses": 1 })), &[]).await;
+    assert_eq!(status, StatusCode::CREATED, "{minted}");
+    let (status, _, reg) = call(&app, "POST", "/runner/v1/register", None, Some(json!({
+        "join_token": minted["token"], "name": "worker", "capacity": 2, "version": "0.14.0",
+    })), &[]).await;
+    assert_eq!(status, StatusCode::CREATED, "{reg}");
+    assert_eq!(reg["labels"], json!(["agent-triage"]));
+    let bearer = format!("Bearer {}", reg["token"].as_str().unwrap());
+    let auth = [("authorization", bearer.as_str())];
+
+    let open = |agents: Value| json!({
+        "capacity": 2, "version": "0.14.0", "protocols": [0], "agents": agents,
+    });
+    let (status, _, refused) = call(&app, "POST", "/runner/v1/sessions", None, Some(open(json!([]))), &auth).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{refused}");
+    assert!(refused["detail"].as_str().unwrap().contains("conversations alone"), "{refused}");
+    let (status, _, session) =
+        call(&app, "POST", "/runner/v1/sessions", None, Some(open(json!(["triage"]))), &auth).await;
+    assert_eq!(status, StatusCode::CREATED, "{session}");
+    assert_eq!(session["agents"], json!(["triage"]));
+    let session_id = session["session_id"].as_str().unwrap().to_string();
+    let claim = format!("/runner/v1/sessions/{session_id}/claim?wait=0");
+    let heartbeat = format!("/runner/v1/sessions/{session_id}/heartbeat");
+
+    // Nothing to do yet: an empty claim.
+    let (status, _, empty) = call(&app, "POST", &claim, None, None, &auth).await;
+    assert_eq!(status, StatusCode::OK, "{empty}");
+    assert_eq!(empty["activations"], Value::Null, "{empty}");
+
+    let (_, _, c) = call(&app, "POST", "/api/conversations", Some(&s), Some(json!({ "agent": "triage" })), &[]).await;
+    let id = c["id"].as_str().unwrap().to_string();
+    let (status, _, _) = call(&app, "POST", &format!("/api/conversations/{id}/events"), Some(&s),
+        Some(json!({ "payload": { "text": "the build is red" } })), &[]).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, _, claimed) = call(&app, "POST", &claim, None, None, &auth).await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+    let activation = &claimed["activations"][0];
+    assert_eq!(activation["conversation"]["id"], id.as_str(), "{claimed}");
+    assert_eq!(activation["events"][0]["payload"]["text"], "the build is red");
+    let fence = activation["conversation"]["version"].as_i64().unwrap();
+    // Held: claimed again, it is not handed out twice.
+    let (_, _, again) = call(&app, "POST", &claim, None, None, &auth).await;
+    assert_eq!(again["activations"], Value::Null, "{again}");
+
+    // The heartbeat keeps it; one under an old fence is said to be lost.
+    let (status, _, ack) = call(&app, "POST", &heartbeat, None,
+        Some(json!({ "activations": [{ "conversation_id": id, "fence": fence }] })), &auth).await;
+    assert_eq!(status, StatusCode::OK, "{ack}");
+    assert_eq!(ack["lost_activations"], Value::Null, "{ack}");
+    let (_, _, ack) = call(&app, "POST", &heartbeat, None,
+        Some(json!({ "activations": [{ "conversation_id": id, "fence": fence - 1 }] })), &auth).await;
+    assert_eq!(ack["lost_activations"], json!([id]), "{ack}");
+
+    let step = json!({ "fence": fence, "step": {
+        "step_key": "1.0:classify", "turn": 1, "kind": "llm", "status": "succeeded",
+        "output": { "label": "flaky" },
+    }});
+    let journal = format!("/runner/v1/conversations/{id}/journal");
+    let (status, _, first) = call(&app, "POST", &journal, None, Some(step.clone()), &auth).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["recorded"], "written", "{first}");
+    let (status, _, replay) = call(&app, "POST", &journal, None, Some(step), &auth).await;
+    assert_eq!((status, replay["recorded"].as_str()), (StatusCode::OK, Some("existing")),
+        "a step is recorded once: {replay}");
+
+    let (status, _, done) = call(&app, "POST", &format!("/runner/v1/conversations/{id}/complete"), None,
+        Some(json!({ "fence": fence, "completion": { "read_through": 1, "seen_through": 1 } })), &auth).await;
+    assert_eq!((status, done), (StatusCode::OK, json!({ "completed": true })));
+    let (_, _, read) = call(&app, "GET", &format!("/api/conversations/{id}"), Some(&s), None, &[]).await;
+    assert_eq!((read["read_seq"].as_i64(), read["claimed_by"].as_str()), (Some(1), None), "{read}");
+    let (_, _, steps) = call(&app, "GET", &format!("/api/conversations/{id}/journal"), Some(&s), None, &[]).await;
+    assert_eq!(steps[0]["output"], json!({ "label": "flaky" }), "{steps}");
+
+    // The runner and its session are listed, as on Postgres.
+    let (status, _, runners) = call(&app, "GET", "/api/runners", Some(&s), None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{runners}");
+    assert_eq!(runners[0]["sessions"][0]["labels"], json!(["agent-triage"]), "{runners}");
+    let (status, _, queue) = call(&app, "GET", "/api/runners/queue", Some(&s), None, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{queue}");
+    assert_eq!(queue["labels"][0]["label"], "agent-triage", "{queue}");
+    assert_eq!(queue["labels"][0]["sessions"], 1, "{queue}");
+}
+
+/// R8: the run-wide log view reads the end of a long log on SQLite, cut in
+/// the query, and says so.
+#[tokio::test]
+async fn the_run_log_view_reads_the_end_of_a_long_log() {
+    let (app, state) = one_node().await;
+    let s = signed_in(&app).await;
+    let spec = "name: long-log\ntasks:\n  - name: big\n    command: [\"true\"]\n  - name: small\n    command: [\"true\"]\n";
+    let (status, _, run) = call(
+        &app,
+        "POST",
+        "/api/runs",
+        Some(&s),
+        Some(json!({ "yaml": spec })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{run}");
+    let run = run["run_id"].as_str().unwrap().to_string();
+    let mut ids = Vec::new();
+    for name in ["big", "small"] {
+        let id: String =
+            sqlx::query_scalar("SELECT id FROM task_runs WHERE run_id = $1 AND name = $2")
+                .bind(&run)
+                .bind(name)
+                .fetch_one(&state.write_pool)
+                .await
+                .unwrap();
+        ids.push(id);
+    }
+    crate::routes::logs::check_the_run_view_reads_each_log_s_end(&state, &run, &ids[0], &ids[1])
+        .await;
+    // Through the router: the new fields are on the wire.
+    let (status, _, view) = call(
+        &app,
+        "GET",
+        &format!("/api/runs/{run}/logs?limit=1"),
+        Some(&s),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["cut"], true);
+    let tasks = view["tasks"].as_array().unwrap();
+    let big = tasks.iter().find(|t| t["name"] == "big").unwrap();
+    assert_eq!(big["cut"], true);
+    assert!(big["offset"].as_u64().unwrap() > 0);
+    assert!(big["size"].as_u64().unwrap() > dagron_core::models::RUN_LOG_TAIL_CHARS as u64);
+    let small = tasks.iter().find(|t| t["name"] == "small").unwrap();
+    assert_eq!(
+        (&small["cut"], &small["offset"], &small["size"]),
+        (&json!(false), &json!(0), &json!(3))
+    );
+}
+
+/// R8: the task view's window, cut in the query on SQLite, answers as the
+/// window cut from the whole log.
+#[tokio::test]
+async fn the_task_log_window_is_cut_in_the_query() {
+    let (app, state) = one_node().await;
+    let s = signed_in(&app).await;
+    let spec = "name: windowed\ntasks:\n  - name: one\n    command: [\"true\"]\n";
+    let (status, _, run) = call(
+        &app,
+        "POST",
+        "/api/runs",
+        Some(&s),
+        Some(json!({ "yaml": spec })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{run}");
+    let run = run["run_id"].as_str().unwrap().to_string();
+    let task: String = sqlx::query_scalar("SELECT id FROM task_runs WHERE run_id = $1")
+        .bind(&run)
+        .fetch_one(&state.write_pool)
+        .await
+        .unwrap();
+    crate::routes::logs::check_the_task_window_is_cut_in_the_query(&state, &run, &task).await;
 }

@@ -10,15 +10,21 @@ dagron is a lightweight workflow scheduler in Rust. The engine parses a YAML DAG
 - **Datastore:** Postgres (`DATABASE_URL`)
 - **Website:** dagron.dev · **Source / full docs:** github.com/lucheeseng827/dagron · Apache-2.0
 
+## Where it fits
+
+This image is the engine: it schedules each run, starts its tasks, and keeps their state in the Postgres it shares with `dagron-api`.
+
+![Operators in a browser and scripts or CI reach dagron-api, which serves the console and REST API; dagron-engine parses and schedules the DAG and runs each task as a local subprocess, Docker container or Kubernetes pod; the two images never call each other and share state through one Postgres.](https://mancube.net/assets/dockerhub/dagron.svg)
+
 ## Tags
 
 | Tag | Notes |
 |---|---|
 | `latest` | newest release |
-| `0.12.0` | pinned version (= current `latest`) |
-| `0.12` | floating minor — newest `0.12.x` |
+| `0.13.0` | pinned version (= current `latest`) |
+| `0.13` | floating minor — newest `0.13.x` |
 
-Pin in production: `mancube/dagron-engine:0.12.0`.
+Pin in production: `mancube/dagron-engine:0.13.0`.
 
 ## Run
 
@@ -27,7 +33,7 @@ docker run \
   -e DATABASE_URL=postgres://dagron:dagron@postgres:5432/workflow \
   -e API_ADDR=0.0.0.0:8787 \
   -e EXECUTOR=local \
-  mancube/dagron-engine:0.12.0
+  mancube/dagron-engine:0.13.0
 ```
 
 ## Configuration (env)

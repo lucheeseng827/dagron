@@ -96,8 +96,9 @@ async fn require_auth(
     next: Next,
 ) -> Response {
     match crate::auth::authenticate(req.headers(), &state).await {
-        Some(_claims) => next.run(req).await,
-        None => (StatusCode::UNAUTHORIZED, "authentication required").into_response(),
+        Ok(Some(_claims)) => next.run(req).await,
+        Ok(None) => (StatusCode::UNAUTHORIZED, "authentication required").into_response(),
+        Err(crate::auth::LookupFailed) => crate::auth::lookup_failed_refusal(),
     }
 }
 

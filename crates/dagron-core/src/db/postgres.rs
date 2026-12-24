@@ -41,7 +41,7 @@ use crate::{
 /// endpoint — a lean engine build never constructs one.
 #[cfg(feature = "ops")]
 use crate::models::TaskAttempt;
-use super::Woken;
+use super::{RunnerResultRecorded, SessionLogKept, SessionRenewed, Woken};
 
 // Conversations, their inbox and their step journal (`crate::conversation`).
 mod conversation;
@@ -50,6 +50,8 @@ pub use conversation::*;
 // The agents registry, and the runs a conversation starts (`crate::agent`).
 mod agent;
 pub use agent::*;
+mod intents;
+pub use intents::*;
 
 /// NOTIFY channel the reconcile loop listens on for early wakeups.
 const EVENT_CHANNEL: &str = "task_events";
@@ -431,6 +433,50 @@ pub async fn create_run_claimed(
     }
 }
 
+/// [`create_run_claimed`] for the plan run of an action intent: the intent
+/// (`action_intents`) and its `action.proposed` event are written in the
+/// run's transaction, so the run, the intent and the key's answer commit
+/// together or not at all. `dag` must be a compiled action run
+/// ([`DagGraph::is_compiled_action`]); anything else is refused before a
+/// write. `Ok(None)` as for [`create_run_claimed`]: the claim is not this
+/// submit's any more, and nothing was made.
+pub async fn create_run_for_intent(
+    pool: &Pool,
+    dag: &DagGraph,
+    yaml_spec: &str,
+    triggered_by: &str,
+    trigger: &crate::models::RunTrigger,
+    claim: Option<&super::IdempotencyClaim<'_>>,
+    intent: &crate::action_intent::NewIntent<'_>,
+) -> Result<Option<String>> {
+    if !dag.is_compiled_action() || dag.spec.name != crate::action::PLAN_DAG {
+        bail!(
+            "an intent's plan run is a compiled `{}` run, and '{}' is not",
+            crate::action::PLAN_DAG,
+            dag.spec.name
+        );
+    }
+    let made = create_run_written(
+        pool,
+        pool,
+        dag,
+        yaml_spec,
+        None,
+        None,
+        Some(triggered_by),
+        Some(trigger),
+        claim,
+        None,
+        Some(ForIntent::Plan(intent)),
+    )
+    .await;
+    match made {
+        Ok(run_id) => Ok(Some(run_id)),
+        Err(e) if e.is::<super::IdempotencyClaimLost>() => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// [`create_run`] that also commits a streaming source's cursor **in the same
 /// transaction** — the exactly-once ingestion primitive: the run and the
 /// source position `(source_name, position)` become durable atomically, so a
@@ -520,6 +566,156 @@ async fn create_run_inner(
     claim: Option<&super::IdempotencyClaim<'_>>,
     schedule: Option<&super::ScheduleFire<'_>>,
 ) -> Result<String> {
+    create_run_written(
+        pool,
+        pool,
+        dag,
+        yaml_spec,
+        offset,
+        dead_letter,
+        triggered_by,
+        trigger,
+        claim,
+        schedule,
+        None,
+    )
+    .await
+}
+
+/// The action intent a run is made for ([`create_run_written`]).
+#[derive(Clone, Copy)]
+enum ForIntent<'a> {
+    /// The intent written with its plan run ([`create_run_for_intent`]).
+    Plan(&'a crate::action_intent::NewIntent<'a>),
+    /// The intent executed with its apply run
+    /// ([`create_apply_run_for_intent`]).
+    Apply(&'a crate::action_intent::Execute<'a>),
+    /// The intent `recovering` given its recovery run
+    /// ([`create_recover_run_for_intent`]): its id, and the `audit_log`
+    /// row of the recovery, made from the new run's id, where one is kept.
+    /// And its bound on each statement of the transaction
+    /// ([`intents::bound_statements`]), where one is given.
+    Recover(
+        &'a str,
+        Option<&'a RecoverAudit<'a>>,
+        Option<std::time::Duration>,
+    ),
+}
+
+/// The `audit_log` row of a recovery run made, from the run's id.
+pub type RecoverAudit<'a> = dyn Fn(&str) -> AuditRow + Send + Sync + 'a;
+
+/// The recovery run (`action-recover`) of an intent `recovering`: the intent
+/// is locked as the transaction's first statement and held to being
+/// `recovering` with no recovery run yet; the run is written with the
+/// provenance mark, and the intent's `recover_run_id` and its
+/// `action.recovery_started` event with it, in the one transaction.
+/// `Ok(None)` where the intent is not `recovering`, or has its recovery run
+/// already (another sweeper made it): nothing is made. `dag` must be a
+/// compiled `action-recover` run. `audit`, where given, makes the
+/// `audit_log` row of it from the run's id, written in the transaction;
+/// `bound`, where given, bounds each statement of it.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_recover_run_for_intent<'c>(
+    pool: &Pool,
+    db: impl sqlx::Acquire<'c, Database = sqlx::Postgres>,
+    dag: &DagGraph,
+    yaml_spec: &str,
+    triggered_by: &str,
+    trigger: &crate::models::RunTrigger,
+    intent_id: &str,
+    audit: Option<&RecoverAudit<'_>>,
+    bound: Option<std::time::Duration>,
+) -> Result<Option<String>> {
+    if !dag.is_compiled_action() || dag.spec.name != crate::action::RECOVER_DAG {
+        bail!(
+            "an intent's recovery run is a compiled `{}` run, and '{}' is not",
+            crate::action::RECOVER_DAG,
+            dag.spec.name
+        );
+    }
+    let made = create_run_written(
+        pool,
+        db,
+        dag,
+        yaml_spec,
+        None,
+        None,
+        Some(triggered_by),
+        Some(trigger),
+        None,
+        None,
+        Some(ForIntent::Recover(intent_id, audit, bound)),
+    )
+    .await;
+    match made {
+        Ok(run_id) => Ok(Some(run_id)),
+        Err(e) if e.is::<intents::RecoveryNotDue>() => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The apply run of an executed action intent: the intent is locked as the
+/// transaction's first statement and held to what an execute needs
+/// (`awaiting_execute`, the digest given its plan's, its plan's time not
+/// passed: [`crate::action_intent::ExecuteRefused`] otherwise, and nothing
+/// is made); then the run is admitted under its key (the target lock: a
+/// full key is `MaxActiveRunsReached`), written with the provenance mark,
+/// and the intent moved to `exec.to` with its `apply_run_id`, who executed
+/// it and its `action.executed` event, all in the one transaction. `dag`
+/// must be a compiled `action-apply` run.
+pub async fn create_apply_run_for_intent(
+    pool: &Pool,
+    dag: &DagGraph,
+    yaml_spec: &str,
+    triggered_by: &str,
+    trigger: &crate::models::RunTrigger,
+    exec: &crate::action_intent::Execute<'_>,
+) -> Result<String> {
+    if !dag.is_compiled_action() || dag.spec.name != crate::action::APPLY_DAG {
+        bail!(
+            "an intent's apply run is a compiled `{}` run, and '{}' is not",
+            crate::action::APPLY_DAG,
+            dag.spec.name
+        );
+    }
+    create_run_written(
+        pool,
+        pool,
+        dag,
+        yaml_spec,
+        None,
+        None,
+        Some(triggered_by),
+        Some(trigger),
+        None,
+        None,
+        Some(ForIntent::Apply(exec)),
+    )
+    .await
+}
+
+/// [`create_run_inner`], and where `intent` is given, the action intent the
+/// run is the plan run ([`create_run_for_intent`]) or the apply run
+/// ([`create_apply_run_for_intent`]) of, written in the run's transaction
+/// with the run's provenance mark (`workflow_runs.action_intent_id`).
+#[allow(clippy::too_many_arguments)]
+async fn create_run_written<'c>(
+    pool: &Pool,
+    db: impl sqlx::Acquire<'c, Database = sqlx::Postgres>,
+    dag: &DagGraph,
+    yaml_spec: &str,
+    offset: Option<(&str, &str)>,
+    dead_letter: Option<&str>,
+    triggered_by: Option<&str>,
+    trigger: Option<&crate::models::RunTrigger>,
+    claim: Option<&super::IdempotencyClaim<'_>>,
+    schedule: Option<&super::ScheduleFire<'_>>,
+    intent: Option<ForIntent<'_>>,
+) -> Result<String> {
+    // A name only a compiled action run may bear (its key is the drain
+    // lock's), refused where every run is made, before anything is written.
+    dag.refuse_reserved_name()?;
     // A run that is not trusted is confined (`crate::confine`). What such a
     // run may not use is refused here, where every run is made, before
     // anything of it is written; and its rows are written from a copy of the
@@ -536,6 +732,11 @@ async fn create_run_inner(
     // a gate of the policy's approvers (`crate::protected`), put in here,
     // after the run was held to what it may write.
     let gated;
+    // The one statement of this function not sent through `tx` (`pool`):
+    // the protected environments' policies, read for a run that is not
+    // trusted alone. A recovery run's trigger is the sweeper's manual one,
+    // trusted, so it reads nothing there: every statement of a recovery run's
+    // write goes through its bounded `tx`, on the sweeper's connection.
     let dag = match crate::protected::gated(pool, dag, trigger).await? {
         Some(graph) => {
             gated = graph;
@@ -560,7 +761,27 @@ async fn create_run_inner(
             .map(|secs| (created + chrono::TimeDelta::seconds(secs.min(i64::MAX as u64) as i64)).to_rfc3339())
     });
 
-    let mut tx = pool.begin().await?;
+    // The locks this transaction takes, in this one order, each held to the
+    // commit: the `Idempotency-Key` claim's row (or a dead letter's); for an
+    // execute or a recovery, the intent's row (`FOR UPDATE`) and, for an
+    // execute, its workflow's (`FOR SHARE`); the workflow's admission lock
+    // (`max_active_runs`); then the open-intent caps' advisory locks, the
+    // proposer's (a plan run's) and last the target's (a plan run's, and an
+    // execute's to ask its quarantine). Every action path that takes more
+    // than one keeps this order, the steps it does not take left out: a
+    // proposal (admission, proposer, target), an execute (intent, workflow,
+    // admission, target), a recovery (intent, admission), a gate's answer
+    // (intent, target on an approval, then the gate's task rows), a move of
+    // the sweeper's that quarantines (intent, then target), a clear of a
+    // quarantine (target alone, the intent read unlocked). So none waits on
+    // another that waits on it; a lock added here keeps to it.
+    let mut tx = db.begin().await?;
+    // A recovery run's write is bounded in the database, a statement at a
+    // time; its caller (the sweeper) waits on it as a whole for its
+    // RECOVERY_WAIT.
+    if let Some(ForIntent::Recover(_, _, bound)) = intent {
+        intents::bound_statements(&mut tx, bound).await?;
+    }
 
     // The caller's `Idempotency-Key` claim (`create_run_claimed`), locked as
     // the transaction's first statement and resolved below, once the run's row
@@ -625,6 +846,20 @@ async fn create_run_inner(
         }
     }
 
+    // An execute (`create_apply_run_for_intent`): the intent is locked, as
+    // a claim is, before the admission lock below, and held to what an
+    // execute needs, so that a refusal makes nothing.
+    let executed = match intent {
+        Some(ForIntent::Apply(exec)) => {
+            Some((exec, intents::hold_for_execute(&mut tx, exec).await?))
+        }
+        _ => None,
+    };
+    let recovering = match intent {
+        Some(ForIntent::Recover(id, _, _)) => Some(intents::hold_for_recovery(&mut tx, id).await?),
+        _ => None,
+    };
+
     // Per-workflow concurrency cap (#21): refuse to start a run if this workflow
     // (by name) already has `max_active_runs` runs in flight. The count filters
     // the small set of `running` runs and PK-joins their definitions.
@@ -679,13 +914,16 @@ async fn create_run_inner(
                 runs_in_flight(&mut tx, &dag.spec.name, dag.spec.concurrency_key.as_deref(), None).await?;
             if active >= i64::from(max) {
                 if !when_full.waits() || waiting >= crate::dag::max_waiting_runs() {
-                    return Err(anyhow::Error::new(crate::models::MaxActiveRunsReached {
-                        name: dag.spec.name.clone(),
-                        max,
-                        active,
-                        waiting: if when_full.waits() { waiting } else { 0 },
-                        key: dag.spec.concurrency_key.clone(),
-                    }));
+                    let holders =
+                        runs_holding(&mut tx, &dag.spec.name, dag.spec.concurrency_key.as_deref(), None)
+                            .await?;
+                    // Each argument a named local: `active` and `waiting`
+                    // are both counts, side by side.
+                    let (name, key) = (dag.spec.name.clone(), dag.spec.concurrency_key.clone());
+                    let waiting = if when_full.waits() { waiting } else { 0 };
+                    return Err(anyhow::Error::new(crate::models::MaxActiveRunsReached::new(
+                        name, max, active, waiting, key, holders,
+                    )));
                 }
                 waits = true;
             }
@@ -1030,6 +1268,33 @@ async fn create_run_inner(
         upsert_source_offset(&mut *tx, source_name, position, &now).await?;
     }
 
+    // The intent this run is the plan run of, with it or not at all; or the
+    // intent it is the apply run of, moved. Either way the run carries the
+    // mark that lets its tasks run as an action class's account.
+    match intent {
+        Some(ForIntent::Plan(intent)) => {
+            intents::insert_intent(&mut tx, &run_id, intent, &now).await?;
+            intents::mark_run(&mut tx, &run_id, intent.id).await?;
+        }
+        Some(ForIntent::Apply(_)) => {
+            if let Some((exec, row)) = &executed {
+                intents::hold_execute_to_quarantine(&mut tx, row).await?;
+                intents::write_executed(&mut tx, &run_id, row, exec).await?;
+                intents::mark_run(&mut tx, &run_id, exec.intent_id).await?;
+            }
+        }
+        Some(ForIntent::Recover(_, audit, _)) => {
+            if let Some(row) = &recovering {
+                intents::write_recovery_started(&mut tx, &run_id, row).await?;
+                intents::mark_run(&mut tx, &run_id, &row.id).await?;
+                if let Some(audit) = audit {
+                    intents::insert_audit(&mut tx, Some(&audit(&run_id))).await?;
+                }
+            }
+        }
+        None => {}
+    }
+
     // The key's answer rides it too: the claim locked above now names the run.
     // The row cannot have moved under that lock; the count is checked all the
     // same, since a claim that resolved nothing must not leave a run behind.
@@ -1216,20 +1481,41 @@ pub async fn release_source_partitions(
 /// Its lapsed lease is [`claim_teardowns`]'s to take.
 pub async fn recover_expired_leases(pool: &Pool) -> Result<u64> {
     let now = chrono::Utc::now().to_rfc3339();
-    // RETURNING run_id so we can fire one NOTIFY per distinct affected run —
-    // a single expired-lease sweep may span multiple runs, and the SSE bridge
-    // routes per run_id.
-    let rows = sqlx::query(
-        "UPDATE task_runs
-         SET status = 'ready', claimed_by = NULL, lease_expires_at = NULL
+    // Each lapsed lease is a lost worker; the last one a task may have fails
+    // it instead (R2, [`super::lost_worker_limit`]), so a task that kills its
+    // worker every time is not handed out for ever.
+    let limit = super::lost_worker_limit();
+    let last: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT id, claimed_by, version FROM task_runs
          WHERE status = 'running'
            AND lease_expires_at IS NOT NULL
            AND lease_expires_at < $1
            AND stop_requested_at IS NULL
            AND session_id IS NULL
+           AND lost_workers + 1 >= $2",
+    )
+    .bind(&now)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    let failed = fail_lost_tasks(pool, &last, LostBy::Lease, &now).await?;
+    // RETURNING run_id so we can fire one NOTIFY per distinct affected run —
+    // a single expired-lease sweep may span multiple runs, and the SSE bridge
+    // routes per run_id.
+    let rows = sqlx::query(
+        "UPDATE task_runs
+         SET status = 'ready', claimed_by = NULL, lease_expires_at = NULL,
+             lost_workers = lost_workers + 1
+         WHERE status = 'running'
+           AND lease_expires_at IS NOT NULL
+           AND lease_expires_at < $1
+           AND stop_requested_at IS NULL
+           AND session_id IS NULL
+           AND lost_workers + 1 < $2
          RETURNING run_id",
     )
     .bind(&now)
+    .bind(limit)
     .fetch_all(pool)
     .await?;
 
@@ -1240,7 +1526,88 @@ pub async fn recover_expired_leases(pool: &Pool) -> Result<u64> {
             notify(pool, &run_id).await?;
         }
     }
-    Ok(rows.len() as u64)
+    Ok(rows.len() as u64 + failed)
+}
+
+/// Whose lapse lost a task its worker: its own lease, or its runner's session.
+#[derive(Clone, Copy)]
+enum LostBy {
+    Lease,
+    Session,
+}
+
+/// Fail each `(task, holder, fence)` whose lost worker was its last
+/// ([`super::lost_worker_limit`]), saying so in its output and in its log
+/// where it has one, and queue its end to be counted: no engine marks it.
+/// Each in a transaction of its own, and only while its lease (or its
+/// session's) is still lapsed at `now` and nothing has moved it on: a holder
+/// that came back and renewed in between keeps its task, and a session's task
+/// whose runner's result came in since it was picked is left for that result.
+/// Returns how many it failed.
+async fn fail_lost_tasks(
+    pool: &Pool,
+    tasks: &[(String, String, i64)],
+    by: LostBy,
+    now: &str,
+) -> Result<u64> {
+    let lapsed = match by {
+        LostBy::Lease => "lease_expires_at IS NOT NULL AND lease_expires_at < $3",
+        LostBy::Session => {
+            "EXISTS (SELECT 1 FROM runner_sessions s
+                      WHERE s.id = task_runs.session_id AND s.holder = task_runs.claimed_by
+                        AND s.lease_expires_at < $3)"
+        }
+    };
+    let mut failed = 0u64;
+    for (task_id, holder, fence) in tasks {
+        let mut tx = pool.begin().await?;
+        let lost: Option<i32> = sqlx::query_scalar(&format!(
+            "UPDATE task_runs SET lost_workers = lost_workers + 1
+             WHERE id = $1 AND version = $2 AND status = 'running' AND {lapsed}
+             RETURNING lost_workers"
+        ))
+        .bind(task_id)
+        .bind(fence)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(lost) = lost else { continue };
+        if matches!(by, LostBy::Session) {
+            // A runner's result may have come in since the task was picked:
+            // the route takes a lapsed session's word while its row exists.
+            // The update above holds the task's row, and the result's write
+            // takes a share of it ([`record_runner_result`]), so a result is
+            // either in now, seen by this statement's fresh snapshot, or
+            // waits and then finds the task failed. Asked in the update
+            // itself, the snapshot it waited under could miss it.
+            let has_result: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM runner_results WHERE task_id = $1)",
+            )
+            .bind(task_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if has_result {
+                // Dropped, so rolled back: the loss is not counted either.
+                continue;
+            }
+        }
+        let lost = i64::from(lost);
+        let reason = super::lost_worker_reason(lost);
+        // The log the views prefer gets the reason too, as the engine's own
+        // failures do; it goes with the transaction if the failure does not.
+        note_log_in(&mut *tx, task_id, *fence, &reason).await?;
+        if fail_in(&mut tx, task_id, holder, *fence, Some(reason)).await? {
+            sqlx::query("UPDATE task_runs SET session_id = NULL WHERE id = $1")
+                .bind(task_id)
+                .execute(&mut *tx)
+                .await?;
+            queue_finish(&mut *tx, task_id, false).await?;
+            tx.commit().await?;
+            tracing::warn!(task_id, lost, "task lost its worker too many times: failed");
+            failed += 1;
+        }
+    }
+    Ok(failed)
 }
 
 /// Advance pending tasks whose dependencies are all terminal
@@ -1636,6 +2003,7 @@ async fn claim_ready_filtered(
              SET status = 'running',
                  claimed_by = $1,
                  lease_expires_at = $2,
+                 started_at = $3,
                  attempt = attempt + 1,
                  log = NULL, log_fence = NULL, log_gen = NULL,
                  version = version + 1,
@@ -1653,7 +2021,8 @@ async fn claim_ready_filtered(
              RETURNING id, run_id, name, status,
                        attempt - 1 AS attempt, remaining_deps,
                        input, output, claimed_by, lease_expires_at,
-                       version - 1 AS version, scheduled_at, finished_at, pool",
+                       version - 1 AS version, scheduled_at, finished_at, pool,
+                   external_epoch, attempt_base + attempt - lost_workers AS logical_attempt",
         )
         .bind(worker_id)
         .bind(&lease_exp)
@@ -1712,7 +2081,8 @@ async fn claim_ready_filtered(
     let cand_rows = sqlx::query(
         "SELECT id, run_id, name, status, attempt, remaining_deps,
                 input, output, claimed_by, lease_expires_at, version,
-                scheduled_at, finished_at, pool, external_epoch
+                scheduled_at, finished_at, pool, external_epoch,
+                attempt_base + attempt + 1 - lost_workers AS logical_attempt
          FROM task_runs
          WHERE status = 'ready'
            AND (scheduled_at IS NULL OR scheduled_at <= $1)
@@ -1745,7 +2115,7 @@ async fn claim_ready_filtered(
         }
         let updated = sqlx::query(
             "UPDATE task_runs
-             SET status = 'running', claimed_by = $1, lease_expires_at = $2,
+             SET status = 'running', claimed_by = $1, lease_expires_at = $2, started_at = $5,
                  attempt = attempt + 1, version = version + 1, log = NULL, log_fence = NULL, log_gen = NULL,
                  session_id = NULL
              WHERE id = $3 AND status = 'ready' AND version = $4",
@@ -1754,6 +2124,7 @@ async fn claim_ready_filtered(
         .bind(&lease_exp)
         .bind(&task.id)
         .bind(task.version)
+        .bind(&now)
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -1856,6 +2227,7 @@ pub async fn claim_ready_gang(
          SET status = 'running',
              claimed_by = $1,
              lease_expires_at = $2,
+             started_at = $4,
              attempt = attempt + 1,
              log = NULL, log_fence = NULL, log_gen = NULL,
              version = version + 1,
@@ -1864,11 +2236,13 @@ pub async fn claim_ready_gang(
          RETURNING id, run_id, name, status,
                    attempt - 1 AS attempt, remaining_deps,
                    input, output, claimed_by, lease_expires_at,
-                   version - 1 AS version, scheduled_at, finished_at, pool",
+                   version - 1 AS version, scheduled_at, finished_at, pool,
+                   external_epoch, attempt_base + attempt - lost_workers AS logical_attempt",
     )
     .bind(worker_id)
     .bind(&lease_exp)
     .bind(&gang_id)
+    .bind(&now)
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -2246,6 +2620,15 @@ async fn fail_in(
 /// when a log exists: a task with none already shows `output`, and starting a
 /// log with just the reason would hide the rest of it.
 pub async fn note_task_log(pool: &Pool, task_id: &str, fence: i64, note: &str) -> Result<()> {
+    note_log_in(pool, task_id, fence, note).await
+}
+
+/// [`note_task_log`]'s write, on any executor so it can join a caller's
+/// transaction.
+async fn note_log_in<'e, E>(ex: E, task_id: &str, fence: i64, note: &str) -> Result<()>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
     sqlx::query(
         "UPDATE task_runs SET log = log || $1
          WHERE id = $2 AND version = $3 AND status = 'running' AND log IS NOT NULL",
@@ -2254,7 +2637,7 @@ pub async fn note_task_log(pool: &Pool, task_id: &str, fence: i64, note: &str) -
 ", note.trim_end()))
     .bind(task_id)
     .bind(fence)
-    .execute(pool)
+    .execute(ex)
     .await?;
     Ok(())
 }
@@ -2680,6 +3063,44 @@ pub async fn task_log_row(pool: &Pool, run_id: &str, task_id: &str) -> Result<Op
     .bind(run_id)
     .bind(task_id)
     .fetch_optional(pool)
+    .await?)
+}
+
+/// A task row as the run-wide log view reads it: its id, [`LOG_FENCE`],
+/// [`LOG_GEN`], its `log` as [`crate::models::SQL_LOG_STATE`] says it is
+/// (the row's `log` is [`crate::models::row_log_of`] that and the end
+/// read), the end of the log it shows (`log`, else `output`) cut in the
+/// query ([`crate::models::sql_log_tail`]), its closed segments, and that
+/// log's whole length in characters. One end is read a row, not two.
+/// The row's status and attempt close it: of the same moment as its log.
+pub type TaskLogTailRow = (String, i64, i64, i64, Option<String>, i64, Option<i64>, String, i64);
+
+/// Each task row of a run as the run-wide log view reads it
+/// ([`TaskLogTailRow`]), of the tasks `only` names where it names some (the
+/// others' logs are not read): no more than `max_chars` characters (and the
+/// one before them) of a task's log are sent. Each log is counted once, in a
+/// subquery `OFFSET 0` keeps the planner from pulling up into the outer
+/// query, which would count it again at each mention.
+pub async fn task_log_tail_rows(
+    pool: &Pool,
+    run_id: &str,
+    only: Option<&[String]>,
+    max_chars: usize,
+) -> Result<Vec<TaskLogTailRow>> {
+    let body = "COALESCE(NULLIF(log, ''), output)";
+    Ok(sqlx::query_as(&format!(
+        "SELECT id, fence, gen, log_state, {}, segments, len, status, attempt FROM \
+           (SELECT id, CAST(status AS TEXT) AS status, CAST(attempt AS BIGINT) AS attempt, {LOG_FENCE} AS fence, {LOG_GEN} AS gen, {} AS log_state, {body} AS body, \
+                   CAST(length({body}) AS BIGINT) AS len, {SEGMENTS_COLUMN} AS segments \
+            FROM task_runs \
+            WHERE run_id = $1 AND ($2::text[] IS NULL OR id = ANY($2::text[])) \
+            OFFSET 0) t",
+        crate::models::sql_log_tail("body", "len", max_chars),
+        crate::models::SQL_LOG_STATE,
+    ))
+    .bind(run_id)
+    .bind(only)
+    .fetch_all(pool)
     .await?)
 }
 
@@ -3438,7 +3859,8 @@ pub async fn resolve_expired_approvals(pool: &Pool) -> Result<Vec<(String, bool,
             "approval_timeout_secs ({timeout}s) elapsed; defaulted to {}",
             if approve { "approve" } else { "reject" }
         );
-        if resolve_approval(pool, &run_id, &id, approve, Some("timeout"), Some(&note)).await? {
+        let decider = Some(crate::models::APPROVAL_TIMEOUT_DECIDER);
+        if resolve_approval(pool, &run_id, &id, approve, decider, Some(&note)).await? {
             resolved.push((id, approve, deadline.to_rfc3339()));
         }
     }
@@ -3584,6 +4006,8 @@ pub async fn resolve_subworkflow(
         tx.commit().await?;
         return Ok(false);
     }
+    // A loop's last turn (A2): its step finished, its conversation closed.
+    conversation::end_loop_turn(&mut tx, task_id, child_run_id, true).await?;
     sqlx::query(
         "UPDATE task_runs SET remaining_deps = remaining_deps - 1
          WHERE id IN (
@@ -3629,6 +4053,7 @@ pub async fn requeue_parked_subworkflow(
     output: Option<&str>,
     retry_at: &str,
 ) -> Result<bool> {
+    let mut tx = pool.begin().await?;
     let rows = sqlx::query(
         "UPDATE task_runs
          SET status = 'ready',
@@ -3637,6 +4062,7 @@ pub async fn requeue_parked_subworkflow(
              claimed_by = NULL,
              lease_expires_at = NULL,
              finished_at = NULL,
+             started_at = NULL,
              output = $2,
              version = version + 1
          WHERE id = $3 AND status = 'running' AND sub_run_id = $4",
@@ -3645,9 +4071,14 @@ pub async fn requeue_parked_subworkflow(
     .bind(output)
     .bind(task_id)
     .bind(child_run_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?
     .rows_affected();
+    if rows > 0 {
+        // The turn is over and the loop goes on (A2): its step finished.
+        conversation::end_loop_turn(&mut tx, task_id, child_run_id, false).await?;
+    }
+    tx.commit().await?;
     Ok(rows > 0)
 }
 
@@ -3686,6 +4117,9 @@ pub async fn fail_parked_subworkflow(
         tx.commit().await?;
         return Ok(false);
     }
+    // The loop ran out of turns (A2): its last step finished, its
+    // conversation closed.
+    conversation::end_loop_turn(&mut tx, task_id, child_run_id, true).await?;
     sqlx::query(
         "UPDATE task_runs SET remaining_deps = remaining_deps - 1
          WHERE id IN (
@@ -3979,6 +4413,92 @@ pub async fn reconcile_waits(pool: &Pool) -> Result<super::Pass<(String, String)
         done: resolved,
         full,
     })
+}
+
+/// The agent-deadline sweep's read, for its index (migrations_pg/125,
+/// migrations/095): the longest overdue first, a batch at a time.
+pub(crate) const DUE_AGENT_DEADLINES: &str = "SELECT id, agent_conversation, agent_deadline_at FROM task_runs
+         WHERE status = 'running' AND agent_deadline_at IS NOT NULL AND agent_deadline_at <= $1
+         ORDER BY agent_deadline_at
+         LIMIT $2";
+
+/// Fail every `type: agent` task still parked on its conversation past its
+/// deadline: `walltime-exceeded`, with [`crate::agent::deadline_passed`] as its
+/// output; its dependents are released as any failure's are, its end queued to
+/// be counted ([`queue_finish`]), and its run told. Guarded on the parked
+/// shape it was read in, so an answer that lands first wins, and one that
+/// lands later resolves nothing (`resolve_agent_task`'s guard). Not retried:
+/// the row is failed here, not handed to the retry decision. Returns each
+/// `(task_id, agent_deadline_at)`.
+///
+/// Reads up to [`super::SWEEP_BATCH`] a pass, the longest overdue first, and
+/// says when it read that many.
+pub async fn fail_overdue_agent_tasks(pool: &Pool) -> Result<super::Pass<(String, String)>> {
+    let now = chrono::Utc::now().to_rfc3339();
+    // A parked row has its conversation; one without is not this sweep's.
+    let due: Vec<(String, Option<String>, String)> = sqlx::query_as(DUE_AGENT_DEADLINES)
+        .bind(&now)
+        .bind(super::SWEEP_BATCH)
+        .fetch_all(pool)
+        .await?;
+    let full = due.len() as i64 >= super::SWEEP_BATCH;
+
+    let mut failed = Vec::new();
+    for (task_id, conversation, deadline_at) in due {
+        let Some(conversation) = conversation else { continue };
+        let why = crate::agent::deadline_passed(&conversation);
+        let mut tx = pool.begin().await?;
+        let run: Option<String> = sqlx::query_scalar(
+            "UPDATE task_runs
+             SET status = 'failed', finished_at = $1, output = $2,
+                 agent_conversation = NULL, agent_deadline_at = NULL,
+                 fault_class = $6, fault_detail = $2, fault_confidence = $7
+             WHERE id = $3 AND status = 'running' AND agent_conversation = $4
+               AND agent_deadline_at = $5 AND stop_requested_at IS NULL
+               -- A message to the agent for this task newer than the
+               -- deadline means the deadline is an earlier park's: an engine
+               -- from before deadlines parked the task again and wrote none of
+               -- its own (a rolling upgrade). Such a row is left to wait.
+               AND NOT EXISTS (
+                   SELECT 1 FROM conversation_events e
+                   WHERE e.conversation_id = $4 AND e.reply_to = $3
+                     AND e.kind = 'message' AND e.created_at > $5
+               )
+             RETURNING run_id",
+        )
+        .bind(&now)
+        .bind(&why)
+        .bind(&task_id)
+        .bind(&conversation)
+        .bind(&deadline_at)
+        .bind(crate::fault::FaultClass::WalltimeExceeded.as_str())
+        .bind(crate::fault::Confidence::High.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(run_id) = run else {
+            // Answered, stopped or rerun since it was read.
+            tx.commit().await?;
+            continue;
+        };
+        sqlx::query(
+            "UPDATE task_runs SET remaining_deps = remaining_deps - 1
+             WHERE id IN (
+                 SELECT dependent_id FROM task_dependencies WHERE dependency_id = $1
+             ) AND status = 'pending'",
+        )
+        .bind(&task_id)
+        .execute(&mut *tx)
+        .await?;
+        // Ended outside an engine's own completion: counted by the
+        // `finishes` sweep, once.
+        queue_finish(&mut *tx, &task_id, false).await?;
+        // Its run is told too by the end trigger (migrations_pg/107);
+        // this is folded into that one at commit.
+        notify(&mut *tx, &run_id).await?;
+        tx.commit().await?;
+        failed.push((task_id, deadline_at));
+    }
+    Ok(super::Pass { done: failed, full })
 }
 
 /// Park a claimed `type: wait` HTTP sensor (#27 follow-on): keep it `running` but
@@ -4964,7 +5484,8 @@ pub async fn retry_task(
     let claimed: Option<(i64,)> = sqlx::query_as(
         // Mirrors the SQLite backend: the fault columns describe why this row
         // is *currently* failed, and a row about to run again is not failed.
-        // See there for why leaving them costs the roll-up its meaning.
+        // See there for why leaving them costs the roll-up its meaning, and
+        // for why its lost workers are set back.
         "UPDATE task_runs
          SET status = 'ready',
              scheduled_at = $1,
@@ -4973,7 +5494,8 @@ pub async fn retry_task(
              output = $2,
              fault_class = NULL,
              fault_detail = NULL,
-             fault_confidence = NULL
+             fault_confidence = NULL,
+             lost_workers = 0
          WHERE id = $3 AND claimed_by = $4 AND version = $5 AND stop_requested_at IS NULL
          RETURNING attempt_base + attempt",
     )
@@ -5203,6 +5725,40 @@ pub async fn requeue_quota_wait(
         waited_secs: (now - since).num_seconds().max(0),
         retry_in_secs: (retry_at - now).num_seconds().max(0),
     })
+}
+
+/// Hand a task this worker claimed (`fence`) back to its queue before
+/// anything of it was started, claimable again at `retry_at`, with the
+/// attempt its claim counted given back: what the dispatch does where a
+/// check it must make could not be made (the datastore's error), which says
+/// nothing of the task. No attempt is recorded and none spent, so a blip
+/// does not wear down a task's `max_attempts`. Fenced like
+/// [`requeue_quota_wait`]; `false` where the claim is no longer this one's.
+pub async fn hand_back_unstarted(
+    pool: &Pool,
+    task_id: &str,
+    worker_id: &str,
+    fence: i64,
+    retry_at: &str,
+) -> Result<bool> {
+    let rows = sqlx::query(
+        "UPDATE task_runs
+         SET status = 'ready',
+             scheduled_at = $1,
+             claimed_by = NULL,
+             lease_expires_at = NULL,
+             attempt = GREATEST(attempt - 1, 0)
+         WHERE id = $2 AND claimed_by = $3 AND version = $4 AND status = 'running'
+           AND stop_requested_at IS NULL",
+    )
+    .bind(retry_at)
+    .bind(task_id)
+    .bind(worker_id)
+    .bind(fence)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(rows == 1)
 }
 
 /// Tasks waiting on quota right now, and when the longest-waiting one was first
@@ -5486,7 +6042,8 @@ pub async fn reclass_ready_tasks_near_deadline(
 //   row is reset;
 // - **asks the concurrency key** ([`lock_run_cap`], [`refuse_if_full`]) when
 //   it sets a run that had ended running again, as `create_run` asks it for a
-//   new run;
+//   new run, and the installation's cap where it has one
+//   ([`refuse_if_installation_full`]);
 // - **writes one outbox event** ([`insert_run_again`]), so that what listens
 //   for a run's end also hears that it is running again.
 
@@ -5727,13 +6284,33 @@ async fn refuse_if_full(
 ) -> Result<()> {
     let (active, _) = runs_in_flight(tx, &cap.name, cap.key.as_deref(), Some(run_id)).await?;
     if active >= i64::from(cap.max) {
-        return Err(anyhow::Error::new(crate::models::MaxActiveRunsReached {
-            name: cap.name.clone(),
-            max: cap.max,
-            active,
-            waiting: 0,
-            key: cap.key.clone(),
-        }));
+        let holders = runs_holding(tx, &cap.name, cap.key.as_deref(), Some(run_id)).await?;
+        // A run set running again never waits: none of `active` is waiting.
+        let (name, max, key, waiting) = (cap.name.clone(), cap.max, cap.key.clone(), 0);
+        return Err(anyhow::Error::new(crate::models::MaxActiveRunsReached::new(
+            name, max, active, waiting, key, holders,
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse to set a run running again while the installation's cap on runs
+/// running at once is full without it:
+/// [`InstallationFull`](crate::models::InstallationFull), as
+/// [`refuse_if_full`] refuses at a full key and for the same reasons. A run
+/// set running again does not wait, and goes ahead of no run that waits: the
+/// runs that wait take room here as they do from a submit. Called once the
+/// run reads `running` in this transaction, so it is one of those counted;
+/// the installation's lock is taken after the key's, as a submit takes them.
+#[cfg(feature = "ops")]
+async fn refuse_if_installation_full(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<()> {
+    if let Some((max, taken)) = installation_load(tx, Behind::Waiting).await? {
+        if taken > max {
+            return Err(anyhow::Error::new(crate::models::InstallationFull {
+                max,
+                active: taken - 1,
+            }));
+        }
     }
     Ok(())
 }
@@ -5793,6 +6370,35 @@ async fn runs_in_flight(
     .bind(key)
     .bind(except)
     .fetch_one(&mut **tx)
+    .await?)
+}
+
+/// The oldest of the runs [`runs_in_flight`] counts that are admitted (a run
+/// still waiting its turn holds nothing to answer) (at most
+/// [`crate::models::MAX_HOLDERS_NAMED`]), for a refusal to name. Read only
+/// on the way to a refusal.
+async fn runs_holding(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    name: &str,
+    key: Option<&str>,
+    except: Option<&str>,
+) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT wr.id
+         FROM workflow_runs wr
+         JOIN workflow_definitions d ON d.id = wr.definition_id
+         WHERE wr.status = 'running' AND d.name = $1
+           AND wr.concurrency_key IS NOT DISTINCT FROM $2
+           AND wr.id IS DISTINCT FROM $3
+           AND NOT (wr.queued_at IS NOT NULL AND wr.admitted_at IS NULL)
+         ORDER BY wr.created_at, wr.id
+         LIMIT $4",
+    )
+    .bind(name)
+    .bind(key)
+    .bind(except)
+    .bind(crate::models::MAX_HOLDERS_NAMED)
+    .fetch_all(&mut **tx)
     .await?)
 }
 
@@ -5951,6 +6557,7 @@ pub async fn retry_task_from_ui_by(pool: &Pool, task_id: &str, who: Option<&str>
              lease_expires_at = NULL,
              scheduled_at = $3,
              finished_at = NULL,
+             started_at = NULL,
              output = NULL,
              log = NULL, log_fence = NULL, log_gen = NULL,
              -- As a worker's own retry clears them: the verdict says why the
@@ -5961,10 +6568,12 @@ pub async fn retry_task_from_ui_by(pool: &Pool, task_id: &str, who: Option<&str>
              -- A rejected gate's decision is kept as an attempt of its
              -- (`DECIDED_GATE`), and the gate asks again from nothing; what
              -- parked a row last time goes as a rerun's reset has it go.
+             lost_workers = 0,
              attempt_base = attempt_base
                  + CASE WHEN attempt = 0 AND is_approval = 1 AND status IN ('succeeded', 'failed')
                         THEN 1 ELSE 0 END,
              sub_run_id = NULL, wake_at = NULL, wait_url = NULL, agent_conversation = NULL,
+             agent_deadline_at = NULL,
              wait_dataset = NULL, wait_dataset_cursor = NULL,
              decided_by = NULL, decision_comment = NULL, cache_hit = FALSE,
              reset_by = $2,
@@ -5996,6 +6605,7 @@ pub async fn retry_task_from_ui_by(pool: &Pool, task_id: &str, who: Option<&str>
         if let Some(cap) = &cap {
             refuse_if_full(&mut tx, &run_id, cap).await?;
         }
+        refuse_if_installation_full(&mut tx).await?;
         rearm_deadlines(&mut tx, &run_id).await?;
     }
 
@@ -6079,6 +6689,7 @@ pub async fn rerun_from_failed_in(
     if let Some(cap) = &cap {
         refuse_if_full(tx, run_id, cap).await?;
     }
+    refuse_if_installation_full(tx).await?;
     rearm_deadlines(tx, run_id).await?;
     keep_replaced(tx, Reset::BrokenCone { run_id }, by.reason(), &now).await?;
 
@@ -6093,6 +6704,7 @@ pub async fn rerun_from_failed_in(
              -- is what its kept attempts are numbered by, and the round starts
              -- again from none: the task has its `max_attempts` once more. A
              -- rejected gate's decision counts as one (`DECIDED_GATE`).
+             lost_workers = 0,
              attempt_base = attempt_base
                  + CASE WHEN attempt = 0 AND is_approval = 1 AND status IN ('succeeded', 'failed')
                         THEN 1 ELSE attempt END,
@@ -6102,6 +6714,7 @@ pub async fn rerun_from_failed_in(
              output = NULL,
              log = NULL, log_fence = NULL, log_gen = NULL,
              finished_at = NULL,
+             started_at = NULL,
              -- The fault verdict describes why this row is *currently* failed.
              -- A row being reset to run again is not failed, so the previous
              -- attempt's attribution goes with the rest of its result. Missed
@@ -6124,6 +6737,7 @@ pub async fn rerun_from_failed_in(
              -- What parked the row last time, and who decided it, as a whole
              -- rerun's reset has them go (see the clear's).
              sub_run_id = NULL, wake_at = NULL, wait_url = NULL, agent_conversation = NULL,
+             agent_deadline_at = NULL,
              wait_dataset = NULL, wait_dataset_cursor = NULL,
              decided_by = NULL, decision_comment = NULL, cache_hit = FALSE,
              reset_by = $3,
@@ -6217,6 +6831,7 @@ pub async fn rerun_all_in(
     if let Some(cap) = &cap {
         refuse_if_full(tx, run_id, cap).await?;
     }
+    refuse_if_installation_full(tx).await?;
     refuse_if_teardown_owed(tx, run_id).await?;
     rearm_deadlines(tx, run_id).await?;
     keep_replaced(tx, Reset::Whole { run_id }, by.reason(), &now).await?;
@@ -6245,18 +6860,20 @@ pub async fn rerun_all_in(
     let reset = sqlx::query(
         "UPDATE task_runs
          SET status = 'pending',
+             lost_workers = 0,
              attempt_base = attempt_base
                  + CASE WHEN attempt = 0 AND is_approval = 1 AND status IN ('succeeded', 'failed')
                         THEN 1 ELSE attempt END,
              attempt = 0,
              claimed_by = NULL, lease_expires_at = NULL,
-             output = NULL, log = NULL, log_fence = NULL, log_gen = NULL, finished_at = NULL, scheduled_at = $1, version = version + 1,
+             output = NULL, log = NULL, log_fence = NULL, log_gen = NULL, finished_at = NULL, started_at = NULL, scheduled_at = $1, version = version + 1,
              checkpoint_uri = NULL, checkpoint_marker = NULL,
              external_kind = NULL, external_handle = NULL, external_endpoint = NULL,
              external_deadline_at = NULL, next_poll_at = NULL,
              external_epoch = external_epoch + 1,
              fault_class = NULL, fault_detail = NULL, fault_confidence = NULL,
              sub_run_id = NULL, wake_at = NULL, wait_url = NULL, agent_conversation = NULL,
+             agent_deadline_at = NULL,
              wait_dataset = NULL, wait_dataset_cursor = NULL,
              decided_by = NULL, decision_comment = NULL, cache_hit = FALSE,
              reset_by = $3
@@ -6371,12 +6988,13 @@ pub async fn clear_task_with_downstream_by(
          UPDATE task_runs
          SET status = 'pending',
              -- A decided gate's decision counts as an attempt (`DECIDED_GATE`).
+             lost_workers = 0,
              attempt_base = attempt_base
                  + CASE WHEN attempt = 0 AND is_approval = 1 AND status IN ('succeeded', 'failed')
                         THEN 1 ELSE attempt END,
              attempt = 0,
              claimed_by = NULL, lease_expires_at = NULL,
-             output = NULL, log = NULL, log_fence = NULL, log_gen = NULL, finished_at = NULL, scheduled_at = $3, version = version + 1,
+             output = NULL, log = NULL, log_fence = NULL, log_gen = NULL, finished_at = NULL, started_at = NULL, scheduled_at = $3, version = version + 1,
              checkpoint_uri = NULL, checkpoint_marker = NULL,
              -- …and for the same reason a cleared deferred row drops its remote
              -- handle and takes a fresh epoch: the next submit must start a new
@@ -6393,6 +7011,7 @@ pub async fn clear_task_with_downstream_by(
              -- a sweep could resolve the row from its last child run or its
              -- last deadline between its claim and its park.
              sub_run_id = NULL, wake_at = NULL, wait_url = NULL, agent_conversation = NULL,
+             agent_deadline_at = NULL,
              wait_dataset = NULL, wait_dataset_cursor = NULL,
              decided_by = NULL, decision_comment = NULL, cache_hit = FALSE,
              reset_by = $4
@@ -6440,6 +7059,7 @@ pub async fn clear_task_with_downstream_by(
         if let Some(cap) = &cap {
             refuse_if_full(&mut tx, run_id, cap).await?;
         }
+        refuse_if_installation_full(&mut tx).await?;
         rearm_deadlines(&mut tx, run_id).await?;
     }
 
@@ -8332,6 +8952,8 @@ fn row_to_task(row: &sqlx::postgres::PgRow) -> Result<TaskRun> {
         version: row.try_get("version")?,
         scheduled_at: row.try_get("scheduled_at")?,
         finished_at: row.try_get("finished_at")?,
+        // Tolerant, as `pool` below: only a projection that selects it has it.
+        started_at: row.try_get("started_at").ok().flatten(),
         // Tolerant: a projection that does not select `pool` still maps (→ None).
         pool: row.try_get("pool").ok().flatten(),
         // Dispatch priority + memo-resolution flag, same tolerance as `pool`.
@@ -8342,11 +8964,14 @@ fn row_to_task(row: &sqlx::postgres::PgRow) -> Result<TaskRun> {
         // deferred actually has, so the default is the truth rather than a
         // placeholder.
         external_epoch: row.try_get("external_epoch").unwrap_or(0),
+        // Same tolerance: only a claim's projection selects it (R6).
+        logical_attempt: row.try_get("logical_attempt").unwrap_or(0),
         // Park reasons, same tolerance: only the run-detail read selects them.
         wake_at: row.try_get("wake_at").ok().flatten(),
         wait_url: row.try_get("wait_url").ok().flatten(),
         wait_dataset: row.try_get("wait_dataset").ok().flatten(),
         sub_run_id: row.try_get("sub_run_id").ok().flatten(),
+        loop_conversation: row.try_get("loop_conversation").ok().flatten(),
         // Fault attribution (040/050), same tolerance: the claim path's lean
         // projection does not select these.
         fault_class: row.try_get("fault_class").ok().flatten(),
@@ -8554,28 +9179,69 @@ pub async fn task_log(pool: &Pool, run_id: &str, task_id: &str) -> Result<Option
     Ok(row.map(|(log,)| log.unwrap_or_default()))
 }
 
-/// Each task's log for the log views: stdout and stderr as streamed
-/// (`task_runs.log`), else its `output` for rows with no streamed log.
+/// One task's log for the log views, as [`task_log`] reads it, from the
+/// character `offset` on, cut in the query (`substr`, characters on both
+/// datastores), with the whole log's length in characters: the database
+/// sends nothing of the log before `offset`. `None` when no such task is in
+/// the run.
 #[cfg(feature = "ops")]
-pub async fn task_logs(pool: &Pool, run_id: &str) -> Result<std::collections::HashMap<String, String>> {
-    let rows: Vec<(String, Option<String>)> =
-        sqlx::query_as("SELECT id, COALESCE(NULLIF(log, ''), output) FROM task_runs WHERE run_id = $1")
-            .bind(run_id)
-            .fetch_all(pool)
-            .await?;
-    Ok(rows.into_iter().map(|(id, log)| (id, log.unwrap_or_default())).collect())
+pub async fn task_log_from(
+    pool: &Pool,
+    run_id: &str,
+    task_id: &str,
+    offset: usize,
+) -> Result<Option<(String, usize)>> {
+    let from = i64::try_from(offset).unwrap_or(i64::MAX).min(i64::from(i32::MAX) / 2) + 1;
+    let row: Option<(Option<String>, Option<i64>)> = sqlx::query_as(
+        "SELECT substr(COALESCE(NULLIF(log, ''), output), CAST($3 AS INTEGER)), \
+                CAST(length(COALESCE(NULLIF(log, ''), output)) AS BIGINT) \
+         FROM task_runs WHERE run_id = $1 AND id = $2",
+    )
+    .bind(run_id)
+    .bind(task_id)
+    .bind(from)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(text, size)| {
+        let size = size.and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+        (text.unwrap_or_default(), size)
+    }))
 }
 
-/// All task rows of a run, ordered by name. Backs `GET /runs/:id`, and the
-/// engine's fetch ahead of a run's images, in every build.
-pub async fn list_tasks(pool: &Pool, run_id: &str) -> Result<Vec<TaskRun>> {
-    let rows = sqlx::query(
-        // The quota columns are never cleared, so they are projected through
-        // the waiting rule: set while the row waits, NULL / 0 on any other.
+/// Each task's log for the run-wide log view, by task id: stdout and stderr
+/// as streamed (`task_runs.log`), else its `output` for rows with no streamed
+/// log, read whole where it is at most `max_chars` characters and else its
+/// end, cut in the query ([`task_log_tail_rows`]), so the database sends no
+/// more than that of it. Of the tasks `only` names where it names some: the
+/// others' logs are not read, and are not in the map.
+#[cfg(feature = "ops")]
+pub async fn task_log_tails(
+    pool: &Pool,
+    run_id: &str,
+    only: Option<&[String]>,
+    max_chars: usize,
+) -> Result<std::collections::HashMap<String, crate::models::TaskLogEnd>> {
+    let rows = task_log_tail_rows(pool, run_id, only, max_chars).await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, _, _, _, text, _, size, status, attempt)| {
+            let size = size.and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+            let text = text.unwrap_or_default();
+            let log = crate::models::LogTail::from_end(text, size > max_chars, Some(size));
+            (id, crate::models::TaskLogEnd { status, attempt, log })
+        })
+        .collect())
+}
+
+/// [`list_tasks`]' statement, with `io` for its `input` and `output`.
+fn list_tasks_sql(io: &str) -> String {
+    // The quota columns are never cleared, so they are projected through
+    // the waiting rule: set while the row waits, NULL / 0 on any other.
+    format!(
         "SELECT id, run_id, name, status, attempt, remaining_deps,
-                input, output, claimed_by, lease_expires_at, version,
-                scheduled_at, finished_at, pool, priority, cache_hit,
-                wake_at, wait_url, wait_dataset, sub_run_id,
+                {io}, claimed_by, lease_expires_at, version,
+                scheduled_at, started_at, finished_at, pool, priority, cache_hit,
+                wake_at, wait_url, wait_dataset, sub_run_id, loop_conversation,
                 decided_by, decision_comment, stop_requested_at,
                 CASE WHEN status = 'ready' AND quota_wait_version = version
                      THEN quota_wait_since END AS quota_wait_since,
@@ -8583,8 +9249,27 @@ pub async fn list_tasks(pool: &Pool, run_id: &str) -> Result<Vec<TaskRun>> {
                      THEN quota_wait_detail END AS quota_wait_detail,
                 CASE WHEN status = 'ready' AND quota_wait_version = version
                      THEN quota_waits ELSE 0 END AS quota_waits
-         FROM task_runs WHERE run_id = $1 ORDER BY name",
+         FROM task_runs WHERE run_id = $1 ORDER BY name"
     )
+}
+
+/// A run's task rows as [`list_tasks`] reads them, without their `input`
+/// and `output` (both `None`): what a view that lists the tasks needs, and
+/// no task's output read to give it.
+#[cfg(feature = "ops")]
+pub async fn list_task_heads(pool: &Pool, run_id: &str) -> Result<Vec<TaskRun>> {
+    let sql = list_tasks_sql("NULL::text AS input, NULL::text AS output");
+    let rows = sqlx::query(&sql)
+    .bind(run_id)
+    .fetch_all(pool)
+    .await?;
+    rows.iter().map(row_to_task).collect()
+}
+
+/// All task rows of a run, ordered by name. Backs `GET /runs/:id`, and the
+/// engine's fetch ahead of a run's images, in every build.
+pub async fn list_tasks(pool: &Pool, run_id: &str) -> Result<Vec<TaskRun>> {
+    let rows = sqlx::query(&list_tasks_sql("input, output"))
     .bind(run_id)
     .fetch_all(pool)
     .await?;
@@ -8617,34 +9302,63 @@ pub async fn list_tasks(pool: &Pool, run_id: &str) -> Result<Vec<TaskRun>> {
 /// Not behind `ops`: the engine cancels through it in every build, when a
 /// sub-workflow trigger could not park on the child run it had just made.
 pub async fn cancel_run(pool: &Pool, run_id: &str) -> Result<Option<crate::models::Cancelled>> {
+    Ok(cancel_run_audited(pool, run_id, None, None)
+        .await?
+        .map(|(did, _)| did))
+}
+
+/// [`cancel_run`], every statement bounded to `bound`
+/// ([`intents::bound_statements`]) where one is given, and whether this
+/// call is the one that asked the run to
+/// stop (its `stop_requested_at` was not set before it), read in the same
+/// statement that sets it. The `audit_log` row of the cancel, where one is
+/// given, is written in the transaction only by that call: a run already
+/// stopping is answered as cancelled (it is), but audited once.
+pub async fn cancel_run_audited<'c>(
+    db: impl sqlx::Acquire<'c, Database = sqlx::Postgres>,
+    run_id: &str,
+    audit: Option<&AuditRow>,
+    bound: Option<std::time::Duration>,
+) -> Result<Option<(crate::models::Cancelled, bool)>> {
     let now = chrono::Utc::now().to_rfc3339();
-    let mut tx = pool.begin().await?;
+    let mut tx = db.begin().await?;
+    intents::bound_statements(&mut tx, bound).await?;
 
     // The run row first, here and in every statement that ends a stopping
     // task: two of those must not each see the other's task as still stopping.
-    let asked = sqlx::query(
-        "UPDATE workflow_runs
-         SET stopping_as = COALESCE(stopping_as, 'cancelled'),
-             stop_requested_at = COALESCE(stop_requested_at, $1),
-             start_pending_at = NULL
-         WHERE id = $2 AND status = 'running'",
+    // Its stop request as it was before (the row locked by the read), so
+    // the one call that asks is told so.
+    let first: Option<bool> = sqlx::query_scalar(
+        "WITH prior AS (
+             SELECT id, stop_requested_at IS NULL AS first FROM workflow_runs
+              WHERE id = $2 AND status = 'running' FOR UPDATE
+         )
+         UPDATE workflow_runs w
+            SET stopping_as = COALESCE(w.stopping_as, 'cancelled'),
+                stop_requested_at = COALESCE(w.stop_requested_at, $1),
+                start_pending_at = NULL
+           FROM prior
+          WHERE w.id = prior.id
+         RETURNING prior.first",
     )
     .bind(&now)
     .bind(run_id)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
+    .fetch_optional(&mut *tx)
+    .await?;
 
-    if asked == 0 {
+    let Some(first) = first else {
         tx.commit().await?;
         return Ok(None);
-    }
+    };
 
     let did = stop_run_tasks(&mut tx, run_id, &now).await?;
     finish_stopped_run(&mut tx, run_id, &now).await?;
     notify(&mut *tx, run_id).await?;
+    if first {
+        intents::insert_audit(&mut tx, audit).await?;
+    }
     tx.commit().await?;
-    Ok(Some(did))
+    Ok(Some((did, first)))
 }
 
 /// Enforce run-level deadlines (spec `run_timeout_secs`): every `running` run
@@ -8712,7 +9426,9 @@ pub async fn cancel_overdue_runs(pool: &Pool) -> Result<Vec<(String, String)>> {
 /// wait, which is empty when none does.
 pub async fn admit_waiting_runs(pool: &Pool) -> Result<Vec<String>> {
     // The keys whose runs have waited longest first: under an installation's
-    // cap, the runs that came first across the installation are let in first.
+    // cap, the key whose first run came first is let in first, and each key
+    // its own runs in the order they came (oldest key first, not oldest run
+    // across keys: a key's later run may go before another key's earlier one).
     let keys: Vec<(String, Option<String>)> = sqlx::query_as(
         "SELECT d.name, wr.concurrency_key
          FROM workflow_runs wr
@@ -8794,6 +9510,10 @@ pub async fn admit_waiting_runs(pool: &Pool) -> Result<Vec<String>> {
             admitted.push(run_id.clone());
         }
         tx.commit().await?;
+        // The installation full: no key behind this one has room either.
+        if room.is_some_and(|room| room <= 0) {
+            break;
+        }
     }
     Ok(admitted)
 }
@@ -8810,15 +9530,26 @@ enum Behind {
     Waiting,
 }
 
-/// The room the installation's cap on runs running at once leaves (the
-/// `run_admission_cap` row), taken under a lock every admission against it
-/// waits on: its number less the runs `behind` counts. `None` where the
-/// installation has no cap, as it has none but in a build that sets one.
-#[cfg(feature = "enterprise")]
+/// The room the installation's cap on runs running at once leaves: its
+/// number less the runs `behind` counts ([`installation_load`]).
 async fn installation_room(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     behind: Behind,
 ) -> Result<Option<i64>> {
+    Ok(installation_load(tx, behind)
+        .await?
+        .map(|(cap, taken)| cap - taken))
+}
+
+/// The installation's cap on runs running at once (the `run_admission_cap`
+/// row) and the runs `behind` counts against it, taken under a lock every
+/// admission against it waits on. `None` where the installation has no cap,
+/// as it has none but in a build that sets one.
+#[cfg(feature = "enterprise")]
+async fn installation_load(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    behind: Behind,
+) -> Result<Option<(i64, i64)>> {
     let cap: Option<i64> =
         sqlx::query_scalar("SELECT max_active_runs FROM run_admission_cap WHERE id = 1")
             .fetch_optional(&mut **tx)
@@ -8845,14 +9576,14 @@ async fn installation_room(
     })
     .fetch_one(&mut **tx)
     .await?;
-    Ok(Some(cap - taken))
+    Ok(Some((cap, taken)))
 }
 
 #[cfg(not(feature = "enterprise"))]
-async fn installation_room(
+async fn installation_load(
     _tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     _behind: Behind,
-) -> Result<Option<i64>> {
+) -> Result<Option<(i64, i64)>> {
     Ok(None)
 }
 
@@ -9017,34 +9748,62 @@ async fn stop_own_tasks(
     run_id: &str,
     now: &str,
 ) -> Result<(crate::models::Cancelled, Vec<String>)> {
-    let children = parked_children(tx, run_id).await?;
+    // The run's live tasks' rows, taken before any is read or classified,
+    // in one order: a trigger parking ([`conversation::park_loop_turn`],
+    // [`park_subworkflow`]) holds its row as it does, so it is wholly before
+    // the stop (parked, its child and loop among those read below) or after
+    // it (finding its task cancelled or asked to stop). Without this, the
+    // cancel below passes over a claimed trigger without its lock, the park
+    // commits, and the ask to stop then passes over it as no longer claimed.
+    sqlx::query(
+        "SELECT id FROM task_runs
+         WHERE run_id = $1 AND status IN ('pending', 'ready', 'awaiting_approval', 'running')
+         ORDER BY id
+         FOR UPDATE",
+    )
+    .bind(run_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut children = parked_children(tx, run_id).await?;
     let lease = stop_lease();
-    let cancelled = sqlx::query(
+    let cancelled: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
         "UPDATE task_runs
          SET status = 'cancelled', finished_at = $1, claimed_by = NULL, lease_expires_at = NULL
          WHERE run_id = $2
            AND (status IN ('pending', 'ready', 'awaiting_approval')
-                OR (status = 'running' AND claimed_by IS NULL))",
+                OR (status = 'running' AND claimed_by IS NULL))
+         RETURNING loop_conversation, sub_run_id",
     )
     .bind(now)
     .bind(run_id)
-    .execute(&mut **tx)
-    .await?
-    .rows_affected();
-    let stopping = sqlx::query(
+    .fetch_all(&mut **tx)
+    .await?;
+    let stopping: Vec<Option<String>> = sqlx::query_scalar(
         "UPDATE task_runs
          SET lease_expires_at = CASE WHEN stop_requested_at IS NULL THEN $3
                                      ELSE lease_expires_at END,
              stop_requested_at = COALESCE(stop_requested_at, $1)
-         WHERE run_id = $2 AND status = 'running' AND claimed_by IS NOT NULL",
+         WHERE run_id = $2 AND status = 'running' AND claimed_by IS NOT NULL
+         RETURNING loop_conversation",
     )
     .bind(now)
     .bind(run_id)
     .bind(&lease)
-    .execute(&mut **tx)
-    .await?
-    .rows_affected();
-    Ok((crate::models::Cancelled { cancelled, stopping }, children))
+    .fetch_all(&mut **tx)
+    .await?;
+    let counts = crate::models::Cancelled { cancelled: cancelled.len() as u64, stopping: stopping.len() as u64 };
+    // The loops of the tasks it stopped (A2), as the rows it took returned
+    // them: a turn that parked while the stop waited on its task is among them.
+    // And their children: a trigger that parked while the stop waited on its
+    // row was not parked as the stop read them. A stale child (a loop's
+    // turn before this one, a rerun's) has ended, and stopping it is nothing.
+    let (loops, parked): (Vec<_>, Vec<_>) = cancelled.into_iter().unzip();
+    children.extend(parked.into_iter().flatten());
+    children.sort();
+    children.dedup();
+    let loops = loops.into_iter().chain(stopping).flatten().collect();
+    conversation::stop_loops(tx, loops, now).await?;
+    Ok((counts, children))
 }
 
 /// When the lease given to a task that is asked to stop runs out: a whole
@@ -9580,16 +10339,23 @@ fn row_to_json(row: &sqlx::postgres::PgRow) -> serde_json::Value {
 /// [`archivable_runs`]' batch: the oldest runs past the cutoff, by the
 /// predicate migrations_pg/108's index is made on, in its order. A run that
 /// owes a teardown is not one, as [`purge`] would keep it: archived again
-/// each sweep, it would never leave.
+/// each sweep, it would never leave; nor is a run an open action intent
+/// holds ([`not_held_by_intent`]).
 #[cfg(feature = "ops")]
-pub(crate) const ARCHIVABLE_RUNS: &str = "SELECT wr.id FROM workflow_runs wr
+pub(crate) fn archivable_runs_sql() -> String {
+    format!(
+        "SELECT wr.id FROM workflow_runs wr
          WHERE wr.status IN ('succeeded','failed','cancelled')
            AND wr.finished_at IS NOT NULL AND wr.finished_at < $1
            AND NOT EXISTS (
              SELECT 1 FROM task_runs owing
              WHERE owing.run_id = wr.id AND owing.external_handle IS NOT NULL
            )
-         ORDER BY wr.finished_at LIMIT $2";
+           AND {}
+         ORDER BY wr.finished_at LIMIT $2",
+        not_held_by_intent()
+    )
+}
 
 /// Terminal runs finished before `cutoff`, each as a self-contained archive
 /// document (`dagron.run-archive.v1`): the run row (+ its definition's
@@ -9603,7 +10369,7 @@ pub async fn archivable_runs(
     cutoff: &str,
     limit: i64,
 ) -> Result<Vec<(String, serde_json::Value)>> {
-    let ids: Vec<String> = sqlx::query_scalar(ARCHIVABLE_RUNS)
+    let ids: Vec<String> = sqlx::query_scalar(&archivable_runs_sql())
         .bind(cutoff)
         .bind(limit)
         .fetch_all(pool)
@@ -9741,6 +10507,21 @@ pub async fn purge_runs_by_id(pool: &Pool, run_ids: &[String]) -> Result<super::
     purge(pool, super::Doomed::Ids(run_ids)).await
 }
 
+/// Whether `run_id` is the plan or apply run of an action intent not final
+/// yet ([`not_held_by_intent`]): what keeps the run from [`purge`] (and
+/// from any delete: migration 131's trigger) until the intent ends.
+#[cfg(feature = "ops")]
+pub async fn run_held_by_intent(pool: &Pool, run_id: &str) -> Result<bool> {
+    let free: bool = sqlx::query_scalar(&format!(
+        "SELECT {} FROM (SELECT $1::text AS id) wr",
+        not_held_by_intent()
+    ))
+    .bind(run_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(!free)
+}
+
 /// Whether a task of `run_id` still owes a remote teardown: what keeps the
 /// run from [`purge`] until the teardown settles. A run that has finished
 /// takes on no new debt, so the answer can only go from yes to no.
@@ -9770,7 +10551,84 @@ pub async fn gc_old_runs(pool: &Pool, cutoff: &str) -> Result<super::Purged> {
 /// through here, so the rule for what may be deleted is written once.
 #[cfg(feature = "ops")]
 async fn purge(pool: &Pool, doomed: super::Doomed<'_>) -> Result<super::Purged> {
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match purge_once(pool, doomed).await {
+            // A row one of its deletes reads changed beside it: nothing of
+            // it was written (its transaction rolled back). Tried again,
+            // after a short pause, up to PURGE_TRIES times; then a
+            // [`PurgeConflict`], never "nothing to purge": an archive must
+            // not take its batch as done.
+            Err(e) if serialization_failure(&e) => {
+                if !purge_again(tries) {
+                    tracing::warn!(error = %e, tries, "a purge met changes beside it each time: nothing was purged");
+                    return Err(anyhow::Error::new(PurgeConflict { tries }));
+                }
+                tokio::time::sleep(purge_pause(tries, jitter_ms())).await;
+            }
+            purged => return purged,
+        }
+    }
+}
+
+/// How many times [`purge`] tries a purge that meets a change beside it
+/// (SQLSTATE `40001`) before it says so.
+#[cfg(feature = "ops")]
+pub const PURGE_TRIES: u32 = 3;
+
+/// A purge met a change beside it [`PURGE_TRIES`] times running: nothing
+/// was purged. Not "nothing to purge": a caller that archived the runs
+/// first keeps them as not yet purged, and tries again later.
+#[cfg(feature = "ops")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PurgeConflict {
+    pub tries: u32,
+}
+
+#[cfg(feature = "ops")]
+impl std::fmt::Display for PurgeConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the purge met changes beside it {} times running: nothing was purged, try again \
+             later",
+            self.tries
+        )
+    }
+}
+
+#[cfg(feature = "ops")]
+impl std::error::Error for PurgeConflict {}
+
+/// Whether a purge that met a change beside it on its `tries`th try is tried
+/// again.
+#[cfg(feature = "ops")]
+fn purge_again(tries: u32) -> bool {
+    tries < PURGE_TRIES
+}
+
+/// The pause before the next try, after `tries`: 50 ms a try so far, and
+/// `jitter_ms` (under 50) so purges that met each other do not meet again.
+#[cfg(feature = "ops")]
+fn purge_pause(tries: u32, jitter_ms: u64) -> std::time::Duration {
+    std::time::Duration::from_millis(50 * u64::from(tries) + jitter_ms % 50)
+}
+
+/// A few milliseconds of jitter, from a fresh random id.
+#[cfg(feature = "ops")]
+fn jitter_ms() -> u64 {
+    (uuid::Uuid::new_v4().as_u128() % 50) as u64
+}
+
+/// [`purge`]'s deletes, every one from the one snapshot (`REPEATABLE
+/// READ`), so the three deletes agree on which runs go.
+#[cfg(feature = "ops")]
+async fn purge_once(pool: &Pool, doomed: super::Doomed<'_>) -> Result<super::Purged> {
     let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *tx)
+        .await?;
     let [deps, tasks, runs] = purge_sql(match doomed {
         super::Doomed::FinishedBefore(_) => FINISHED_BEFORE,
         super::Doomed::Ids(_) => THESE_IDS,
@@ -9792,6 +10650,20 @@ async fn purge(pool: &Pool, doomed: super::Doomed<'_>) -> Result<super::Purged> 
         tasks,
         dependencies,
         definitions,
+    })
+}
+
+/// Whether `e` is Postgres's serialization failure (SQLSTATE `40001`) or a
+/// deadlock it broke (`40P01`): the transaction is to be tried again, not
+/// reported.
+#[cfg(feature = "ops")]
+fn serialization_failure(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        cause
+            .downcast_ref::<sqlx::Error>()
+            .and_then(|e| e.as_database_error())
+            .and_then(|d| d.code())
+            .is_some_and(|code| code == "40001" || code == "40P01")
     })
 }
 
@@ -9820,6 +10692,37 @@ const FINISHED_BEFORE: &str = "wr.finished_at IS NOT NULL AND wr.finished_at < $
 #[cfg(feature = "ops")]
 const THESE_IDS: &str = "wr.id = ANY($1)";
 
+/// A run that is the plan run, the apply run or the recovery run of an
+/// action intent not final yet is NOT collectable either: the sweeper settles the intent from
+/// what the run left (its status, its tasks), and a run gone before that
+/// would send the intent to `recovering` (or refuse its plan) for want of
+/// what was there. Once the intent is final the run goes as any. The final
+/// states are [`final_states_sql`]'s, built from it (never copied by hand).
+/// One anti-join a column, so each is served by that column's unique key
+/// (migration 129's `action_intents_plan_run`, `action_intents_apply_run`,
+/// 132's `idx_action_intents_recover_run`), where one `OR` of them would
+/// scan the intents.
+#[cfg(feature = "ops")]
+pub(crate) fn not_held_by_intent() -> String {
+    let finals = final_states_sql();
+    INTENT_RUN_COLUMNS
+        .iter()
+        .map(|column| {
+            format!(
+                "NOT EXISTS (
+             SELECT 1 FROM action_intents held
+             WHERE held.{column} = wr.id AND held.state NOT IN ({finals})
+           )"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n           AND ")
+}
+
+/// The columns by which an action intent holds a run.
+#[cfg(feature = "ops")]
+const INTENT_RUN_COLUMNS: &[&str] = &["plan_run_id", "apply_run_id", "recover_run_id"];
+
 /// A run whose tasks still owe a remote teardown is NOT collectable: deleting
 /// it drops the only record of a job still running on someone's cluster, and
 /// turns the visible leak the orphan counter advertises into a silent one.
@@ -9843,6 +10746,7 @@ pub(crate) fn gc_old_runs_sql() -> [String; 3] {
 /// runs that owe no teardown.
 #[cfg(feature = "ops")]
 fn purge_sql(which: &str) -> [String; 3] {
+    let held = not_held_by_intent();
     [
         format!(
             "DELETE FROM task_dependencies
@@ -9852,6 +10756,7 @@ fn purge_sql(which: &str) -> [String; 3] {
              WHERE wr.status IN ('succeeded','failed','cancelled')
                AND {which}
                AND NOT {OWES_TEARDOWN}
+               AND {held}
          )"
         ),
         format!(
@@ -9861,6 +10766,7 @@ fn purge_sql(which: &str) -> [String; 3] {
              WHERE wr.status IN ('succeeded','failed','cancelled')
                AND {which}
                AND NOT {OWES_TEARDOWN}
+               AND {held}
          )"
         ),
         format!(
@@ -9870,6 +10776,7 @@ fn purge_sql(which: &str) -> [String; 3] {
              WHERE wr.status IN ('succeeded','failed','cancelled')
                AND {which}
                AND NOT {OWES_TEARDOWN}
+               AND {held}
          )"
         ),
     ]
@@ -9954,6 +10861,299 @@ pub async fn claim_sweep_slots(
         .into_iter()
         .map(|(name, turn, cursor)| super::SweepSlot { name, turn, cursor })
         .collect())
+}
+
+/// Write this engine's row of `engine_presence` ([`crate::presence::Advert`]),
+/// live for `lifetime_secs` on the database's clock, and delete the rows of
+/// engines gone for over an hour. Its `started_at` is its first heartbeat's.
+pub async fn heartbeat_engine_presence(
+    pool: &Pool,
+    advert: &crate::presence::Advert,
+    lifetime_secs: u64,
+) -> Result<()> {
+    sqlx::query(&format!(
+        "INSERT INTO engine_presence
+             (holder, executor, confines, runner_classes, version, started_at, seen_at, expires_at)
+         VALUES ($1, $2, $3, $4, $5, {now}, {now}, {expires})
+         ON CONFLICT (holder) DO UPDATE
+            SET executor = excluded.executor, confines = excluded.confines,
+                runner_classes = excluded.runner_classes, version = excluded.version,
+                seen_at = excluded.seen_at, expires_at = excluded.expires_at",
+        now = slot_clock(None),
+        expires = slot_clock(Some("$6::float8")),
+    ))
+    .bind(&advert.holder)
+    .bind(&advert.executor)
+    .bind(advert.confines)
+    .bind(&advert.runner_classes)
+    .bind(&advert.version)
+    .bind(lifetime_secs as f64)
+    .execute(pool)
+    .await?;
+    sqlx::query(&format!(
+        "DELETE FROM engine_presence WHERE expires_at < {}",
+        slot_text("statement_timestamp() - interval '1 hour'")
+    ))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Lapse `holder`'s row of `engine_presence` now: the engine is stopping. It
+/// is no longer live, and is kept, as a lapsed row is, for the hour
+/// [`engine_confined_lately`] reads.
+pub async fn lapse_engine_presence(pool: &Pool, holder: &str) -> Result<()> {
+    sqlx::query(&format!(
+        "UPDATE engine_presence SET expires_at = {} WHERE holder = $1 AND expires_at > {}",
+        slot_clock(None),
+        slot_clock(None)
+    ))
+    .bind(holder)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Whether an engine that runs work that is not trusted has been up within
+/// the hour: a row of `engine_presence` with `confines`, live or lapsed (a
+/// lapsed row is deleted an hour after it lapses). An engine with a floor
+/// that is restarting has such a row, though none of its is live.
+pub async fn engine_confined_lately(pool: &Pool) -> Result<bool> {
+    Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM engine_presence WHERE confines)")
+        .fetch_one(pool)
+        .await?)
+}
+
+/// The engines that are up: the rows of `engine_presence` not past their
+/// `expires_at` on the database's clock, by holder.
+pub async fn live_engine_presence(pool: &Pool) -> Result<Vec<crate::presence::EnginePresence>> {
+    type Row = (String, String, bool, Vec<String>, String, String, String, String);
+    let rows: Vec<Row> = sqlx::query_as(&format!(
+        "SELECT holder, executor, confines, runner_classes, version, started_at, seen_at, expires_at
+           FROM engine_presence
+          WHERE expires_at > {}
+          ORDER BY holder",
+        slot_clock(None)
+    ))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(holder, executor, confines, runner_classes, version, started_at, seen_at, expires_at)| {
+                crate::presence::EnginePresence {
+                    holder,
+                    executor,
+                    confines,
+                    runner_classes,
+                    version,
+                    started_at,
+                    seen_at,
+                    expires_at,
+                }
+            },
+        )
+        .collect())
+}
+
+// ── Unserved runner classes ───────────────────────────────────────────────────
+
+/// What the classes served now are read from ([`crate::unserved::served`]):
+/// the live engines' `RUNNER_CLASSES`, whether `holder`'s own row is among
+/// them, the labels of the live runner sessions, and the classes a runner or
+/// a scaler asked `GET /runner/v1/queue` for within `ask_window_secs`.
+/// `own_classes` is SQLite's: here the engine counts itself through its own
+/// row, which its reconcile tick writes.
+pub async fn served_inputs(
+    pool: &Pool,
+    holder: &str,
+    _own_classes: &[String],
+    ask_window_secs: u64,
+) -> Result<crate::unserved::ServedInputs> {
+    let live = live_engine_presence(pool).await?;
+    // The clock `runner_queue` reads a session's lease on.
+    let now = chrono::Utc::now().to_rfc3339();
+    let session_labels: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT l FROM runner_sessions s
+           JOIN runners r ON r.id = s.runner_id
+          CROSS JOIN LATERAL unnest(s.labels) AS l
+          WHERE s.lease_expires_at >= $1 AND s.draining_at IS NULL AND r.revoked_at IS NULL
+          ORDER BY l",
+    )
+    .bind(&now)
+    .fetch_all(pool)
+    .await?;
+    let asked: Vec<String> = sqlx::query_scalar(&format!(
+        "SELECT runner_class FROM runner_class_asks
+          WHERE asked_at > {}
+          ORDER BY runner_class",
+        slot_text("statement_timestamp() - make_interval(secs => $1::float8)")
+    ))
+    .bind(ask_window_secs as f64)
+    .fetch_all(pool)
+    .await?;
+    Ok(crate::unserved::ServedInputs {
+        own_live: live.iter().any(|e| e.holder == holder),
+        engines: live.into_iter().map(|e| e.runner_classes).collect(),
+        session_labels,
+        asked,
+    })
+}
+
+/// Say that a runner or a scaler asked `GET /runner/v1/queue` for `classes`
+/// now (`runner_class_asks`, the database's clock): while it asks, they are
+/// served. A class asked for within the last 5 s is not written again, so a
+/// scaler that polls often writes a row at most that often. Such a class is
+/// left out before the insert, not only by the `ON CONFLICT` clause's WHERE:
+/// Postgres locks a conflicting row before it reads that WHERE, and the lock
+/// alone takes a transaction id and writes WAL. The clause's WHERE stays for
+/// two scalers that ask for the same class at once.
+pub async fn stamp_class_asks(pool: &Pool, classes: &[String]) -> Result<()> {
+    if classes.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(&format!(
+        "INSERT INTO runner_class_asks (runner_class, asked_at)
+         SELECT c, {now} FROM unnest($1::text[]) AS c
+          WHERE NOT EXISTS (SELECT 1 FROM runner_class_asks a
+                             WHERE a.runner_class = c AND a.asked_at >= {recent})
+         ON CONFLICT (runner_class) DO UPDATE SET asked_at = excluded.asked_at
+          WHERE runner_class_asks.asked_at < {recent}",
+        now = slot_clock(None),
+        recent = slot_text("statement_timestamp() - interval '5 seconds'"),
+    ))
+    .bind(classes)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// The unserved check's read of a class's ready tasks, for its index
+/// (`idx_task_runs_ready_class`, migrations_pg/023): those ready since
+/// before the cutoff, the longest ready first, a batch at a time. A row
+/// with no `scheduled_at` (from before readiness stamped it) is left: that
+/// errs toward waiting.
+pub(crate) const DUE_UNSERVED: &str = "SELECT id, version FROM task_runs
+         WHERE status = 'ready' AND runner_class = $1
+           AND scheduled_at IS NOT NULL AND scheduled_at <= $2
+         ORDER BY scheduled_at, id
+         LIMIT $3";
+
+/// Fail the tasks of `class` ready since `ready_before` or earlier, the class
+/// having had nothing serving it for `DAGRON_UNSERVED_SECS`
+/// ([`crate::unserved`]): `config`, with `reason` as its output; its
+/// dependents are released as any failure's are, its end queued to be
+/// counted ([`queue_finish`]), and its run told. Not retried: the row is
+/// failed here, not handed to the retry decision, as a retry would only make
+/// it ready again in the same class. Returns the ids of those it failed.
+///
+/// Guarded on `ready` and the version it was read at, so a claim that lands
+/// first wins; and the class is checked to be unserved again in the write (a
+/// live engine for it, a live runner session labelled with it, or an ask for
+/// it within `ask_window_secs`), so one that comes up between the leader's
+/// read and the write wins too.
+///
+/// Reads up to [`super::SWEEP_BATCH`] a pass, the longest ready first, and
+/// says when it read that many.
+pub async fn fail_unserved_ready(
+    pool: &Pool,
+    class: &str,
+    ready_before: &str,
+    reason: &str,
+    ask_window_secs: u64,
+) -> Result<super::Pass<String>> {
+    let due: Vec<(String, i64)> = sqlx::query_as(DUE_UNSERVED)
+        .bind(class)
+        .bind(ready_before)
+        .bind(super::SWEEP_BATCH)
+        .fetch_all(pool)
+        .await?;
+    let full = due.len() as i64 >= super::SWEEP_BATCH;
+
+    let mut failed = Vec::new();
+    for (task_id, version) in due {
+        if fail_unserved_task(pool, &task_id, version, class, ready_before, reason, ask_window_secs).await? {
+            failed.push(task_id);
+        }
+    }
+    Ok(super::Pass { done: failed, full })
+}
+
+/// [`fail_unserved_ready`]'s write of one task, read at `version`: whether
+/// it failed it.
+async fn fail_unserved_task(
+    pool: &Pool,
+    task_id: &str,
+    version: i64,
+    class: &str,
+    ready_before: &str,
+    reason: &str,
+    ask_window_secs: u64,
+) -> Result<bool> {
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut tx = pool.begin().await?;
+    let run: Option<String> = sqlx::query_scalar(&format!(
+        "UPDATE task_runs
+         SET status = 'failed', finished_at = $1, output = $2,
+             fault_class = $8, fault_detail = $2, fault_confidence = $9,
+             version = version + 1
+         WHERE id = $3 AND version = $4 AND status = 'ready' AND runner_class = $5
+           AND scheduled_at IS NOT NULL AND scheduled_at <= $6
+           AND NOT EXISTS (SELECT 1 FROM engine_presence e
+                            WHERE e.expires_at > {live}
+                              AND (cardinality(e.runner_classes) = 0 OR $5 = ANY(e.runner_classes)))
+           AND NOT EXISTS (SELECT 1 FROM runner_sessions s JOIN runners r ON r.id = s.runner_id
+                            WHERE $5 = ANY(s.labels) AND s.lease_expires_at >= $1
+                              AND s.draining_at IS NULL AND r.revoked_at IS NULL)
+           AND NOT EXISTS (SELECT 1 FROM runner_class_asks a
+                            WHERE a.runner_class = $5 AND a.asked_at > {asked})
+         RETURNING run_id",
+        live = slot_clock(None),
+        asked = slot_text("statement_timestamp() - make_interval(secs => $7::float8)"),
+    ))
+    .bind(&now)
+    .bind(reason)
+    .bind(task_id)
+    .bind(version)
+    .bind(class)
+    .bind(ready_before)
+    .bind(ask_window_secs as f64)
+    .bind(crate::fault::FaultClass::Config.as_str())
+    .bind(crate::fault::Confidence::High.as_str())
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(run_id) = run else {
+        // Claimed, served or changed since it was read.
+        tx.commit().await?;
+        return Ok(false);
+    };
+    sqlx::query(
+        "UPDATE task_runs SET remaining_deps = remaining_deps - 1
+         WHERE id IN (
+             SELECT dependent_id FROM task_dependencies WHERE dependency_id = $1
+         ) AND status = 'pending'",
+    )
+    .bind(task_id)
+    .execute(&mut *tx)
+    .await?;
+    // Ended outside an engine's own completion: counted by the
+    // `finishes` sweep, once.
+    queue_finish(&mut *tx, task_id, false).await?;
+    // Its run is told too by the end trigger (migrations_pg/107);
+    // this is folded into that one at commit.
+    notify(&mut *tx, &run_id).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// The labels of the runners not revoked, each once, in order.
+pub async fn runner_labels(pool: &Pool) -> Result<Vec<String>> {
+    let labels: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT unnest(labels) AS label FROM runners WHERE revoked_at IS NULL ORDER BY label",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(labels)
 }
 
 /// Write where a sweep got to (the reap's last run), for whichever engine
@@ -10698,7 +11898,8 @@ pub async fn oidc_request(
 // What a runner says of a task is kept in `runner_results`, and an engine
 // takes it ([`take_runner_results`]) and applies it as it does its own
 // workers' results. The claim and the runner's words are dagron-api's, which
-// is Postgres's alone: the functions it calls are here, and not in SQLite.
+// is here; on SQLite (one node), a session takes conversations alone, and its
+// task functions there say so.
 
 /// How long an engine that took a runner's result has to apply it before
 /// another may take it: one that died with it in hand.
@@ -10791,16 +11992,6 @@ pub async fn ready_for_classes(pool: &Pool, classes: &[String]) -> Result<bool> 
     .bind(chrono::Utc::now().to_rfc3339())
     .fetch_one(pool)
     .await?)
-}
-
-/// What a session's heartbeat comes to ([`renew_session`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionRenewed {
-    pub lease_expires_at: String,
-    /// Of the tasks the heartbeat named, those whose work should stop.
-    pub cancel: Vec<String>,
-    /// The session is to drain: by its runner's word, or an admin's.
-    pub drain: bool,
 }
 
 /// A session's heartbeat: its lease renewed, and with it every task it holds,
@@ -10920,25 +12111,18 @@ pub async fn renew_session(
     }))
 }
 
-/// What became of a runner's word on how a task came out
-/// ([`record_runner_result`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RunnerResultRecorded {
-    /// Kept for an engine to apply; the task's run, which was told.
-    Recorded(String),
-    /// The same word, under the same fence, was kept already.
-    Duplicate,
-    /// The claim is not the session's any more, under that fence: the word
-    /// is too late, and changes nothing.
-    Stale,
-}
-
 /// Keep what a runner said of a task, for an engine to apply
 /// ([`take_runner_results`]). Kept only while the task is still held under
 /// the session's claim (`holder`) and `fence`; a word on an older claim of
 /// the same task, never applied, is replaced. The run is told, so that an
 /// engine wakes for it. `retryable` is the runner's word on whether a failure
-/// may be tried again ([`crate::runner::Report::retryable`]).
+/// may be tried again ([`crate::runner::Report::retryable`]), and
+/// `end_unconfirmed` its word that it could not see the task's process go
+/// ([`crate::runner::Report::end_unconfirmed`]).
+///
+/// The task's row is read with a share lock, so the word waits for a lease
+/// sweep failing the task ([`fail_lost_tasks`]) and is then refused, or the
+/// sweep sees it and leaves the task for it.
 #[allow(clippy::too_many_arguments)]
 pub async fn record_runner_result(
     pool: &Pool,
@@ -10949,6 +12133,7 @@ pub async fn record_runner_result(
     exit_code: Option<i32>,
     output: &str,
     retryable: bool,
+    end_unconfirmed: bool,
 ) -> Result<RunnerResultRecorded> {
     let now = chrono::Utc::now().to_rfc3339();
     let row: Option<(String, i64)> = sqlx::query_as(
@@ -10956,15 +12141,18 @@ pub async fn record_runner_result(
              SELECT id, run_id, version, claimed_by FROM task_runs
              WHERE id = $1 AND claimed_by = $2 AND version = $3
                AND status = 'running' AND session_id IS NOT NULL
+             FOR SHARE
          ), kept AS (
              INSERT INTO runner_results
-                 (task_id, fence, claimed_by, status, exit_code, output, created_at, retryable)
-             SELECT id, version, claimed_by, $4, $5, $6, $7, $8 FROM t
+                 (task_id, fence, claimed_by, status, exit_code, output, created_at, retryable,
+                  end_unconfirmed)
+             SELECT id, version, claimed_by, $4, $5, $6, $7, $8, $9 FROM t
              ON CONFLICT (task_id) DO UPDATE
                  SET fence = EXCLUDED.fence, claimed_by = EXCLUDED.claimed_by,
                      status = EXCLUDED.status, exit_code = EXCLUDED.exit_code,
                      output = EXCLUDED.output, created_at = EXCLUDED.created_at,
                      retryable = EXCLUDED.retryable,
+                     end_unconfirmed = EXCLUDED.end_unconfirmed,
                      taken_by = NULL, taken_at = NULL
                  WHERE runner_results.fence < EXCLUDED.fence
              RETURNING task_id
@@ -10979,6 +12167,7 @@ pub async fn record_runner_result(
     .bind(output)
     .bind(&now)
     .bind(retryable)
+    .bind(end_unconfirmed)
     .fetch_optional(pool)
     .await?;
     match row {
@@ -10990,20 +12179,6 @@ pub async fn record_runner_result(
         Some(_) => Ok(RunnerResultRecorded::Duplicate),
         None => Ok(RunnerResultRecorded::Stale),
     }
-}
-
-/// What became of a segment of a session's task's log
-/// ([`append_session_log`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SessionLogKept {
-    /// Written; the task's run, which the caller tells of.
-    Appended(String),
-    /// This segment, under this fence, was written already: sent again by a
-    /// runner that did not hear the answer. Nothing is written.
-    Duplicate,
-    /// The task is not held under the session's claim and that fence, or the
-    /// segment would take its log past the most that is kept of one.
-    NotKept,
 }
 
 /// Add segment `seq` of what a session's task wrote to its live log. A
@@ -11164,13 +12339,27 @@ pub async fn recover_expired_sessions(pool: &Pool) -> Result<u64> {
                  AND s.lease_expires_at < $1
            )
            AND NOT EXISTS (SELECT 1 FROM runner_results r WHERE r.task_id = task_runs.id)";
+    // A lost worker each, as a lapsed lease is; the last one fails the task
+    // (R2, [`super::lost_worker_limit`]).
+    let limit = super::lost_worker_limit();
+    let last: Vec<(String, String, i64)> = sqlx::query_as(&format!(
+        "SELECT id, claimed_by, version FROM task_runs
+         WHERE {HELD_BY_EXPIRED} AND stop_requested_at IS NULL AND lost_workers + 1 >= $2"
+    ))
+    .bind(&now)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    let lost_for_good = fail_lost_tasks(pool, &last, LostBy::Session, &now).await?;
     let requeued = sqlx::query(&format!(
         "UPDATE task_runs
-         SET status = 'ready', claimed_by = NULL, lease_expires_at = NULL, session_id = NULL
-         WHERE {HELD_BY_EXPIRED} AND stop_requested_at IS NULL
+         SET status = 'ready', claimed_by = NULL, lease_expires_at = NULL, session_id = NULL,
+             lost_workers = lost_workers + 1
+         WHERE {HELD_BY_EXPIRED} AND stop_requested_at IS NULL AND lost_workers + 1 < $2
          RETURNING run_id"
     ))
     .bind(&now)
+    .bind(limit)
     .fetch_all(pool)
     .await?;
     let mut seen = std::collections::HashSet::new();
@@ -11204,7 +12393,7 @@ pub async fn recover_expired_sessions(pool: &Pool) -> Result<u64> {
     .bind(&now)
     .execute(pool)
     .await?;
-    Ok(requeued.len() as u64 + cancelled)
+    Ok(requeued.len() as u64 + cancelled + lost_for_good)
 }
 
 /// Take up to `limit` of what remote runners said of their tasks, for this
@@ -11231,6 +12420,7 @@ pub async fn take_runner_results(
         Option<i64>,
         Option<String>,
         bool,
+        bool,
     )> = sqlx::query_as(
         "WITH taken AS (
              UPDATE runner_results SET taken_by = $1, taken_at = $2
@@ -11241,11 +12431,12 @@ pub async fn take_runner_results(
                  LIMIT $4
                  FOR UPDATE SKIP LOCKED
              )
-             RETURNING task_id, fence, claimed_by, status, exit_code, output, retryable
+             RETURNING task_id, fence, claimed_by, status, exit_code, output, retryable,
+                       end_unconfirmed
          )
          SELECT taken.task_id, taken.fence, taken.claimed_by, taken.status,
                 taken.exit_code, taken.output, t.run_id, t.attempt, t.input,
-                taken.retryable
+                taken.retryable, taken.end_unconfirmed
          FROM taken LEFT JOIN task_runs t ON t.id = taken.task_id",
     )
     .bind(taker)
@@ -11268,6 +12459,7 @@ pub async fn take_runner_results(
                 attempt,
                 input,
                 retryable,
+                end_unconfirmed,
             )| {
                 crate::models::RunnerResult {
                     task_id,
@@ -11277,6 +12469,7 @@ pub async fn take_runner_results(
                     exit_code,
                     output,
                     retryable,
+                    end_unconfirmed,
                     run_id,
                     attempt: attempt.unwrap_or(1).saturating_sub(1).max(0),
                     input,
@@ -11567,6 +12760,136 @@ pub async fn take_finishes(pool: &Pool, limit: i64) -> Result<Vec<(String, bool)
 #[path = "attest_gates.rs"]
 mod attest_gates;
 
+#[cfg(test)]
+#[path = "unserved_gates.rs"]
+mod unserved_gates;
+
+/// `engine_presence`, live, each test on a database of its own: a row in
+/// the shared one would have dagron-api's tests refuse their runs.
+#[cfg(test)]
+mod presence_tests {
+    use super::migration_lock_tests::OwnDatabase;
+    use super::*;
+    use crate::presence::Advert;
+
+    fn advert(holder: &str, confines: bool, classes: &[&str]) -> Advert {
+        Advert {
+            holder: holder.into(),
+            executor: "docker".into(),
+            confines,
+            runner_classes: classes.iter().map(|c| c.to_string()).collect(),
+            version: "0.13.0".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_heartbeat_is_read_back_live_and_kept_from_its_first() {
+        let Some(db) = OwnDatabase::new().await else { return };
+        let pool = crate::db::init_pool(&db.url).await.unwrap();
+        heartbeat_engine_presence(&pool, &advert("a", false, &[]), 60).await.unwrap();
+        heartbeat_engine_presence(&pool, &advert("b", true, &["gpu"]), 60).await.unwrap();
+        let live = live_engine_presence(&pool).await.unwrap();
+        assert_eq!(live.iter().map(|e| e.holder.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        let (a, b) = (&live[0], &live[1]);
+        assert_eq!((a.executor.as_str(), a.confines, a.version.as_str()), ("docker", false, "0.13.0"));
+        assert!(a.runner_classes.is_empty());
+        assert_eq!((b.confines, b.runner_classes.clone()), (true, vec!["gpu".to_string()]));
+        let seen = chrono::DateTime::parse_from_rfc3339(&a.seen_at).unwrap();
+        let expires = chrono::DateTime::parse_from_rfc3339(&a.expires_at).unwrap();
+        assert_eq!((expires - seen).num_seconds(), 60, "{a:?}");
+        assert_eq!(a.started_at, a.seen_at);
+
+        heartbeat_engine_presence(&pool, &advert("a", true, &[]), 60).await.unwrap();
+        let again = live_engine_presence(&pool).await.unwrap();
+        let a2 = &again[0];
+        assert!(a2.confines, "a heartbeat says what the engine is now");
+        assert_eq!(a2.started_at, a.started_at, "kept from its first heartbeat");
+        assert!(a2.seen_at > a.seen_at, "{} then {}", a.seen_at, a2.seen_at);
+
+        assert!(a2.serves("x"), "no RUNNER_CLASSES: every class");
+        assert!(again[1].serves("gpu"));
+        assert!(!again[1].serves("cpu"));
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_lapsed_row_is_not_live_and_an_old_one_goes() {
+        let Some(db) = OwnDatabase::new().await else { return };
+        let pool = crate::db::init_pool(&db.url).await.unwrap();
+        heartbeat_engine_presence(&pool, &advert("gone", false, &[]), 60).await.unwrap();
+        sqlx::query("UPDATE engine_presence SET expires_at = $1 WHERE holder = 'gone'")
+            .bind((chrono::Utc::now() - chrono::TimeDelta::seconds(5)).to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(live_engine_presence(&pool).await.unwrap().is_empty(), "lapsed: not live");
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM engine_presence").fetch_one(&pool).await.unwrap();
+        assert_eq!(rows, 1, "lapsed for less than an hour: kept");
+
+        sqlx::query("UPDATE engine_presence SET expires_at = $1 WHERE holder = 'gone'")
+            .bind((chrono::Utc::now() - chrono::TimeDelta::hours(2)).to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+        heartbeat_engine_presence(&pool, &advert("other", false, &[]), 60).await.unwrap();
+        let holders: Vec<String> = sqlx::query_scalar("SELECT holder FROM engine_presence ORDER BY holder")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(holders, ["other"], "gone for over an hour: deleted");
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn lapsing_a_row_lapses_that_engine_s_alone_and_keeps_it() {
+        let Some(db) = OwnDatabase::new().await else { return };
+        let pool = crate::db::init_pool(&db.url).await.unwrap();
+        heartbeat_engine_presence(&pool, &advert("a", true, &[]), 60).await.unwrap();
+        heartbeat_engine_presence(&pool, &advert("b", false, &[]), 60).await.unwrap();
+        assert!(engine_confined_lately(&pool).await.unwrap());
+        lapse_engine_presence(&pool, "a").await.unwrap();
+        lapse_engine_presence(&pool, "a").await.unwrap();
+        let live = live_engine_presence(&pool).await.unwrap();
+        assert_eq!(live.iter().map(|e| e.holder.as_str()).collect::<Vec<_>>(), ["b"]);
+        // Kept, so an engine with a floor that is restarting still counts.
+        assert!(engine_confined_lately(&pool).await.unwrap(), "lapsed within the hour");
+        sqlx::query("UPDATE engine_presence SET expires_at = $1 WHERE holder = 'a'")
+            .bind((chrono::Utc::now() - chrono::TimeDelta::hours(2)).to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+        heartbeat_engine_presence(&pool, &advert("b", false, &[]), 60).await.unwrap();
+        assert!(!engine_confined_lately(&pool).await.unwrap(), "gone for over an hour");
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn runner_labels_are_the_unrevoked_runners_each_once() {
+        let Some(db) = OwnDatabase::new().await else { return };
+        let pool = crate::db::init_pool(&db.url).await.unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        for (id, labels, revoked) in [
+            ("r1", vec!["gpu", "agent-triage"], None),
+            ("r2", vec!["gpu", "cpu"], None),
+            ("r3", vec!["etl"], Some(now.clone())),
+        ] {
+            sqlx::query(
+                "INSERT INTO runners (id, name, prefix, token_hash, labels, capacity, created_at, revoked_at)
+                 VALUES ($1, $1, $1, 'h', $2, 1, $3, $4)",
+            )
+            .bind(id)
+            .bind(labels)
+            .bind(&now)
+            .bind(revoked)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        assert_eq!(runner_labels(&pool).await.unwrap(), ["agent-triage", "cpu", "gpu"]);
+        pool.close().await;
+    }
+}
+
 /// The queue of ends to count, live: claims are an engine's own.
 #[cfg(test)]
 mod finishes_tests {
@@ -11775,7 +13098,7 @@ mod migration_lock_tests {
             ("GC's dependencies", deps),
             ("GC's tasks", tasks),
             ("GC's runs", runs),
-            ("the runs to archive", ARCHIVABLE_RUNS.to_string()),
+            ("the runs to archive", archivable_runs_sql()),
         ] {
             let explained = sql
                 .replace("$1", "'2026-01-01T00:00:00Z'")
@@ -11901,6 +13224,320 @@ mod migration_lock_tests {
                 definitions: 1,
             }
         );
+        pool.close().await;
+    }
+
+    /// The database keeps a run an intent not final yet needs, whoever
+    /// deletes it (an older replica, a hand DELETE): SQLSTATE DG001, the
+    /// run there; once the intent is final, the delete goes ahead.
+    #[cfg(feature = "ops")]
+    #[tokio::test]
+    async fn the_database_keeps_a_run_an_open_intent_needs() {
+        let Some(db) = OwnDatabase::new().await else {
+            return;
+        };
+        let pool = init_pool(&db.url).await.unwrap();
+        let yaml = "name: p\ntasks:\n  - name: a\n    command: [\"true\"]\n";
+        let dag = crate::dag::DagGraph::from_yaml(yaml).unwrap();
+        let run = create_run(&pool, &dag, yaml).await.unwrap();
+        sqlx::query(
+            "INSERT INTO action_intents
+               (id, workflow_id, workflow_name, workflow_version, spec_sha256, class, target,
+                inputs, input_types, given_inputs, approval, reason, principal, proposed_by,
+                state, plan_run_id, plan_expires_at, created_at, updated_at)
+             VALUES ('open', 'wf', 'wf', 1, 'x', 'k8s.scale', 't', '{}', '{}', '{}', '{}',
+                     'r', 'p', 'p', 'awaiting_execute', $1, $2, $2, $2)",
+        )
+        .bind(&run)
+        .bind("2026-01-01T00:00:00.000000Z")
+        .execute(&pool)
+        .await
+        .unwrap();
+        let delete = || {
+            let (pool, run) = (pool.clone(), run.clone());
+            async move {
+                let mut tx = pool.begin().await?;
+                for sql in [
+                    "DELETE FROM task_dependencies WHERE dependent_id IN
+                       (SELECT id FROM task_runs WHERE run_id = $1)",
+                    "DELETE FROM task_runs WHERE run_id = $1",
+                    "DELETE FROM workflow_runs WHERE id = $1",
+                ] {
+                    sqlx::query(sql).bind(&run).execute(&mut *tx).await?;
+                }
+                tx.commit().await
+            }
+        };
+        let e = delete().await.expect_err("an open intent holds it");
+        let code = e
+            .as_database_error()
+            .and_then(|d| d.code())
+            .map(|c| c.to_string());
+        assert_eq!(code.as_deref(), Some("DG001"), "{e}");
+        let kept: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM workflow_runs WHERE id = $1")
+            .bind(&run)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(kept, 1);
+        assert!(run_held_by_intent(&pool, &run).await.unwrap());
+        // An apply run is held as a plan run is: a raw DELETE of the run
+        // alone (its tasks left, so only the trigger can refuse it) fails.
+        let apply = create_run(&pool, &dag, yaml).await.unwrap();
+        sqlx::query(
+            "INSERT INTO action_intents
+               (id, workflow_id, workflow_name, workflow_version, spec_sha256, class, target,
+                inputs, input_types, given_inputs, approval, reason, principal, proposed_by,
+                state, plan_run_id, apply_run_id, plan_expires_at, created_at, updated_at)
+             VALUES ('applying', 'wf', 'wf', 1, 'x', 'k8s.scale', 't2', '{}', '{}', '{}', '{}',
+                     'r', 'p', 'p', 'applying', 'plan-of-applying', $1, $2, $2, $2)",
+        )
+        .bind(&apply)
+        .bind("2026-01-01T00:00:00.000000Z")
+        .execute(&pool)
+        .await
+        .unwrap();
+        let raw = sqlx::query("DELETE FROM workflow_runs WHERE id = $1")
+            .bind(&apply)
+            .execute(&pool)
+            .await
+            .expect_err("an open intent's apply run is held");
+        let code = raw
+            .as_database_error()
+            .and_then(|d| d.code())
+            .map(|c| c.to_string());
+        assert_eq!(code.as_deref(), Some("DG001"), "{raw}");
+        assert!(run_held_by_intent(&pool, &apply).await.unwrap());
+        // A teardown on purpose: the override, for its transaction.
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL dagron.allow_open_intent_run_delete = 'on'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        for sql in [
+            "DELETE FROM task_dependencies WHERE dependent_id IN
+               (SELECT id FROM task_runs WHERE run_id = $1)",
+            "DELETE FROM task_runs WHERE run_id = $1",
+            "DELETE FROM workflow_runs WHERE id = $1",
+        ] {
+            sqlx::query(sql).bind(&run).execute(&mut *tx).await.unwrap();
+        }
+        tx.rollback().await.unwrap();
+        // And no further than its transaction.
+        assert!(
+            delete().await.is_err(),
+            "the override was its transaction's alone"
+        );
+        // Not even on its own connection: a transaction that only set it,
+        // committed, leaves a later delete there refused.
+        let mut conn = pool.acquire().await.unwrap();
+        sqlx::raw_sql("BEGIN; SET LOCAL dagron.allow_open_intent_run_delete = 'on'; COMMIT;")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        let later = sqlx::query("DELETE FROM workflow_runs WHERE id = $1")
+            .bind(&run)
+            .execute(&mut *conn)
+            .await
+            .expect_err("the override ended with its transaction");
+        let code = later
+            .as_database_error()
+            .and_then(|d| d.code())
+            .map(|c| c.to_string());
+        assert_eq!(code.as_deref(), Some("DG001"), "{later}");
+        drop(conn);
+        // Held as an intent's recovery run (A4.3b), the same.
+        sqlx::query(
+            "UPDATE action_intents SET state = 'recovering', plan_run_id = 'other-plan',
+                    recover_run_id = $1 WHERE id = 'open'",
+        )
+        .bind(&run)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(delete().await.is_err(), "held as a recovery run");
+        sqlx::query("UPDATE action_intents SET state = 'rollback_failed' WHERE id = 'open'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(!run_held_by_intent(&pool, &run).await.unwrap());
+        delete().await.unwrap();
+        pool.close().await;
+    }
+
+    /// A bounded write that cannot go ahead (its intent's row held by
+    /// another transaction) fails in the database at its bound, its
+    /// transaction rolled back whole, rather than waiting on.
+    #[tokio::test]
+    async fn a_bounded_write_fails_in_the_database_at_its_bound() {
+        let Some(db) = OwnDatabase::new().await else {
+            return;
+        };
+        let pool = init_pool(&db.url).await.unwrap();
+        sqlx::query(
+            "INSERT INTO action_intents
+               (id, workflow_id, workflow_name, workflow_version, spec_sha256, class, target,
+                inputs, input_types, given_inputs, approval, reason, principal, proposed_by,
+                state, plan_run_id, plan_expires_at, created_at, updated_at)
+             VALUES ('held', 'wf', 'wf', 1, 'x', 'k8s.scale', 't', '{}', '{}', '{}', '{}',
+                     'r', 'p', 'p', 'awaiting_execute', 'run-held', $1, $1, $1)",
+        )
+        .bind("2026-01-01T00:00:00.000000Z")
+        .execute(&pool)
+        .await
+        .unwrap();
+        // Another holds the intent's row.
+        let mut other = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM action_intents WHERE id = 'held' FOR UPDATE")
+            .execute(&mut *other)
+            .await
+            .unwrap();
+        let refusal = crate::action_intent::plan_expired_refusal("2026-01-01T00:00:00Z");
+        let started = std::time::Instant::now();
+        let wrote = refuse_intent_audited(
+            &pool,
+            "held",
+            crate::action_intent::IntentState::AwaitingExecute,
+            &refusal,
+            "system:action-sweeper",
+            None,
+            Some(std::time::Duration::from_millis(300)),
+        )
+        .await;
+        let e = wrote.expect_err("past its bound");
+        let code = e
+            .downcast_ref::<sqlx::Error>()
+            .and_then(|e| e.as_database_error())
+            .and_then(|d| d.code())
+            .map(|c| c.to_string());
+        assert_eq!(code.as_deref(), Some("57014"), "{e:#}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        other.rollback().await.unwrap();
+        let state: String =
+            sqlx::query_scalar("SELECT state FROM action_intents WHERE id = 'held'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(state, "awaiting_execute", "nothing written");
+        pool.close().await;
+    }
+
+    // A cancel audited by the call that asked alone: the enterprise build's
+    // test, as it alone writes audit rows (postgres/cancel_audit_tests_ee.rs).
+    #[cfg(feature = "enterprise")]
+    include!("postgres/cancel_audit_tests_ee.rs");
+
+    /// A purge that meets a change beside it is tried again, twice, with a
+    /// growing pause under 100 ms the first time; then it says so.
+    #[cfg(feature = "ops")]
+    #[test]
+    fn a_purge_that_meets_a_change_is_tried_again_then_said() {
+        assert!(purge_again(1));
+        assert!(purge_again(2));
+        assert!(!purge_again(PURGE_TRIES));
+        assert_eq!(purge_pause(1, 7), std::time::Duration::from_millis(57));
+        assert_eq!(purge_pause(2, 49), std::time::Duration::from_millis(149));
+        assert_eq!(purge_pause(1, 99), std::time::Duration::from_millis(99));
+        assert!(jitter_ms() < 50);
+        let e = anyhow::Error::new(PurgeConflict { tries: 3 });
+        assert!(e.downcast_ref::<PurgeConflict>().is_some());
+        assert!(e.to_string().contains("3 times"));
+    }
+
+    /// A run that is the plan run, the apply run or the recovery run of an
+    /// action intent not final yet stays, whichever deleter asks (retention, an archive's
+    /// purge, the archive's batch): the sweeper settles the intent from it.
+    /// Once the intent is final, the run goes as any.
+    #[cfg(feature = "ops")]
+    #[tokio::test]
+    async fn the_one_deleter_keeps_a_run_its_intent_still_settles_from() {
+        let Some(db) = OwnDatabase::new().await else {
+            return;
+        };
+        let pool = init_pool(&db.url).await.unwrap();
+        // One anti-join a run column in each, each naming the final states.
+        for sql in [not_held_by_intent(), archivable_runs_sql()] {
+            let lists: Vec<&str> = sql
+                .split("held.state NOT IN (")
+                .skip(1)
+                .map(|r| r.split(')').next().unwrap())
+                .collect();
+            assert_eq!(lists.len(), INTENT_RUN_COLUMNS.len(), "{sql}");
+            for list in lists {
+                assert_eq!(list, final_states_sql());
+            }
+            assert!(!sql.contains(" OR held."), "{sql}");
+        }
+        let yaml = "name: p\ntasks:\n  - name: a\n    command: [\"true\"]\n";
+        let dag = crate::dag::DagGraph::from_yaml(yaml).unwrap();
+        let future = (chrono::Utc::now() + chrono::TimeDelta::days(1)).to_rfc3339();
+        for (column, other) in [
+            ("plan_run_id", "apply_run_id"),
+            ("apply_run_id", "plan_run_id"),
+            ("recover_run_id", "plan_run_id"),
+        ] {
+            let run = create_run(&pool, &dag, yaml).await.unwrap();
+            sqlx::query(
+                "UPDATE workflow_runs SET status = 'succeeded',
+                        finished_at = '2020-01-01T00:00:00+00:00' WHERE id = $1",
+            )
+            .bind(&run)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query("UPDATE task_runs SET status = 'succeeded' WHERE run_id = $1")
+                .bind(&run)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let intent = uuid::Uuid::new_v4().to_string();
+            let other_run = uuid::Uuid::new_v4().to_string();
+            sqlx::query(&format!(
+                "INSERT INTO action_intents
+                   (id, workflow_id, workflow_name, workflow_version, spec_sha256, class, target,
+                    inputs, input_types, given_inputs, approval, reason, principal, proposed_by,
+                    state, {column}, {other}, plan_expires_at, created_at, updated_at)
+                 VALUES ($1, 'wf', 'wf', 1, 'x', 'k8s.scale', 't', '{{}}', '{{}}', '{{}}', '{{}}',
+                         'r', 'p', 'p', 'applying', $2, $3, $4, $4, $4)"
+            ))
+            .bind(&intent)
+            .bind(&run)
+            .bind(&other_run)
+            .bind("2026-01-01T00:00:00.000000Z")
+            .execute(&pool)
+            .await
+            .unwrap();
+            let ids = std::slice::from_ref(&run);
+            assert_eq!(
+                gc_old_runs(&pool, &future).await.unwrap().runs,
+                0,
+                "{column}"
+            );
+            assert_eq!(
+                purge_runs_by_id(&pool, ids).await.unwrap().runs,
+                0,
+                "{column}"
+            );
+            assert!(
+                archivable_runs(&pool, &future, 10)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "{column}"
+            );
+            // Final: it goes.
+            sqlx::query("UPDATE action_intents SET state = 'succeeded' WHERE id = $1")
+                .bind(&intent)
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert_eq!(archivable_runs(&pool, &future, 10).await.unwrap().len(), 1);
+            assert_eq!(
+                purge_runs_by_id(&pool, ids).await.unwrap().runs,
+                1,
+                "{column}"
+            );
+        }
         pool.close().await;
     }
 
@@ -12179,6 +13816,75 @@ mod migration_lock_tests {
                 .unwrap();
         assert_eq!(applied, vec![(1, true), (2, true)]);
         let _ = conn.close().await;
+    }
+}
+
+#[cfg(all(test, feature = "ops"))]
+mod log_tail_tests {
+    //! The run-wide log view's read, live on TEST_DATABASE_URL's database:
+    //! a run of its own, read by its id.
+
+    use super::*;
+
+    /// R8: each log's end is cut in the query, one end a row (the row's
+    /// `log` told by its state), and only the tasks asked for are read.
+    #[tokio::test]
+    async fn task_log_tails_read_one_end_of_the_tasks_asked_for() {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+            eprintln!("TEST_DATABASE_URL unset - skipping a live-datastore test");
+            return;
+        };
+        let pool = init_pool(&url).await.unwrap();
+        let yaml = "name: t\ntasks:\n  - name: a\n    command: [\"true\"]\n  - name: b\n    command: [\"true\"]\n  - name: c\n    command: [\"true\"]\n";
+        let dag = DagGraph::from_yaml(yaml).unwrap();
+        let run_id = create_run(&pool, &dag, yaml).await.unwrap();
+        let mut ids = Vec::new();
+        for name in ["a", "b", "c"] {
+            let id: String =
+                sqlx::query_scalar("SELECT id FROM task_runs WHERE run_id = $1 AND name = $2")
+                    .bind(&run_id)
+                    .bind(name)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            ids.push(id);
+        }
+        let (a, b, c) = (ids[0].clone(), ids[1].clone(), ids[2].clone());
+        for (task, log, output) in [
+            (&a, Some("ünë\ntwö\nend\n"), None),
+            (&b, Some(""), Some("out\n")),
+            (&c, None, None),
+        ] {
+            sqlx::query("UPDATE task_runs SET log = $1, output = $2 WHERE id = $3")
+                .bind(log)
+                .bind(output)
+                .bind(task)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let rows = task_log_tail_rows(&pool, &run_id, None, 5).await.unwrap();
+        let row = |t: &str| rows.iter().find(|r| r.0 == t).unwrap().clone();
+        let (_, _, _, state, end, _, len, ..) = row(&a);
+        assert_eq!((state, end.as_deref(), len), (2, Some("ö\nend\n"), Some(12)));
+        let (_, _, _, state, end, _, len, ..) = row(&b);
+        assert_eq!((state, end.as_deref(), len), (1, Some("out\n"), Some(4)));
+        let (_, _, _, state, end, _, len, ..) = row(&c);
+        assert_eq!((state, end, len), (0, None, None));
+
+        let tails = task_log_tails(&pool, &run_id, None, 5).await.unwrap();
+        assert_eq!(tails.len(), 3);
+        assert_eq!(
+            tails[&a].log,
+            crate::models::LogTail { text: "end\n".into(), cut: true, offset: Some(8), size: Some(12) }
+        );
+        let only = [b.clone()];
+        let tails = task_log_tails(&pool, &run_id, Some(&only), 5).await.unwrap();
+        assert_eq!(tails.keys().collect::<Vec<_>>(), vec![&b]);
+        assert_eq!(tails[&b].log, crate::models::LogTail::whole("out\n".into()));
+        assert_eq!(tails[&b].status, "pending");
+        let none: &[String] = &[];
+        assert!(task_log_tails(&pool, &run_id, Some(none), 5).await.unwrap().is_empty());
     }
 }
 
@@ -13046,10 +14752,14 @@ mod schedule_fire_tests {
         };
 
         let first = super::super::ScheduleFire { id: &sch, due_at: due, next_fire_at: next, fired_at: &now };
-        assert!(create_run_for_schedule(&pool, &dag, &yaml, &trigger_of(due), &first).await.unwrap().is_some());
+        let held = create_run_for_schedule(&pool, &dag, &yaml, &trigger_of(due), &first).await.unwrap();
+        assert!(held.is_some());
         let second = super::super::ScheduleFire { id: &sch, due_at: next, next_fire_at: later, fired_at: &now };
         let err = create_run_for_schedule(&pool, &dag, &yaml, &trigger_of(next), &second).await.unwrap_err();
         assert!(err.is::<crate::models::MaxActiveRunsReached>(), "{err:#}");
+        // The refusal names the run that holds the cap.
+        let cap = err.downcast_ref::<crate::models::MaxActiveRunsReached>().unwrap();
+        assert_eq!(cap.holders.iter().map(String::as_str).collect::<Vec<_>>(), [held.as_deref().unwrap()]);
         let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM workflow_runs WHERE schedule_id = $1")
             .bind(&sch)
             .fetch_one(&pool)
@@ -13063,5 +14773,182 @@ mod schedule_fire_tests {
         assert_eq!(slot().await.as_deref(), Some(next));
         assert!(advance_schedule(&pool, &sch, next, later, &now).await.unwrap());
         assert_eq!(slot().await.as_deref(), Some(later));
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "ops")]
+mod started_at_tests {
+    //! When a task's attempt began, live on TEST_DATABASE_URL's database. The
+    //! run is of a runner class of the test's own, so its claims take no other
+    //! test's rows, and no other test's claims take its.
+
+    use super::*;
+    use crate::dag::DagGraph;
+
+    /// Each of the three claims stamps when its attempt began: the plain one,
+    /// the one that counts pools' slots, and the gang's. The end keeps it
+    /// beside `finished_at`, and a retry by hand clears both.
+    #[tokio::test]
+    async fn each_claim_stamps_the_start_of_its_attempt() {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+            eprintln!("TEST_DATABASE_URL unset - skipping a live-datastore test");
+            return;
+        };
+        let pool = init_pool(&url).await.unwrap();
+        let class = format!("started-{}", Uuid::new_v4().simple());
+        let yaml = format!(
+            "name: started\nrunner_class: {class}\ntasks:\n  - name: a\n    command: [\"true\"]\n  \
+             - name: b\n    command: [\"false\"]\n    max_attempts: 1\n    pool: {class}\n  \
+             - name: g\n    command: [\"true\"]\n    gang: {{ size: 2 }}\n"
+        );
+        let dag = DagGraph::from_yaml(&yaml).unwrap();
+        let run = create_run(&pool, &dag, &yaml).await.unwrap();
+        let read = |name: &'static str| {
+            let (pool, run) = (pool.clone(), run.clone());
+            async move {
+                sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
+                    "SELECT status, started_at, finished_at FROM task_runs
+                     WHERE run_id = $1 AND name LIKE $2 ORDER BY id",
+                )
+                .bind(run)
+                .bind(name)
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        let at = |t: &str| chrono::DateTime::parse_from_rfc3339(t).unwrap();
+        let classes = [class.clone()];
+
+        advance_ready_tasks(&pool).await.unwrap();
+        assert_eq!(read("a").await[0].1, None, "a ready task has not started");
+        let before = chrono::Utc::now();
+        // One by the plain claim (no pool is capped), the other by the claim
+        // that counts the pool's one slot, and the gang whole.
+        let plain = claim_ready_classes_nongang(&pool, "w", 1, &classes, &Default::default()).await.unwrap();
+        let caps = std::collections::BTreeMap::from([(class.clone(), 1)]);
+        let pooled = claim_ready_classes_nongang(&pool, "w", 10, &classes, &caps).await.unwrap();
+        let gang = claim_ready_gang(&pool, "w", 2, &classes, &Default::default()).await.unwrap();
+        let after = chrono::Utc::now();
+        assert_eq!((plain.len(), pooled.len(), gang.len()), (1, 1, 2));
+        // A gang's members are `g` and a rank each.
+        for name in ["a", "b", "g%"] {
+            let rows = read(name).await;
+            assert_eq!(rows.len(), if name == "g%" { 2 } else { 1 }, "{name}");
+            for (status, started, _) in rows {
+                assert_eq!(status, "running", "{name}");
+                let started = at(started.as_deref().unwrap_or_else(|| panic!("{name}: no start")));
+                assert!(before <= started && started <= after, "{name}: {started}");
+            }
+        }
+        let members = read("g%").await;
+        assert_eq!(members[0].1, members[1].1, "a gang starts in one claim");
+
+        let claimed: Vec<TaskRun> = plain.into_iter().chain(pooled).collect();
+        let a = claimed.iter().find(|t| t.name == "a").unwrap();
+        assert!(mark_task_succeeded(&pool, &a.id, "w", a.version + 1, None).await.unwrap());
+        let (status, started, finished) = read("a").await.remove(0);
+        assert_eq!(status, "succeeded");
+        assert!(at(&started.unwrap()) <= at(&finished.unwrap()), "the end is after the start");
+
+        // A failure keeps its attempt's start; a retry by hand clears it.
+        let b = claimed.iter().find(|t| t.name == "b").unwrap();
+        assert!(mark_task_failed(&pool, &b.id, "w", b.version + 1, Some("no".into())).await.unwrap());
+        let (status, first, finished) = read("b").await.remove(0);
+        assert_eq!(status, "failed");
+        assert!(first.is_some() && finished.is_some());
+        assert!(retry_task_from_ui(&pool, &b.id).await.unwrap());
+        assert_eq!(read("b").await.remove(0), ("ready".into(), None, None), "reset, it has not started");
+        let again = claim_ready_classes_nongang(&pool, "w", 10, &classes, &caps).await.unwrap();
+        assert_eq!(again.len(), 1);
+        let second = read("b").await.remove(0).1.unwrap();
+        assert!(at(&second) >= at(&first.unwrap()), "the next attempt's own start");
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "ops")]
+mod claim_identity_tests {
+    //! What each claim tells dispatch about the attempt it hands out, live on
+    //! TEST_DATABASE_URL's database, in a runner class of the test's own.
+
+    use super::*;
+    use crate::dag::DagGraph;
+
+    /// The plain claim, the one that counts pools' slots and the gang's each
+    /// give the row's `external_epoch` (a re-armed `defer:` task's, so its
+    /// step names a new remote job) and a logical attempt (R6) that a lost
+    /// worker's recovery keeps and a retry moves on.
+    #[tokio::test]
+    async fn each_claim_gives_the_epoch_and_the_logical_attempt() {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+            eprintln!("TEST_DATABASE_URL unset - skipping a live-datastore test");
+            return;
+        };
+        let pool = init_pool(&url).await.unwrap();
+        let class = format!("identity-{}", Uuid::new_v4().simple());
+        let yaml = format!(
+            "name: identity\nrunner_class: {class}\ntasks:\n  - name: a\n    command: [\"true\"]\n    max_attempts: 5\n  \
+             - name: b\n    command: [\"true\"]\n    pool: {class}\n  \
+             - name: g\n    command: [\"true\"]\n    gang: {{ size: 2 }}\n"
+        );
+        let dag = DagGraph::from_yaml(&yaml).unwrap();
+        let run = create_run(&pool, &dag, &yaml).await.unwrap();
+        advance_ready_tasks(&pool).await.unwrap();
+        // As a deliberate re-arm leaves a deferred task: its next submit is
+        // epoch 3.
+        sqlx::query("UPDATE task_runs SET external_epoch = 3 WHERE run_id = $1")
+            .bind(&run)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let classes = [class.clone()];
+        let caps = std::collections::BTreeMap::from([(class.clone(), 1)]);
+        let plain = claim_ready_classes_nongang(&pool, "w", 1, &classes, &Default::default()).await.unwrap();
+        let pooled = claim_ready_classes_nongang(&pool, "w", 10, &classes, &caps).await.unwrap();
+        let gang = claim_ready_gang(&pool, "w", 2, &classes, &Default::default()).await.unwrap();
+        assert_eq!((plain.len(), pooled.len(), gang.len()), (1, 1, 2));
+        for t in plain.iter().chain(&pooled).chain(&gang) {
+            assert_eq!(t.external_epoch, 3, "{}: the claim's epoch", t.name);
+            assert_eq!(t.logical_attempt, 1, "{}: the first attempt", t.name);
+            assert_eq!(
+                crate::models::idempotency_key(t).as_deref(),
+                Some(format!("{run}:{}:1", t.id).as_str()),
+                "{}", t.name
+            );
+        }
+
+        // `a`'s worker is lost: the re-claim is the same attempt.
+        // Which of the two claims took `a` is the queue's order to say.
+        let a = plain.iter().chain(&pooled).find(|t| t.name == "a").unwrap().clone();
+        let lose = |id: String| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query("UPDATE task_runs SET lease_expires_at = '1970-01-01T00:00:00+00:00' WHERE id = $1")
+                    .bind(&id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                recover_expired_leases(&pool).await.unwrap();
+            }
+        };
+        lose(a.id.clone()).await;
+        let again = claim_ready_classes_nongang(&pool, "w2", 10, &classes, &Default::default()).await.unwrap();
+        let again = again.into_iter().find(|t| t.id == a.id).expect("a again");
+        assert_eq!(again.logical_attempt, 1, "a lost worker's re-claim");
+
+        // A reported failure, retried: a new attempt, greater.
+        let retry_at = chrono::Utc::now().to_rfc3339();
+        assert!(retry_task(&pool, &a.id, "w2", again.version + 1, Some("boom".into()), retry_at, AttemptEnd::Failed)
+            .await
+            .unwrap());
+        let retried = claim_ready_classes_nongang(&pool, "w3", 10, &classes, &Default::default()).await.unwrap();
+        let retried = retried.into_iter().find(|t| t.id == a.id).expect("a retried");
+        assert!(retried.logical_attempt > 1, "a retry: {}", retried.logical_attempt);
+        lose(a.id.clone()).await;
+        let after = claim_ready_classes_nongang(&pool, "w4", 10, &classes, &caps).await.unwrap();
+        let after = after.into_iter().find(|t| t.id == a.id).expect("a after");
+        assert_eq!(after.logical_attempt, retried.logical_attempt, "the pooled claim agrees");
     }
 }

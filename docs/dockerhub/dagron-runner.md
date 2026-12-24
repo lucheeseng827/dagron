@@ -8,6 +8,12 @@
 - **Holds:** no database credentials and no state of the run. A runner that dies loses only the tasks it was running, which an engine puts back to `ready`.
 - **Website:** dagron.dev · **Source / full docs:** github.com/lucheeseng827/dagron · Apache-2.0
 
+## Where it fits
+
+This image runs tasks where the engine is not: it dials `dagron-api` for the tasks of its class, and starts them on its own machine or cluster.
+
+![Where each dagron image runs. Browsers and scripts use dagron-api. An AI agent drives it through dagron-mcp. dagron-ci turns a Git forge's events into runs through dagron-api and reports statuses back; dagron-gitops syncs workflow files from Git into Postgres. dagron-api and dagron-engine share that Postgres. The engine runs each task as a subprocess, container or pod, and dagron-runner takes tasks for other machines by dialling dagron-api. Inside tasks, dagron-ci-exec runs a CI job's steps and the dagron-step images do one job each: sql, spark, mcp, http, fetch, csv and tf.](https://mancube.net/assets/dockerhub/dagron-images.svg)
+
 ## What it does
 
 A task's `runner_class` is its label. A runner registered for `gpu` takes the
@@ -33,7 +39,7 @@ set serves every class, and would race your runners for theirs.
 1. **An admin mints a join token** for the labels the runner will serve. It is shown once:
 
    ```bash
-   curl -b cookies.txt -X POST "$API/api/runners/join-tokens" \
+   curl -b cookies.txt -H "Origin: $API" -X POST "$API/api/runners/join-tokens" \
      -H 'Content-Type: application/json' \
      -d '{"labels": ["gpu"], "max_uses": 1, "ttl_secs": 86400}'
    ```
@@ -47,7 +53,7 @@ set serves every class, and would race your runners for theirs.
    ```yaml
    containers:
      - name: runner
-       image: mancube/dagron-runner:0.12.0
+       image: mancube/dagron-runner:0.13.0
        args: ["run"]
        env:
          - { name: DAGRON_RUNNER_URL, value: "https://dagron.example.com" }
@@ -92,8 +98,8 @@ in `crates/dagron-runner/README.md` in the source.
 | Tag | Meaning |
 |---|---|
 | `latest` | newest stable release |
-| `0.12.0` | pinned version (= current `latest`) |
-| `0.12` | floating minor: newest `0.12.x` |
+| `0.13.0` | pinned version (= current `latest`) |
+| `0.13` | floating minor: newest `0.13.x` |
 
 First published with 0.11.0. Upgrade dagron-api before its runners: an older
 dagron-api refuses the log segments that carry the end of a long task's log.

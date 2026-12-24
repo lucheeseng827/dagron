@@ -172,7 +172,7 @@ it. As an ordinary task, the same export is the variables:
 
 ```yaml
   - name: extract
-    docker_image: mancube/dagron-step-sql:0.12
+    docker_image: mancube/dagron-step-sql:0.13
     command: ["dagron-step-sql"]
     env:
       - { name: SQL_ENGINE,    value: postgres }
@@ -512,7 +512,32 @@ same transports, so every credential and budget rule above holds. Then what to c
 `…_TABLE` (required), `…_SCHEMA` (`schema`, or `db.schema` / `catalog.schema` /
 `project.dataset`; BigQuery needs it), `…_RELATION` (the relation as that side's SQL
 writes it; composed from the two when unset) and `…_WHERE` (the rows, in that side's
-dialect; unset compares the whole relation). `freshet move` renders all of them.
+dialect; unset compares the whole relation). `freshet move` renders all of them. A plain
+name is looked up as its store folds it. One in the store's quotes (`"User"`) is that
+name: a reserved word, or one whose case matters, is given so.
+
+What an "equal" rests on is in the line that says it, and in the report. A `RELATION`
+that is a query is read at the column types of the table named beside it, so a value the
+query gives with more places was rounded to them. And where a `WHERE` is given that
+neither side has a row for, a warning says so: that is equal, and no evidence of anything.
+
+The same check is a step dagron knows, `step: sql-parity`: dagron supplies this image and
+the command, and checks `with:` when the workflow is saved. Each side takes the variables
+above by their names in lower case (`engine`, `dsn`, `user`, `token_type`, `schema`,
+`table`, `relation`, `where`, `timeout_secs`); beside them, `key`, `exclude`,
+`float_digits`, `narrow_rows` and `receipt` are the settings below. The passwords stay out of it, in `env:`:
+
+```yaml
+- name: orders_match
+  step: sql-parity
+  env:
+    - { name: PARITY_SOURCE_PASSWORD, value_from: { secret: OLD_WAREHOUSE_PASSWORD } }
+    - { name: PARITY_TARGET_PASSWORD, value_from: { secret: NEW_WAREHOUSE_PASSWORD } }
+  with:
+    source: { engine: postgres, dsn: "postgresql://reader@old-warehouse/shop", table: orders, where: "day = DATE '{{ ds }}'" }
+    target: { engine: postgres, dsn: "postgresql://reader@new-warehouse/shop", table: orders, where: "day = DATE '{{ ds }}'" }
+    key: [order_id]
+```
 
 **Two numbers per side, computed where the data is**, so nothing else crosses the
 network: the **row count**, which catches a dropped or a duplicated row, and an
@@ -528,7 +553,8 @@ store prints the same way:
 | Family | Compared as |
 |---|---|
 | integers, decimals | the value × 10^scale as an integer, at the larger of the two scales (at most 18 places) |
-| floats (and a `numeric` with no declared scale) | the same, rounded to `PARITY_FLOAT_DIGITS` places (default 6) |
+| floats | the same, rounded to `PARITY_FLOAT_DIGITS` places (default 6) |
+| a Postgres `numeric` with no declared scale | the same, rounded to `PARITY_FLOAT_DIGITS` places, or to the other side's scale if that is larger |
 | boolean | `1` / `0` |
 | date | days since 1970-01-01 |
 | timestamp | microseconds since 1970-01-01 UTC; one with no zone is read as UTC |
@@ -542,16 +568,62 @@ so a target created with its columns in another order still compares.
 be compared (a date against text), is a difference. A type outside the families (JSON,
 arrays, structs, binary, time of day) is refused rather than cast to text and hoped
 for. Not exact by design: floats at `PARITY_FLOAT_DIGITS` places, and stores round an
-exact tie at the last place differently.
+exact tie at the last place differently. On Postgres a float is rounded from its shortest
+decimal text, so a `real` or `double precision` keeps every digit it holds (a direct cast
+to a decimal keeps 6 or 15). That needs a session whose `extra_float_digits` is at least 1:
+the check asks for 2, and where something on the way has set it lower, a query fails at the
+first float that is not printed in full. A Postgres NaN or infinity is compared by its name.
+
+**A column can be left out by name, and the verdict then says so.** `PARITY_EXCLUDE=loaded_at`
+(several with commas between them; `exclude: [loaded_at]` in `with:`) compares it on neither side,
+whether one has it or both do, and whatever its type is. It is for a column that is never the same
+twice, such as the time a row was loaded. Everything else is compared as before: the verdict is
+`equal: 3 row(s), checksum …, not comparing loaded_at`, `parity.json` lists it under `excluded`, and
+a [receipt](#a-receipt-of-the-check) under `left_out`. A name that neither side has is an error, since the column that was meant would be compared.
+
+**A part with no row on either side is equal, and can be named.** Two empty partitions hold the same
+rows, and so do two sides that a load never reached. `PARITY_PARTITIONS` names the parts that are
+expected, each with the predicate its rows are found by:
+
+```yaml
+- name: PARITY_PARTITIONS
+  value: |
+    {"2026-06-01": "dt = DATE '2026-06-01'", "2026-06-02": "dt = DATE '2026-06-02'"}
+```
+
+An equal verdict then reads the target once more, says which have none (`equal: 40 row(s), checksum …,
+with no row for 2026-06-02 (1 of 2 partitions)`) and lists them all in `parity.json`, under
+`empty_partitions`. It is a remark: the exit status is still `0`. A number in place of the object says
+how many there are where they are too many to name, and the verdict says that it did not look.
+[A rebuild's check](../dagron-state/README.md) sets it. `with:` has no key for it.
 
 | Exit | Verdict |
 |---|---|
 | `0` | **shown equal**: one line on stdout, `equal: <n> row(s), checksum <c>` |
 | `2` | **shown different**: row counts, checksums or columns differ; stderr says which |
-| `1` | **not compared**: a side could not be read, or holds a type it will not compare |
+| `1` | **not compared**: a side could not be read, or holds a type it will not compare. Or a [receipt](#a-receipt-of-the-check) was asked for and could not be kept |
 
-With `$DAGRON_ARTIFACTS` set, `parity.json` records both sides' numbers, every column
-and how it was compared, whatever the verdict.
+`parity.json` records both sides' numbers, every column and how it was compared, and the
+`spec` and `digest` that the checksums were made by, whatever the verdict. When that is
+`different`, `reason` says what differs first: `columns`, `row_count`, `checksum`, or `key`
+where the two checksums are the same and the first or the last key is not. The file is one
+of the run's artifacts, under the task's name:
+
+| The task runs | How `parity.json` is kept |
+|---|---|
+| in a container, in a pod or on a remote runner | over the artifact API. Give the task `artifact_api: true`, where the engine's operator offers it ([how](../../docs/HOWTO.md#a-runs-artifacts-from-a-container-artifact_api)): an engine that does not fails the task |
+| on the local executor | in `$DAGRON_ARTIFACTS/<task>/` and in `$DAGRON_ARTIFACTS` itself. They are files that the task wrote: dagron-api serves the first, and [the run's listing](../../docs/API.md#artifacts-encrypted-at-rest--g-c2) has neither. Every parity check of a run writes the second, so where there are two checks, read the first. With `artifact_api: true` the first is over the API here too |
+| on an engine with no artifact store | not at all, and nothing says so |
+
+**The verdict stands without it.** A report that cannot be kept is a warning on stderr, and
+the exit status is the one above. The check waits for the API 5 seconds at most as it
+starts, and 5 as it ends (and one more for each MiB it sends). Where the task has an
+`HTTP_PROXY`, put the API's host in `NO_PROXY`.
+
+**No attempt's report is read as another's.** A check removes what an earlier attempt of the
+task wrote before it compares anything. The API has no delete, so there the report says
+`"verdict": null` until there is a verdict, and still says so if the check ends without one.
+`task` in the report is the task it is of.
 
 **A difference is narrowed to its rows.** Once a partition is shown different, each
 side's rows are bucketed by their hash (4096 buckets, by `MOD`), and the buckets whose
@@ -576,15 +648,121 @@ is already shown different, and it never changes the verdict. When the differing
 buckets hold more than 100,000 rows on a side, it stops at the buckets and says how
 many rows they hold.
 
+**With a key, it is narrowed to keys, and no row is read back.** Set `PARITY_KEY` to the
+columns that name a row (`order_id`, or `day,order_id`), and each side sums its rows'
+digests by range of the key instead. The ranges whose sums differ are cut again until few
+enough rows are left, and those are listed by key and digest alone:
+
+```text
+parity: public.orders and public.orders are not shown equal: both have 1000000 row(s), but their checksums differ (…).
+parity: narrowed to 3 key(s): 1 on the source only, 1 on the target only, 1 changed
+  source only: {"order_id":"2"}
+  target only: {"order_id":"900000"}
+  changed: {"order_id":"77777"}
+```
+
+- **It tells a changed row from one missing and one added**, which the rows alone cannot.
+- **Only keys and digests leave a store**, so only the key's values reach the task's log
+  and `parity.json`. `PARITY_NARROW_ROWS` is then how many keys of each kind are shown.
+- **It reads less, for a key of one whole-number column.** The first question gives the
+  verdict and where the keys lie, in one read; the second reads the partition once more;
+  each one after reads only the ranges that differ, by the column itself, which an index
+  or a file's statistics can answer. A key of any other type, or of several columns, is
+  placed by its digest: it works the same, and reads the partition for each question.
+- **A key that does not name one row** is said, not guessed around: keys that several rows
+  share are listed as `repeated` where those rows differ, and a NULL in a whole-number key
+  stops the narrowing (the verdict stands).
+- Two sides that differ in more places than it lists (100,000 rows a side, 100 ranges at a
+  time) are narrowed to the first of them, and it says how many ranges and rows it left.
+  `complete` in `parity.json` is whether it left none, and saw no side change.
+- **Narrow tables that nothing is writing to.** Each side is read several times, with no
+  snapshot held across the reads. A row written meanwhile into a range that differs is
+  seen: `complete` is `false`, and `why` says so. One written where the two sides had read
+  equal is not named, and `complete` does not know of it.
+
 **The rows shown are the warehouse's own values**, every column of them, in the task's
 log and in `parity.json`. Without narrowing, parity writes only counts and checksums.
 Where the task's logs and artifacts are readable by people the tables are not (or kept
 longer than they are), set `PARITY_NARROW_ROWS=0`: nothing is narrowed, and the log
 and `parity.json` keep only the counts, checksums and columns, no value.
 
+### A receipt of the check
+
+`parity.json` says what came out. A **receipt** is what that rests on: the two relations,
+every column and how it was compared, the queries that the verdict and the keys come from, what
+each side answered them, and the verdict. Whoever is handed one can check it with no database and no access
+to either table. Ask for one with `receipt: true` in `with:`, or `PARITY_RECEIPT=true`. A key
+from a secret signs it:
+
+```yaml
+- name: orders_match
+  step: sql-parity
+  artifact_api: true
+  env:
+    - { name: PARITY_SOURCE_PASSWORD, value_from: { secret: OLD_WAREHOUSE_PASSWORD } }
+    - { name: PARITY_TARGET_PASSWORD, value_from: { secret: NEW_WAREHOUSE_PASSWORD } }
+    - { name: PARITY_RECEIPT_PRIVATE_KEY, value_from: { secret: RECEIPT_KEY } }   # optional
+  with:
+    source: { engine: postgres, dsn: "postgresql://reader@old-warehouse/shop", table: orders }
+    target: { engine: postgres, dsn: "postgresql://reader@new-warehouse/shop", table: orders }
+    key: [order_id]
+    receipt: true
+```
+
+It is kept as `receipt.json`, and its signature as `receipt.sig.json`, under the task's name as
+`parity.json` is, and the check waits for the API as long again for each. `parity.json` has the
+receipt's SHA-256, and so has the task's log. To check it, anywhere:
+
+```text
+$ dagron-step-sql receipt receipt.json receipt.sig.json signer.pub.pem
+different: 300000 rows on the source, 299999 on the target
+  source   postgres orders AS freshet_rows, old-warehouse/shop schema=public, 16.16
+  target   postgres orders AS freshet_rows, new-warehouse/shop schema=public, 18.1
+  columns  4, none rounded
+  keys     1 missing, 0 extra, 1 differ, 0 repeated
+  made     2026-12-22T20:24:47Z to 2026-12-22T20:24:49Z, by dagron-step-sql 0.13.0
+  sha256   67084d3b518da8389f2fa13cb060c886b5ae1687fe80cf203473b4ca7b7e1e1e
+  signed   by the key SHA256:rh/kGeCfnrJ1+bwap71B8JLIYv1skSfcNpD/tx26DCk
+```
+
+It exits with `0` when the receipt is good, `2` when it is not, and `1` when that could not be
+said, as of what stands in a receipt's place where there is none. A good receipt of two
+relations that differ is a good receipt. The image has the command
+too: `docker run --rm -v "$PWD:/r:ro" mancube/dagron-step-sql dagron-step-sql receipt /r/receipt.json`.
+
+- **What that shows.** These are the queries that the rules above give for these columns, they
+  were asked in the order this check asks them, and these answers give this verdict and these
+  keys. That a store gave these answers is what a signature is for: whoever holds the key says
+  so. [The format](../dagron-receipt/src/RECEIPT.md) has the rest of what it does and does not
+  show, how to make a key pair (Ed25519), and how cosign checks a signature.
+- **A check that cannot keep the receipt it was asked for does not succeed**, since something
+  is to rest on it. With no place for it, or a key that does not sign, nothing is compared. Two
+  relations shown equal, and a receipt that then could not be kept, are exit `1`. Shown
+  different, they are still exit `2`.
+- **It holds keys.** With a `key`, a receipt has the key and the digest of every row in the
+  ranges that it listed (up to 100,000 a side), and not only of those that
+  `PARITY_NARROW_ROWS` shows. With that at `0` it lists none, and still has the first and the
+  last key where the key is one whole number. It has each side's `where` too. The signature has
+  none of these. It names the two tables, their stores and their columns, with the row counts, the
+  checksums and the verdict, so it can go where the receipt should not and those may be known.
+- **It says which tables were read.** `from` is the relation as the queries have it. With no
+  `schema` in `with:`, the schema that the store looked in is said beside the store. Where
+  `relation` is set and is not the table that `schema` and `table` name, `columns_of` is that
+  table: its columns were compared, at its types, and a signature then does not say that all the
+  rows of a table were.
+- **With no key** it has the two numbers of each side. The buckets and the rows that a
+  difference is then narrowed to are not in it. With a key or without, it leaves out the queries
+  that read the columns and the version.
+- **With one, a `where` stands in parentheses**, as it does with a `key`: it is a condition, and
+  can end in no `ORDER BY` or `LIMIT`.
+- A check that compared no row leaves no receipt, nor does one that was stopped: the two do not
+  have the same columns, or a side could not be read. No earlier attempt's is left either, in the
+  task's folder. The API has no delete, so there both files stay and say `"receipt": null`.
+
 **Executed against Postgres** (`tests/parity.rs`: a faithful copy equal; a dropped, a
-duplicated and a changed row caught, and each narrowed to that row; NULL against the
-empty string; reordered and widened columns; a missing column; a refused type). CI runs it against the Postgres
+duplicated and a changed row caught, and each narrowed to that row, or to its key among
+150,000 rows; NULL against the
+empty string; reordered and widened columns; a missing column; a refused type; a receipt of each). CI runs it against the Postgres
 `scripts/ci-test.sh` starts. Redshift, Snowflake, BigQuery and Databricks get the same
 canonical forms in their own SQL, pinned by unit tests and written from each vendor's
 documented functions, and not yet run against those services.
@@ -608,7 +786,9 @@ documented functions, and not yet run against those services.
 | `SQL_OUTPUT` | `export` only: where the rows land, a path or an object-store URL — **required** in that mode |
 | `SQL_OUTPUT_FORMAT`, `SQL_OUTPUT_OPTIONS` | `export` only: the format when the suffix does not say it (`csv`, `ndjson`, `parquet`), and its options as YAML (`{ delimiter: ";" }`, `{ row_group_rows: 50000 }`, `{ null_as: NULL }`, the text a NULL is written as, which keeps it apart from an empty string) |
 | `SQL_DUCKDB` | DuckDB only: the CLI to run (default `duckdb` on `PATH`) |
-| `PARITY_SOURCE_…`, `PARITY_TARGET_…`, `PARITY_FLOAT_DIGITS`, `PARITY_NARROW_ROWS` | `parity` only: [see above](#parity-dagron-step-sql-parity) |
+| `PARITY_SOURCE_…`, `PARITY_TARGET_…`, `PARITY_FLOAT_DIGITS`, `PARITY_NARROW_ROWS`, `PARITY_KEY`, `PARITY_EXCLUDE`, `PARITY_PARTITIONS` | `parity` only: [see above](#parity-dagron-step-sql-parity) |
+| `PARITY_RECEIPT`, `PARITY_RECEIPT_PRIVATE_KEY` | `parity` only: `true` keeps [a receipt](#a-receipt-of-the-check), which an Ed25519 key (PEM) signs. **Always pass the key via `value_from: { secret: … }`** |
+| `DAGRON_TASK`, `DAGRON_ARTIFACTS`, `DAGRON_ARTIFACTS_API`, `DAGRON_ARTIFACTS_TOKEN` | set by dagron: where `rows` writes (the second), and where `parity` keeps its files |
 | `LOG_LEVEL` / `RUST_LOG` | how much the step logs, to stderr (default `warn`; `error` for a `scalar` a `when:` reads on Docker or Kubernetes: [Logs](#logs)) |
 
 **A credential inline in the DSN is refused, not warned about.** The engine's

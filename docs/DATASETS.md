@@ -18,6 +18,9 @@ producer workflow                         consumer workflow
 └─────────────────────┘                   └──────────────────────────┘
 ```
 
+> Choosing between a window, a cursor, a batch source, a long-running task
+> and a conversation for a stateful job: [STATEFUL.md](STATEFUL.md).
+
 ## The three pieces
 
 ### 1. `produces:` — declare what a task updates

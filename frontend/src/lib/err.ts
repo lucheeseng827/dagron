@@ -10,6 +10,17 @@ export function errMsg(e: unknown): string {
   return "Something went wrong.";
 }
 
+/// A failed response, its status kept beside the message, for a caller that
+/// answers one status otherwise (`planBytes`'s fallback on `404`/`410`).
+export class HttpStatusError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "HttpStatusError";
+    this.status = status;
+  }
+}
+
 /// The message to show for a failed response.
 ///
 /// `docs/API.md` says handlers answer `{"error": "<message>"}`, and some do — the workflow

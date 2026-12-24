@@ -161,6 +161,11 @@ pub struct MoveOptions {
     /// `PARITY_SOURCE_PASSWORD`, `PARITY_TARGET_DSN`, ….
     #[serde(default)]
     pub parity: TaskEnv,
+    /// Give the parity tasks the run's artifact API, which a container keeps its
+    /// `parity.json` over. Off, because dagron fails such a task on an engine whose
+    /// operator offers none (`DAGRON_ARTIFACT_API_URL`).
+    #[serde(default)]
+    pub artifact_api: bool,
 }
 
 fn default_workflow_name() -> String {
@@ -175,7 +180,7 @@ fn default_sql_command() -> Vec<String> {
     vec!["dagron-step-sql".into()]
 }
 
-fn default_parity_command() -> Vec<String> {
+pub(crate) fn default_parity_command() -> Vec<String> {
     vec!["dagron-step-sql".into(), "parity".into()]
 }
 
@@ -192,6 +197,7 @@ impl Default for MoveOptions {
             unload: TaskEnv::default(),
             load: TaskEnv::default(),
             parity: TaskEnv::default(),
+            artifact_api: false,
         }
     }
 }
@@ -265,9 +271,7 @@ pub fn compile_move(env: &MoveEnvelope) -> Result<DagSpec, MoveCompileError> {
             return Err(MoveCompileError::EnvConflict { kind, name: name.clone() });
         }
         let reserved = |name: &str| match kind {
-            "parity" => ["PARITY_SOURCE_", "PARITY_TARGET_"]
-                .iter()
-                .any(|p| name.strip_prefix(p).is_some_and(|rest| PARITY_RESERVED.contains(&rest))),
+            "parity" => names_a_side(name),
             _ => SQL_RESERVED.contains(&name),
         };
         if let Some(name) = task_env.env.keys().chain(task_env.secret_env.keys()).find(|k| reserved(k)) {
@@ -303,7 +307,7 @@ pub fn compile_move(env: &MoveEnvelope) -> Result<DagSpec, MoveCompileError> {
                     EnvVar { name: "SQL_MODE".into(), value: "script".into(), value_from: None },
                     EnvVar { name: "SQL_STATEMENT".into(), value: step.script(), value_from: None },
                 ];
-                vars.extend(user_env(task_env, &values));
+                vars.extend(user_env(&task_env.env, &task_env.secret_env, &values));
                 let task = unique_task_name(&format!("{label}__{kind}"), &mut taken);
                 tasks.push(TaskSpec {
                     name: task.clone(),
@@ -313,25 +317,14 @@ pub fn compile_move(env: &MoveEnvelope) -> Result<DagSpec, MoveCompileError> {
                     max_attempts: o.max_attempts,
                     timeout_secs: o.timeout_secs,
                     env: vars,
+                    artifact_api: false,
                 });
                 previous = Some(task);
             }
         }
 
-        let mut vars = Vec::new();
-        for (prefix, side) in [("PARITY_SOURCE_", &unit.parity.source), ("PARITY_TARGET_", &unit.parity.target)] {
-            let mut set = |k: &str, v: &str| vars.push(EnvVar { name: format!("{prefix}{k}"), value: v.into(), value_from: None });
-            set("ENGINE", &side.engine);
-            set("TABLE", &side.table);
-            set("RELATION", &side.relation);
-            if let Some(s) = &side.schema {
-                set("SCHEMA", s);
-            }
-            if let Some(w) = &side.predicate {
-                set("WHERE", w);
-            }
-        }
-        vars.extend(user_env(&o.parity, &values));
+        let mut vars = sides_env(&unit.parity.source, &unit.parity.target);
+        vars.extend(user_env(&o.parity.env, &o.parity.secret_env, &values));
         let task = unique_task_name(&format!("{label}__parity"), &mut taken);
         tasks.push(TaskSpec {
             name: task,
@@ -341,17 +334,47 @@ pub fn compile_move(env: &MoveEnvelope) -> Result<DagSpec, MoveCompileError> {
             max_attempts: o.max_attempts,
             timeout_secs: o.timeout_secs,
             env: vars,
+            artifact_api: o.artifact_api,
         });
     }
     Ok(DagSpec { name: o.workflow_name.clone(), tags: o.tags.clone(), tasks })
 }
 
-fn user_env(task_env: &TaskEnv, values: &BTreeMap<&'static str, String>) -> Vec<EnvVar> {
-    task_env
-        .env
+/// Whether `name` is one of the variables [`sides_env`] sets.
+pub(crate) fn names_a_side(name: &str) -> bool {
+    ["PARITY_SOURCE_", "PARITY_TARGET_"]
         .iter()
+        .any(|p| name.strip_prefix(p).is_some_and(|rest| PARITY_RESERVED.contains(&rest)))
+}
+
+/// What a parity task compares, in the variables the step reads its two sides from.
+pub(crate) fn sides_env(source: &ParitySide, target: &ParitySide) -> Vec<EnvVar> {
+    let mut vars = Vec::new();
+    for (prefix, side) in [("PARITY_SOURCE_", source), ("PARITY_TARGET_", target)] {
+        let mut set = |k: &str, v: &str| vars.push(EnvVar { name: format!("{prefix}{k}"), value: v.into(), value_from: None });
+        set("ENGINE", &side.engine);
+        set("TABLE", &side.table);
+        set("RELATION", &side.relation);
+        if let Some(s) = &side.schema {
+            set("SCHEMA", s);
+        }
+        if let Some(w) = &side.predicate {
+            set("WHERE", w);
+        }
+    }
+    vars
+}
+
+/// The caller's own variables: `env` with its placeholders filled, and `secret_env` by
+/// name.
+pub(crate) fn user_env(
+    env: &BTreeMap<String, String>,
+    secret_env: &BTreeMap<String, String>,
+    values: &BTreeMap<&'static str, String>,
+) -> Vec<EnvVar> {
+    env.iter()
         .map(|(k, v)| EnvVar { name: k.clone(), value: expand(v, values), value_from: None })
-        .chain(task_env.secret_env.iter().map(|(k, secret)| EnvVar {
+        .chain(secret_env.iter().map(|(k, secret)| EnvVar {
             name: k.clone(),
             value: String::new(),
             value_from: Some(SecretRef { secret: secret.clone() }),

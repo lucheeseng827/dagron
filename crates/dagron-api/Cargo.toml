@@ -105,6 +105,9 @@ chrono = "0.4"
 uuid = { version = "1", features = ["v4"] }
 serde_yaml = "0.9"
 petgraph = "0.6"
+# A path segment's escapes decoded (the audit's act of a quarantine clear,
+# `routes::audit_ee`): already in the lock, so only this crate's entry moves.
+percent-encoding = "2"
 cron = "0.16"
 # IANA timezone database for DST-safe per-schedule cron (matches the engine).
 chrono-tz = "0.10"

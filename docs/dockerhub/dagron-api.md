@@ -11,15 +11,21 @@
 - **Built with, from 0.11.0:** S3, Google Cloud Storage and Azure Blob, for archived runs (`GC_ARCHIVE_URL`) and the artifact store (`DAGRON_ARTIFACT_URL`); and OTLP span export (`OTEL_EXPORTER_OTLP_ENDPOINT`). Tags through 0.10.x have none of these. An image built with them says so as it starts, on its `configuration resolved` line (`features=…`); one that prints no `features=` there is an earlier one.
 - **Website:** dagron.dev · **Source / full docs:** github.com/lucheeseng827/dagron · Apache-2.0
 
+## Where it fits
+
+This image is the front of the stack: browsers and scripts reach dagron through it, and it shares one Postgres with the engine.
+
+![Operators in a browser and scripts or CI reach dagron-api, which serves the console and REST API; dagron-engine parses and schedules the DAG and runs each task as a local subprocess, Docker container or Kubernetes pod; the two images never call each other and share state through one Postgres.](https://mancube.net/assets/dockerhub/dagron.svg)
+
 ## Tags
 
 | Tag | Notes |
 |---|---|
 | `latest` | newest release |
-| `0.12.0` | pinned version (= current `latest`) |
-| `0.12` | floating minor — newest `0.12.x` |
+| `0.13.0` | pinned version (= current `latest`) |
+| `0.13` | floating minor — newest `0.13.x` |
 
-Pin in production: `mancube/dagron-api:0.12.0`.
+Pin in production: `mancube/dagron-api:0.13.0`.
 
 ## Run
 
@@ -29,7 +35,7 @@ docker run -p 8080:8080 \
   -e DAGRON_JWT_SECRET=replace-with-a-32+char-signing-key \
   -e DAGRON_ADMIN_EMAIL=admin@local \
   -e DAGRON_ADMIN_PASSWORD=replace-with-a-strong-password \
-  mancube/dagron-api:0.12.0
+  mancube/dagron-api:0.13.0
 ```
 
 ## Configuration (env)

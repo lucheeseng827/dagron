@@ -1,8 +1,9 @@
 #!/bin/sh
 # Payment producer — N capture events (default 10). The capture task is
-# idempotent BY KEY (pay_id): an already-applied payment is a no-op, so
-# at-least-once delivery (a crash between run-create and offset-commit
-# redelivers one line) still yields an exactly-once LEDGER.
+# idempotent BY KEY (pay_id): an already-applied payment is a no-op. Each
+# line's run is made once (its offset commits with the run), but a capture
+# task killed after charging and before its success is retried, since a
+# task's effects are at least once; the key still yields an exactly-once LEDGER.
 #   ./05_payments_producer.sh 10 >> data/payments.ndjson
 set -eu
 

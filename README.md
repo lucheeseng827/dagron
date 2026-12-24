@@ -15,12 +15,12 @@ binary, zero infrastructure to get started.
 [![Engine image size](https://img.shields.io/docker/image-size/mancube/dagron-engine?sort=semver&label=engine%20image)](https://hub.docker.com/r/mancube/dagron-engine)
 [![Platforms](https://img.shields.io/badge/platform-linux%2Famd64%20%7C%20arm64-informational)](https://hub.docker.com/r/mancube/dagron-engine)
 
-**Status: released.** The current release is **0.12.0**. Each tagged release
+**Status: released.** The current release is **0.13.0**. Each tagged release
 publishes:
 - multi-arch images (`linux/amd64`, `linux/arm64`): `mancube/dagron-engine`,
   `-engine-localdev`, `-api`, `-gitops` and `-mcp`; the CI service `-ci`, with
   `-ci-exec`; the remote `-runner`; and the task steps `-step-csv`,
-  `-step-fetch`, `-step-http`, `-step-mcp`, `-step-spark`, `-step-sql` and
+  `-step-fetch`, `-step-http`, `-step-kube`, `-step-mcp`, `-step-spark`, `-step-sql` and
   `-step-tf`;
 - an OCI Helm chart, `oci://registry-1.docker.io/mancube/dagron`, listed on
   [Artifact Hub](https://artifacthub.io/packages/search?repo=dagron-workflow);
@@ -33,6 +33,13 @@ control plane and no cluster to operate. Since 0.11 the same engine runs your
 repository's CI ([below](#ci-on-the-same-engine)).
 
 > **Upgrading?** Read [`docs/UPGRADING.md`](docs/UPGRADING.md) first.
+> - **From 0.12.x to 0.13.0:** upgrade the engines first, then dagron-api.
+>   The migrations (SQLite 093–098, Postgres 122–133) add tables, columns,
+>   indexes and functions, and two rewrite existing rows; on Postgres one
+>   index is built `CONCURRENTLY`. Keep action proposals off while versions
+>   are mixed, and read the page's table: some refusals and defaults change
+>   (a script that writes with the session cookie now needs an `Origin` or a
+>   token).
 > - **From 0.11.x to 0.12.0:** upgrade the engines first. The migrations
 >   (SQLite 082–092, Postgres 108–121) only add tables, columns and indexes,
 >   three of the indexes built `CONCURRENTLY` on Postgres. A few task
@@ -86,8 +93,8 @@ dashboard.
     (ships `LocalExecutor` subprocesses, plus Docker and Kubernetes backends
     behind env/feature switches).
   - [`WorkflowSource`](crates/dagron-source/src/source.rs) — *where workflows
-    come from* (ships `FileSource`, `StreamSource` — NDJSON with exactly-once
-    offsets — an in-process `ChannelSource`, and `DirSource`, a watched
+    come from* (ships `FileSource`, `StreamSource` — NDJSON, a run made exactly
+    once per line — an in-process `ChannelSource`, and `DirSource`, a watched
     directory).
 - **Runs anywhere** — no database *server* required: the default build embeds
   SQLite (state lives in a single `workflow.db` file); switch the Cargo
@@ -144,7 +151,7 @@ podman compose   -f compose.quickstart.yaml up -d   # podman ≥ 4.7, provider i
 podman-compose   -f compose.quickstart.yaml up -d   # standalone provider, older podman too
 ```
 
-The images are pinned (`DAGRON_VERSION`, default **0.12.0** — the current
+The images are pinned (`DAGRON_VERSION`, default **0.13.0** — the current
 release). Floating `:latest` is deliberately not the default: a quickstart that
 silently changes under you is worse than one you have to bump.
 
@@ -172,14 +179,10 @@ instead of taking the no-op path. Without the gate that race is the *default* on
 a clean volume: `dagron-api` dies before it listens, and with it goes the console
 and every API client behind it.
 
-The gate is *bounded*: if the engine never opens its management port within
-~60s it releases `dagron-api` anyway rather than deadlock the whole stack on an
-engine that is already failing for its own reasons. That is a deliberate trade —
-a current `dagron-api` retries the create-table race internally, so a degraded
-start still converges — but it means the gate's exit does **not** guarantee the
-engine finished migrating, only that it is worth letting the API try. On an
-unusually slow host a first boot can still lose the race; if it does, bring the
-stack `up` again once the engine is past its migrations.
+The gate is *bounded*: if the engine does not open its management port in 5
+minutes, the gate fails and `dagron-api` is not started, since it reads columns
+the engine's migrations make. Read the engine's log, then run `up -d` again: a
+long migration goes on in the meantime.
 
 Open <http://localhost:8080> and sign in with the seeded dev admin
 (`admin@local` / `dagron-admin` — from the compose file; seeded on first start
@@ -538,9 +541,14 @@ unchanged: one YAML, once, then drain.
 ### Streaming: events in, workflows out
 
 `SOURCE=stream` follows an append-only NDJSON file or named pipe — one workflow
-submission per line, **exactly-once** (the line's offset commits in the same
-datastore transaction as the run it becomes), poison lines dead-lettered
-instead of wedging the stream. Anything that appends lines
+submission per line, poison lines dead-lettered instead of wedging the
+stream. **Exactly once for run creation, at least once for a task's
+effects**: a line's offset commits in the same datastore transaction as the
+run it becomes, so a crash never makes a line's run twice; a task killed
+after its effect and before its success does that effect again, so a task
+that writes outside dagron writes idempotently, by the
+`DAGRON_IDEMPOTENCY_KEY` every task is given
+([`docs/STATEFUL.md`](docs/STATEFUL.md#delivery-for-all-five)). Anything that appends lines
 is a producer (`kafkacat`, `psql COPY`, `tail -f app.log | jq -c`):
 
 ```bash
@@ -551,6 +559,8 @@ echo '{"name":"handle_order","tasks":[{"name":"p","command":["echo","o-1001"]}]}
 
 Semantics, replay/drain modes, and five runnable case studies:
 [`docs/STREAMING.md`](docs/STREAMING.md) + [`examples/streaming/`](examples/streaming/).
+Whether a job wants a stream at all, or a window, a cursor, a long-running
+task or a conversation: [`docs/STATEFUL.md`](docs/STATEFUL.md).
 Managed broker connectors (Kafka, NATS, SQS, Redis) and a CloudEvents webhook
 gateway are not in this build; the seam they plug into is
 ([`SourceFactory`](crates/dagron-source/src/source.rs)), and `SOURCE=stream` is
@@ -734,7 +744,7 @@ something else.
 
 | Not in this build | What this build does instead |
 |---|---|
-| Managed ingestion connectors — Kafka, NATS, SQS, Redis, and the CloudEvents webhook gateway | `SOURCE=stream` follows an NDJSON file or named pipe, at-least-once with a durable offset checkpoint ([STREAMING.md](docs/STREAMING.md)) |
+| Managed ingestion connectors — Kafka, NATS, SQS, Redis, and the CloudEvents webhook gateway | `SOURCE=stream` follows an NDJSON file or named pipe: a run made exactly once per line, its offset committed with the run; a task's effects at least once ([STREAMING.md](docs/STREAMING.md)) |
 | The fleet plane — unit registry, enrolment, cohorts, staged bundle rollout | one unit, driven by `SOURCE=dir` / `stream` / `mqtt` and GitOps sync ([OPERATIONS.md](docs/OPERATIONS.md)) |
 | External dataset events — data landing from CDC, S3 notifications or another orchestrator announcing itself | a small `produces:` task records the dataset once the external load finishes ([DATASETS.md](docs/DATASETS.md)) |
 | Named connections for external compute (`defer.connection:`) | the endpoint rides with the run — `environment:` variables plus `value_from: { secret: … }` ([EXTERNAL_JOBS.md](docs/EXTERNAL_JOBS.md)) |

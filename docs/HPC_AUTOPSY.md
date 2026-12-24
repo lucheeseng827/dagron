@@ -231,6 +231,19 @@ behaviour:
 | `walltime-exceeded` / `cancelled` | platform | – | a cause |
 | `unknown` | unknown | – | a symptom only |
 
+Five of these also come from Kubernetes, read by the Kubernetes executor off the
+task pod's status rather than off what the task printed (the same way
+`sacct`'s `OUT_OF_MEMORY`, `NODE_FAIL` and `PREEMPTED` come from Slurm):
+
+| Kubernetes says | class |
+|---|---|
+| the task's container `OOMKilled` (the line names the task's memory limit, as what it was given: a node short of memory can kill a container below it) | `host-oom` |
+| the pod `Evicted` for node pressure, or a `DisruptionTarget` of `TerminationByKubelet`, `EvictionByEvictionAPI`, `PreemptionByScheduler` or `DeletionByTaintManager` (a `NoExecute` taint, which an operator can put on a node that is fine; ended at once, as a node lost is, even while the pod still says "Running"), also where the pod is then gone | `preemption` |
+| the pod `Evicted` for a limit of its own: an `emptyDir` past its `size:`, ephemeral storage past its limit | `config` |
+| a `DisruptionTarget` of `DeletionByPodGC`, or `NodeLost`: the pod lost with its node (also where the pod is then gone); retried without waiting to see the old pod gone, as the Job controller does | `node-fail` |
+| the pod gone while its task ran, with nothing said of why (a `kubectl delete` looks the same) | `unknown`, `low` |
+| `PodScheduled=False`, `Unschedulable`, for longer than `DAGRON_KUBE_PENDING_SECS` (default 600 s; `0` turns the bound off and the pod waits out `timeout_secs`; a full cluster reads the same as one that never fits) | `unknown` |
+
 ### XIDs: whose fault is it
 
 The split that matters is not "how bad" but **whose fault**:
@@ -318,6 +331,14 @@ Resolution order, most specific first:
 and an unclassified failure, the rule is exactly `attempt < max_attempts`. The
 `retry_on_timeout: false` carve-out still applies first and still wins — a fault
 class never resurrects a deadline kill the author opted out of retrying.
+
+The class those budgets read is the executor's own, where it has one: a
+Kubernetes end (above) is classed from the pod's status, and that class is used
+before anything the task printed. Only where the executor says nothing is the
+output read. A runner hands its engine only the output, so its Kubernetes ends
+are classed from the line its executor wrote there, to the same class: that
+line is the output's last, and is read before any other. For a run
+that is not trusted the class is recorded and decides nothing, either way.
 
 `retry_budgets: { <class>: 0 }` means the attempt that just ran was the last one.
 An unrecognised class name is a **parse error**, not a silently-inert policy —

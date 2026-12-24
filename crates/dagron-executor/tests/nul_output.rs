@@ -35,6 +35,7 @@ impl Executor for WritesNul {
                 success: true,
                 output: "before\na\0b\nafter\n".into(),
                 dropped: 0,
+                fault: None,
             }),
         }
     }
@@ -55,6 +56,7 @@ async fn dispatch(pool: &WorkerPool, command: &str) -> (TaskResult, String) {
         retry_max_delay_secs: None,
         retry_on_timeout: true,
         fence: 7,
+        lease_from: None,
         spec: None,
         teardown: false,
         result_tx,

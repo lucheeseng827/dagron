@@ -5,6 +5,8 @@
 //!   and the always-available `LocalExecutor` (subprocess).
 //! * [`docker_executor`] — run each task in a container (Docker / podman socket).
 //! * `kube_executor` — run each task as a Kubernetes pod (feature `kubernetes`).
+//! * [`fence`] — self-fencing: work whose lease cannot be renewed is
+//!   stopped before the lease can lapse and the task be run elsewhere.
 //! * [`worker`] — the ractor worker pool that dispatches claimed tasks to the
 //!   configured executor and reports results back to the reconcile loop.
 //! * [`pool`] — what an `EXECUTOR=local` pool permits: which programs a task may
@@ -17,12 +19,17 @@ pub mod checkout;
 pub mod docker_executor;
 pub mod images;
 pub mod executor;
+pub mod fence;
 #[cfg(feature = "kubernetes")]
 pub mod kube_budget;
+#[cfg(feature = "kubernetes")]
+mod kube_clearing;
 #[cfg(feature = "kubernetes")]
 pub mod kube_executor;
 #[cfg(feature = "kubernetes")]
 mod kube_log;
+#[cfg(feature = "kubernetes")]
+pub mod kube_sentinel;
 #[cfg(feature = "kubernetes")]
 mod kube_watch;
 mod lines;

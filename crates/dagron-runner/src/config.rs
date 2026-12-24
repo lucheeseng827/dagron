@@ -36,6 +36,9 @@ pub const ENV_OIDC_REQUEST_URL: &str = "DAGRON_RUNNER_OIDC_REQUEST_URL";
 /// `/task/v1/artifacts`: `{DAGRON_RUNNER_URL}/task/v1/artifacts` unless set,
 /// for a task whose network reaches dagron-api by another name.
 pub const ENV_ARTIFACTS_URL: &str = "DAGRON_RUNNER_ARTIFACTS_URL";
+/// Whether the runner fences a session it cannot renew: on unless set to an
+/// off value (see [`dagron_executor::fence`]).
+pub use dagron_executor::fence::ENV_SELF_FENCE;
 
 /// The most tasks a runner runs at once, as dagron-api takes it.
 pub const MAX_CAPACITY: u32 = 256;
@@ -56,6 +59,11 @@ pub struct Config {
     /// dagron-api's `/oidc/token`, as a task reaches it.
     pub oidc_request_url: String,
     pub artifact_api_url: String,
+    /// Whether the work of a session whose heartbeats have gone unanswered
+    /// for half its lease is stopped, and nothing more said of it, before
+    /// the lease can lapse and dagron-api hand its tasks to another runner.
+    /// Off: a failed heartbeat never stops a task, as before.
+    pub self_fence: bool,
 }
 
 impl Config {
@@ -124,6 +132,8 @@ impl Config {
                 || format!("{ENV_DRAIN_TIMEOUT} is a number of seconds, not '{raw}'"),
             )?)),
         };
+        let self_fence = dagron_executor::fence::enabled(get(ENV_SELF_FENCE).as_deref())
+            .with_context(|| format!("{ENV_SELF_FENCE} is on or off"))?;
         Ok(Config {
             url,
             name: get(ENV_NAME),
@@ -136,6 +146,7 @@ impl Config {
             drain_timeout,
             oidc_request_url,
             artifact_api_url,
+            self_fence,
         })
     }
 }
@@ -268,6 +279,18 @@ mod tests {
                 .to_string();
             assert!(e.contains(name), "{name}={bad}: {e}");
         }
+    }
+
+    #[test]
+    fn self_fencing_is_on_unless_set_off() {
+        let url = (ENV_URL, "https://d.example");
+        assert!(read(&[url]).unwrap().self_fence);
+        assert!(read(&[url, (ENV_SELF_FENCE, "on")]).unwrap().self_fence);
+        for off in ["false", "0", "off", "No"] {
+            assert!(!read(&[url, (ENV_SELF_FENCE, off)]).unwrap().self_fence, "{off}");
+        }
+        let e = format!("{:#}", read(&[url, (ENV_SELF_FENCE, "bogus")]).unwrap_err());
+        assert!(e.contains(ENV_SELF_FENCE), "{e}");
     }
 
     #[test]

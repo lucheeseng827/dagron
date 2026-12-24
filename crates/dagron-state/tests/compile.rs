@@ -162,6 +162,7 @@ fn a_planner_failure_is_not_compiled_into_a_run() {
             next_state: None,
             error: Some(PlanError { code: "parse".into(), message: "bad sql".into() }),
             cold: false,
+            warnings: vec![],
         },
         graph: None,
         options: opts(),
@@ -566,4 +567,55 @@ fn a_secret_env_names_the_secret_and_carries_no_value() {
     let task = &spec.tasks[0];
     assert_eq!(task.env_secret("SQL_PASSWORD"), Some("WAREHOUSE_PASSWORD"));
     assert_eq!(task.env_value("SQL_PASSWORD"), None, "a secret is not a literal value");
+}
+
+/// Where the plan is shown (`options.links`): each task carries its model's place
+/// in it, the name percent-encoded, and the plan's own page where no `model_url` is.
+#[test]
+fn links_give_each_task_its_models_place_in_the_plan() {
+    use dagron_state::compile::{is_link, PlanLinks, PLAN_URL_ENV};
+
+    let link_of = |env: &PlanEnvelope, i: usize| {
+        compile(env).unwrap().tasks[i].env.iter().find(|v| v.name == PLAN_URL_ENV).map(|v| v.value.clone())
+    };
+    let mut env = envelope(vec![direct("analytics.stg orders"), direct("b")]);
+    assert_eq!(link_of(&env, 0), None, "no links, no variable");
+
+    env.options.links = Some(PlanLinks {
+        url: Some("https://review.example.com/#/plans/p7".into()),
+        model_url: Some("https://review.example.com/#/plans/p7/{model}".into()),
+    });
+    assert_eq!(link_of(&env, 0).as_deref(), Some("https://review.example.com/#/plans/p7/analytics.stg%20orders"));
+    assert_eq!(link_of(&env, 1).as_deref(), Some("https://review.example.com/#/plans/p7/b"));
+
+    env.options.links = Some(PlanLinks { url: Some("https://review.example.com/#/plans/p7".into()), model_url: None });
+    assert_eq!(link_of(&env, 1).as_deref(), Some("https://review.example.com/#/plans/p7"));
+
+    // The rule `freshet submit` and freshet-plan take a link by.
+    assert!(is_link("HTTPS://a.example/x") && !is_link("https://") && !is_link("https://a.example/<b>"));
+}
+
+#[test]
+fn a_link_that_is_no_link_or_that_env_sets_too_is_refused() {
+    use dagron_state::compile::{PlanLinks, PLAN_URL_ENV};
+
+    let mut env = envelope(vec![direct("a")]);
+    env.options.links = Some(PlanLinks { url: Some("javascript:alert(1)".into()), model_url: None });
+    assert_eq!(
+        compile(&env).unwrap_err().to_string(),
+        "options.links: `url` is not an http(s) link: javascript:alert(1)"
+    );
+    env.options.links = Some(PlanLinks { url: None, model_url: Some("https://review.example.com/#/plans/p7".into()) });
+    assert!(matches!(compile(&env).unwrap_err(), CompileError::BadLink(why) if why.contains("no `{model}`")));
+
+    env.options.links = Some(PlanLinks { url: Some("https://review.example.com/#/plans/p7".into()), model_url: None });
+    env.options.env = BTreeMap::from([(PLAN_URL_ENV.to_string(), "x".to_string())]);
+    assert_eq!(compile(&env).unwrap_err(), CompileError::LinkEnvConflict);
+}
+
+/// An envelope with no links serializes as before: no `links` key in its options.
+#[test]
+fn options_without_links_have_no_links_key() {
+    let value = serde_json::to_value(opts()).unwrap();
+    assert!(value.get("links").is_none(), "{value}");
 }

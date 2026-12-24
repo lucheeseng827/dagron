@@ -51,6 +51,10 @@ pub struct TaskSpec {
     /// compatibility test set an env. `tests/dagron_compat.rs` now does.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env: Vec<EnvVar>,
+    /// Give the task the run's artifact API, for a step that keeps a file from a container.
+    /// dagron fails such a task on an engine that offers none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub artifact_api: bool,
 }
 
 /// One task environment variable, as dagron spells it: a literal `value`, or a

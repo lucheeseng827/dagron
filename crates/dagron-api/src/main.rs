@@ -23,6 +23,8 @@ mod auth;
 // Settings governance (LOW_LATENCY §5): the knob registry, effective-config
 // startup log, and the fleet-drift fingerprint (also surfaced by /api/health).
 mod config;
+// The one guard against a cross-site write with the session cookie.
+mod csrf;
 // The datastore: Postgres, or SQLite for one node.
 mod db;
 mod expand;
@@ -41,6 +43,7 @@ mod one_node_tests;
 mod relay_tests;
 mod pwhash;
 mod ratelimit;
+mod readscope;
 mod relay;
 mod routes;
 mod state;
@@ -119,6 +122,7 @@ async fn api_not_found() -> (axum::http::StatusCode, Json<serde_json::Value>) {
 #[cfg(feature = "sqlite")]
 fn one_node_not_served(app: Router<AppState>) -> Router<AppState> {
     const POSTGRES_ONLY: &[&str] = &[
+        "/api/actions/{*rest}",
         "/api/search",
         "/api/outbox/{*rest}",
         "/api/settings/{*rest}",
@@ -153,11 +157,7 @@ fn one_node_not_served(app: Router<AppState>) -> Router<AppState> {
         "/api/link",
         "/api/link/{*rest}",
         "/api/artifacts/{*rest}",
-        "/api/runners",
-        "/api/runners/{*rest}",
         "/api/audit",
-        "/runner/v1",
-        "/runner/v1/{*rest}",
         "/task/v1/{*rest}",
     ];
     POSTGRES_ONLY
@@ -207,10 +207,45 @@ async fn main() -> Result<()> {
     let cookie_secure = std::env::var("DAGRON_COOKIE_SECURE")
         .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no"))
         .unwrap_or(true);
-    let port: u16 = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8080);
+    // Where it listens: DAGRON_API_ADDR, or every interface at PORT. One that
+    // does not parse stops the start here, before anything is opened.
+    let api_addr = config::api_addr_var(std::env::var("DAGRON_API_ADDR"))?;
+    let port = std::env::var("PORT").ok();
+    let addr = config::listen_addr(api_addr.as_deref(), port.as_deref())?;
+    if api_addr.is_some_and(|a| !a.trim().is_empty()) && port.is_some() {
+        tracing::warn!(
+            %addr,
+            "PORT is set, and DAGRON_API_ADDR says where dagron-api listens: PORT is not read"
+        );
+    }
 
+    // Programmatic artifact store (put/get by key), transparently envelope-
+    // encrypted when a KEK provider is configured (a misconfigured provider
+    // fails startup here rather than silently storing plaintext). Read before
+    // the pool is opened: the action sweeper runs only where there is one,
+    // and the pool is sized for the sweeper only where it runs.
+    let artifact_store = dagron_artifact::store_from_env()
+        .context("configuring the artifact store (DAGRON_ARTIFACT_DIR / KEK provider)")?;
+    if artifact_store.is_some() {
+        let encrypted = matches!(dagron_crypto::provider_from_env(), Ok(Some(_)));
+        info!(encrypted, "artifact API enabled (PUT/GET /api/runs/*/artifacts/*)");
+    }
+    // The action sweeper's settings (`DAGRON_ACTIONS_SWEEP_SECS`,
+    // `DAGRON_ACTIONS_PLAN_RETENTION_DAYS`): a setting that does not read
+    // stops the start.
+    #[cfg(feature = "postgres")]
+    let sweep_settings = routes::actions::sweep::Settings::from_env()?;
     // One pool serves both read and write roles: the primary's. Its knobs,
-    // and the SQLite build's single connection, are `db::connect`'s.
+    // and the SQLite build's single connection, are `db::connect`'s. Its
+    // floor is raised for the sweeper only where the sweeper will run: an
+    // interval above 0 and an artifact store.
+    #[cfg(feature = "postgres")]
+    let pool = db::connect(
+        &database_url,
+        sweep_settings.secs > 0 && artifact_store.is_some(),
+    )
+    .await?;
+    #[cfg(not(feature = "postgres"))]
     let pool = db::connect(&database_url).await?;
     // History read from a read replica where `DATABASE_REPLICA_URL` names one
     // (SCALE_ROADMAP 1.2), chosen read by read (`AppState::reads`). Its lag is
@@ -233,9 +268,6 @@ async fn main() -> Result<()> {
     let identity: Arc<dyn dagron_identity::IdentityProvider> =
         Arc::new(identity::LocalIdentityProvider::new(pool.clone()));
 
-    // Programmatic artifact store (put/get by key), transparently envelope-
-    // encrypted when a KEK provider is configured. A *misconfigured* provider
-    // fails startup here rather than silently storing plaintext.
     // Where the engine keeps task logs: the same setting as its.
     let log_store = dagron_artifact::log_segments::from_env()
         .context("configuring the log store (DAGRON_LOG_STORE)")?
@@ -248,18 +280,21 @@ async fn main() -> Result<()> {
     let relay = Arc::new(relay::Relay::new(
         relay::Settings::from_env().map_err(|why| anyhow::anyhow!(why))?,
     ));
-    let artifact_store = dagron_artifact::store_from_env()
-        .context("configuring the artifact store (DAGRON_ARTIFACT_DIR / KEK provider)")?;
-    if artifact_store.is_some() {
-        let encrypted = matches!(dagron_crypto::provider_from_env(), Ok(Some(_)));
-        info!(encrypted, "artifact API enabled (PUT/GET /api/runs/*/artifacts/*)");
-    }
     // A knob of these that cannot be what it means stops the start: a
     // retention that was mistyped must not read as "keep everything".
     #[cfg(feature = "postgres")]
     let artifact_settings = routes::artifact_index::Settings::from_env()
         .map_err(|why| anyhow::anyhow!(why))
         .context("configuring the artifact routes")?;
+    // How long an action's plan may be executed after it was proposed: read
+    // and checked once, here, so that a mistyped one stops the start, and
+    // kept in the state the proposals read.
+    #[cfg(feature = "postgres")]
+    let action_plan_ttl_secs = dagron_core::action_intent::plan_ttl_secs(
+        auth::env_setting("DAGRON_ACTION_PLAN_TTL_SECS")?.as_deref(),
+    )?;
+    #[cfg(not(feature = "postgres"))]
+    let action_plan_ttl_secs = dagron_core::action_intent::DEFAULT_PLAN_TTL_SECS;
     // Tiered store drain: move locally-captured artifacts to the remote tier
     // under the daily uplink budget. A no-op (`Ok(0)`) for every other store, so
     // the loop is harmless when tiering is off; `DAGRON_ARTIFACT_SYNC_SECS=0`
@@ -309,6 +344,10 @@ async fn main() -> Result<()> {
         .map(|i| i.path.clone())
         .unwrap_or_default();
     let listener_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // The central audit sink, resolved now: one refused as configured (a
+    // bearer to plain http off this machine, say) says so at the start.
+    #[cfg(feature = "enterprise")]
+    routes::audit::init_audit_sink();
     let state = AppState {
         token_cache: Default::default(),
         read_pool: pool.clone(),
@@ -334,6 +373,18 @@ async fn main() -> Result<()> {
         team_caps: Arc::new(dagron_core::inflight::TeamCaps::from_lookup(|key| {
             std::env::var(key).ok()
         })?),
+        // Off unless set; a value that is not on or off stops the start.
+        // Read on the Postgres build alone, which serves the action routes;
+        // a one-node build neither reads nor needs them.
+        #[cfg(feature = "postgres")]
+        action_proposers: auth::ActionProposers::from_env()?,
+        #[cfg(not(feature = "postgres"))]
+        action_proposers: Default::default(),
+        #[cfg(feature = "postgres")]
+        action_limits: auth::ActionLimits::from_env()?,
+        #[cfg(not(feature = "postgres"))]
+        action_limits: Default::default(),
+        action_plan_ttl_secs,
         #[cfg(feature = "postgres")]
         metrics_cache: Arc::new(routes::ops::metrics_cache_from_env()),
         #[cfg(feature = "postgres")]
@@ -346,10 +397,24 @@ async fn main() -> Result<()> {
     // migrations/069), which `db::connect` has applied.
     #[cfg(feature = "postgres")]
     ensure_schemas(&pool).await?;
+    // The licence's cap on runs at once, held on one node as on Postgres:
+    // the engine and dagron-api share the file, and
+    // its table is the engine's enterprise migration, which `db::connect` has
+    // applied. (On Postgres, `ensure_schemas` holds it.)
+    #[cfg(all(feature = "enterprise", feature = "sqlite"))]
+    routes::link::hold_licence_cap(&pool)
+        .await
+        .context("holding the licence's cap on concurrent runs")?;
     // Artifacts that have expired, and uploads that never finished, are
     // deleted on a timer (`DAGRON_ARTIFACT_SWEEP_SECS`): after the table is there.
     #[cfg(feature = "postgres")]
     routes::artifact_index::spawn_sweep(state.clone());
+    // The action sweeper (`DAGRON_ACTIONS_SWEEP_SECS`): settles every
+    // intent, moves an executed one on its apply run, and drops decided
+    // plans past `DAGRON_ACTIONS_PLAN_RETENTION_DAYS`. A setting that does
+    // not read stops the start.
+    #[cfg(feature = "postgres")]
+    routes::actions::sweep::spawn(state.clone(), sweep_settings);
     // Seed a first admin from env (idempotent) so the first login needs no manual
     // DB step. No-op when DAGRON_ADMIN_EMAIL / DAGRON_ADMIN_PASSWORD are unset.
     if let Err(e) = routes::login::bootstrap_admin(&pool).await {
@@ -361,8 +426,9 @@ async fn main() -> Result<()> {
 
     let app = build_app(state, &oidc_path)?;
 
-    let addr = format!("0.0.0.0:{port}");
-    let listener = tokio::net::TcpListener::bind(&addr).await.context("binding listener")?;
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("binding listener on {addr}"))?;
     info!(%addr, "dagron-api listening");
     // It expands workflows when they are saved and run, as the engine does.
     dagron_core::steps::log_default_images();
@@ -536,6 +602,49 @@ fn build_app(state: AppState, oidc_path: &str) -> Result<Router> {
     // answers 501 for it instead (`one_node_not_served`, below).
     #[cfg(feature = "postgres")]
     let app = app
+        // Action intents (docs/AGENT-ACTUATOR.md §8.4): an action workflow
+        // proposed, planned and decided. Only this build saves one. Every
+        // answer is `Cache-Control: no-store` (an intent moves), set by the
+        // outermost layer below (`no_store_on_actions`), so a refusal from a
+        // layer (the body limit, the read-only guard) carries it too.
+        .route(
+            "/api/actions/{name}/propose",
+            post(routes::actions::propose),
+        )
+        .route("/api/actions/intents", get(routes::actions::list_intents))
+        .route(
+            "/api/actions/intents/{id}/plan",
+            get(routes::actions::get_intent_plan),
+        )
+        .route(
+            "/api/actions/intents/{id}",
+            get(routes::actions::get_intent),
+        )
+        .route(
+            "/api/actions/intents/{id}/execute",
+            post(routes::actions::execute),
+        )
+        .route(
+            "/api/actions/intents/{id}/withdraw",
+            post(routes::actions::withdraw),
+        )
+        // A4.3b: a rollback intent, and the quarantine.
+        .route(
+            "/api/actions/intents/{id}/rollback",
+            post(routes::actions::recovery::rollback),
+        )
+        .route(
+            "/api/actions/intents/{id}/confirm-stopped",
+            post(routes::actions::recovery::confirm_stopped),
+        )
+        .route(
+            "/api/actions/quarantine",
+            get(routes::actions::recovery::list_quarantine),
+        )
+        .route(
+            "/api/actions/quarantine/{target}/clear",
+            post(routes::actions::recovery::clear_quarantine),
+        )
         // Global search behind the ⌘K palette (capped, parameterized).
         .route("/api/search", get(routes::search::search))
         // The engine's outbox, handed to dagron-ci.
@@ -688,7 +797,6 @@ fn build_app(state: AppState, oidc_path: &str) -> Result<Router> {
     let app = app.route("/api/artifacts/sync", post(routes::artifacts::sync_artifacts));
     // Remote runners: join tokens, the runners and their sessions,
     // drain and revoke, and the work there is for each label.
-    #[cfg(feature = "postgres")]
     let app = app
         .route("/api/runners", get(routes::runner::admin::list_runners))
         .route("/api/runners/queue", get(routes::runner::admin::queue))
@@ -749,6 +857,12 @@ fn build_app(state: AppState, oidc_path: &str) -> Result<Router> {
             "/task/v1/artifacts/{task}/{name}",
             axum::routing::put(routes::task_artifacts::put).get(routes::task_artifacts::get),
         )
+        // An action's apply run's `plan` task reading its intent's plan,
+        // and nothing else of another run.
+        .route(
+            "/task/v1/artifacts/runs/{run}/{task}/{name}",
+            get(routes::task_artifacts::get_from_run),
+        )
         // Before the console fallback, as /api's: an unknown route here (a
         // name with a `/` in it, say) is a 404 a task can read, never the
         // console's index page taken for an artifact's bytes.
@@ -762,10 +876,8 @@ fn build_app(state: AppState, oidc_path: &str) -> Result<Router> {
     // /api, with its own body ceiling (a task's result carries the end of its
     // output) and RFC 9457 errors. Read as dagron-api starts, so that a
     // setting it cannot read (POOLS above all) stops it here.
-    #[cfg(feature = "postgres")]
     let runner_settings =
         routes::runner::settings_from_env().context("reading the runner protocol's settings")?;
-    #[cfg(feature = "postgres")]
     let runner = Router::new()
         .route("/runner/v1", get(routes::runner::about))
         .route("/runner/v1/register", post(routes::runner::register))
@@ -811,7 +923,8 @@ fn build_app(state: AppState, oidc_path: &str) -> Result<Router> {
 
     let app = app.merge(login);
     #[cfg(feature = "postgres")]
-    let app = app.merge(artifacts).merge(runner);
+    let app = app.merge(artifacts);
+    let app = app.merge(runner);
     // What a one-node (SQLite) build does not serve: a 501 that says so,
     // ahead of the not-found catch-all below, for each family of routes.
     #[cfg(feature = "sqlite")]
@@ -850,8 +963,50 @@ fn build_app(state: AppState, oidc_path: &str) -> Result<Router> {
         .layer(TraceLayer::new_for_http())
         // Dev CORS: permissive. Tighten to the frontend origin in production.
         .layer(CorsLayer::permissive())
-        .with_state(state);
-    Ok(app)
+        // Outermost: every answer of the action routes is never cached,
+        // whichever layer gave it.
+        .layer(axum::middleware::from_fn(no_store_on_actions))
+        .with_state(state.clone());
+    // Outside the router, before it matches anything: a request about a run
+    // the intent path made, by its id, by a caller who does not read its
+    // intent, is asked of a stand-in that names no run, so that the router
+    // and the route answer it as for a run that is not there (`readscope`,
+    // `auth::ACTION_READS_SCOPED`).
+    // The router is this one's fallback, so the layer runs before it routes.
+    // Outermost, before even that: a write the session cookie authenticates
+    // from another site is refused before any route, or any read of who
+    // asks, sees it (`csrf`). Read as dagron-api starts, so a list of
+    // trusted origins that does not parse stops it here.
+    let csrf_policy = csrf::Policy::from_env()
+        .with_context(|| format!("reading {}", csrf::TRUSTED_ORIGINS_SETTING))?;
+    Ok(Router::new()
+        .fallback_service(app)
+        .layer(axum::middleware::from_fn_with_state(
+            state,
+            readscope::scope_run_reads,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::new(csrf_policy),
+            csrf::guard,
+        )))
+}
+
+/// `Cache-Control: no-store` on every answer under `/api/actions/`, a
+/// refusal from any layer included (an intent moves). A one-node build
+/// serves no action route, and its 501 for them is marked the same.
+async fn no_store_on_actions(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let action = req.uri().path().starts_with("/api/actions/");
+    let mut res = next.run(req).await;
+    if action {
+        res.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+    }
+    res
 }
 
 /// Create the tables dagron-api owns, retrying past a concurrent migrator.

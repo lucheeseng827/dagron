@@ -46,7 +46,7 @@ fn validate_with_no_argument_checks_the_repositorys_manifests() {
     assert_eq!(code, Some(0), "stderr: {stderr}");
     assert_eq!(
         stdout,
-        ".dagron/state/prod.yaml: ok (target prod; planner-embed/7; graph of 5 models; plans need \
+        ".dagron/state/prod.yaml: ok (target prod; planner-embed/8; graph of 5 models; plans need \
          --sql; auto-approves up to 3 models)\n"
     );
     assert_eq!(stderr, "", "the shipped example has nothing to warn about");
@@ -162,7 +162,7 @@ fn envelope_takes_no_command_and_its_flags_belong_to_it_alone() {
     assert_eq!(code, Some(1));
     assert!(
         stderr
-            .contains("--tag, --env, --commit, --repo, --ci-run and --restate are for `envelope`"),
+            .contains("--tag, --env, --commit, --repo, --ci-run, --restate and --links are for `envelope`"),
         "{stderr}"
     );
 
@@ -521,4 +521,119 @@ fn a_cold_plan_waits_for_a_reviewer_however_small() {
         .expect(&explained);
     let table = explained.find("| Model |").expect(&explained);
     assert!(warning < table, "{explained}");
+}
+
+/// A warm plan as the planner writes it at contract v8, captured from `freshet plan
+/// --json --sql postgres` after a commit: `daily` reads `eventz`, one edit from
+/// `events`. The edit was to `events`, so the plan rebuilds `events` alone and
+/// `daily`, which meant to read it, is missing: what the warning is for.
+const WARNED_PLAN: &str = r#"{
+  "models": [
+    {
+      "name": "events",
+      "reason": "directly_changed",
+      "unit": "full_model",
+      "depends_on": [],
+      "sql": {
+        "dialect": "postgres",
+        "statements": [
+          "BEGIN",
+          "DROP TABLE IF EXISTS events",
+          "CREATE TABLE events AS\nselect dt, user_id, n, 1 as v from raw_events",
+          "COMMIT"
+        ],
+        "atomic": true
+      }
+    }
+  ],
+  "warnings": [
+    {
+      "code": "undeclared_table",
+      "message": "model `daily` reads `eventz`, which is neither a model nor a declared source: did you mean `events`? It is planned as an external table; strict_refs (--strict-refs) refuses it.",
+      "model": "daily",
+      "table": "eventz",
+      "candidates": [
+        "events"
+      ]
+    }
+  ]
+}"#;
+
+#[test]
+fn a_plan_the_planner_warns_about_waits_for_a_reviewer_however_small() {
+    // One model with nothing the explanation flags of it, under prod's auto_approve of
+    // 3, warm: `small`, were it not for the planner's warning.
+    let (envelope, stderr, code) = run_in(
+        &example(),
+        &["envelope", ".dagron/state/prod.yaml", "-"],
+        WARNED_PLAN,
+    );
+    assert_eq!(code, Some(0), "stderr: {stderr}");
+    let value: serde_json::Value = serde_json::from_str(&envelope).unwrap();
+    assert_eq!(
+        value["plan"]["warnings"][0]["model"], "daily",
+        "the planner's word travels in the envelope"
+    );
+    let (word, stderr, _) = run_in(
+        &example(),
+        &["verdict", ".dagron/state/prod.yaml", "-"],
+        &envelope,
+    );
+    assert_eq!(word, "rebuilds\n");
+    assert_eq!(
+        stderr,
+        "rebuilds: the planner warns: model `daily` reads `eventz`, which is neither a model nor \
+         a declared source: did you mean `events`? It is planned as an external table; \
+         strict_refs (--strict-refs) refuses it.\n"
+    );
+
+    // And the explanation names `daily` before the table that leaves it out.
+    let (explained, _, _) = run_in(&example(), &["explain", "-"], &envelope);
+    let warning = explained.find("> - model `daily` reads `eventz`").expect(&explained);
+    let table = explained.find("| Model |").expect(&explained);
+    assert!(warning < table, "{explained}");
+    assert!(!explained[table..].contains("`daily`"), "the plan leaves it out: {explained}");
+}
+
+/// `--links` is where the plan is shown, as `freshet submit --links` wrote it: each
+/// task carries its model's place in the plan, and the explanation links the plan.
+#[test]
+fn envelope_links_each_task_to_its_model_where_the_plan_is_shown() {
+    let dir = std::env::temp_dir().join(format!("dagron-state-links-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let links = dir.join("links.json");
+    std::fs::write(
+        &links,
+        r#"{"url": "https://review.example.com/#/plans/p7",
+            "model_url": "https://review.example.com/#/plans/p7/{model}"}"#,
+    )
+    .unwrap();
+    let stdout = sample_envelope(&["--links", links.to_str().unwrap()]);
+    let envelope: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(envelope["options"]["links"]["url"], "https://review.example.com/#/plans/p7");
+
+    let (spec, stderr, code) = run_in(&example(), &["plan", "-"], &stdout);
+    assert_eq!(code, Some(0), "stderr: {stderr}");
+    assert!(spec.contains("FRESHET_PLAN_URL"), "{spec}");
+    assert!(spec.contains("https://review.example.com/#/plans/p7/stg_orders"), "{spec}");
+
+    let (explained, _, _) = run_in(&example(), &["explain", "-"], &stdout);
+    assert!(explained.contains("[The plan](<https://review.example.com/#/plans/p7>)"), "{explained}");
+
+    // What is not a link is refused, and so is a file that is not the links.
+    std::fs::write(&links, r#"{"url": "javascript:alert(1)"}"#).unwrap();
+    let plan = std::fs::read_to_string(example().join("sample-plan.json")).unwrap();
+    let args = ["envelope", ".dagron/state/prod.yaml", "-", "--links", links.to_str().unwrap()];
+    let (_, stderr, code) = run_in(&example(), &args, &plan);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("options.links: `url` is not an http(s) link"), "{stderr}");
+    std::fs::write(&links, r#"{"url": 7}"#).unwrap();
+    let (_, stderr, code) = run_in(&example(), &args, &plan);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("is not `freshet submit --links`'s"), "{stderr}");
+    let (_, stderr, code) = run_in(&example(), &["explain", "-", "--links", "x.json"], &plan);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("are for `envelope`"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

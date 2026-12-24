@@ -23,4 +23,4 @@ jobs:
       # The step image has no shell, so it runs as a command, not as the job's
       # container. Pin the same minor version your pipelines run.
       - name: Test every recipe against its samples
-        run: docker run --rm -v "$PWD:/w" -w /w mancube/dagron-step-csv:0.12 dagron-step-csv test
+        run: docker run --rm -v "$PWD:/w" -w /w mancube/dagron-step-csv:0.13 dagron-step-csv test

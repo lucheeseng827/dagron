@@ -111,18 +111,51 @@ export function statusLabel(status: TaskStatus): string {
 /// carries the reason and this turns it into something readable. `runLink` is
 /// set only for a sub-workflow trigger: the child run is navigable.
 ///
-/// A quota wait is the one reason on a `ready` row: the Kubernetes namespace
-/// ResourceQuota refused the pod, so the task went back to the queue instead
-/// of parking, and without the reason it reads as a task nobody is claiming.
+/// A hand-back is the one reason on a `ready` row: the Kubernetes namespace
+/// ResourceQuota refused the pod, the namespace's network sentinel had no pod
+/// up or moved, or the executor's API failed the dispatch, so the task went
+/// back to the queue instead of parking, and without the reason it reads as a
+/// task nobody is claiming. The label names which ([`queuedOn`]).
 export interface WaitingOn {
   /// Short badge text, e.g. "Waiting on dataset".
   label: string;
   /// The specific thing waited on (URI, endpoint, wake time, child run id, or
-  /// the quota's last refusal).
+  /// a hand-back's last refusal).
   detail: string;
   /// Run id to link to, when the thing waited on is a run.
   runLink?: string;
+  /// Set only on a `ready` row handed back to wait: what it waits on, as its
+  /// refusal begins (`dagron_core::quota_wait::waiting_on`).
+  queued?: QueuedOn;
 }
+
+/// What a task handed back to the queue waits on.
+export type QueuedOn = "quota" | "sentinel" | "api";
+
+/// The refusal prefixes the engine reads a hand-back's cause by: those of
+/// crates/dagron-core/src/quota_wait.rs. `npm run check:queued` holds these
+/// to scripts/queued-prefixes.json, which a dagron-core test holds to the
+/// Rust constants. Anything else is quota's.
+export const QUEUED_PREFIXES = {
+  NOT_STARTED: "not started: ",
+  SENTINEL_WAIT: "waiting on the namespace's network sentinel",
+  API_WAIT: "waiting on the executor's API",
+} as const;
+
+export function queuedOn(detail: string | null | undefined): QueuedOn {
+  const { NOT_STARTED, SENTINEL_WAIT, API_WAIT } = QUEUED_PREFIXES;
+  let said = (detail ?? "").trimStart();
+  if (said.startsWith(NOT_STARTED)) said = said.slice(NOT_STARTED.length);
+  if (said.startsWith(SENTINEL_WAIT)) return "sentinel";
+  if (said.startsWith(API_WAIT)) return "api";
+  return "quota";
+}
+
+const QUEUED_LABEL: Record<QueuedOn, string> = {
+  quota: "Waiting on quota",
+  sentinel: "Waiting on network sentinel",
+  api: "Waiting on executor API",
+};
 
 export function waitingOn(
   task:
@@ -140,11 +173,16 @@ export function waitingOn(
     | null
     | undefined,
 ): WaitingOn | null {
-  // A quota wait sits on a `ready` row, so it is checked before the parked
+  // A hand-back sits on a `ready` row, so it is checked before the parked
   // forms. The API sends these fields only while the task is waiting, so
   // unlike a sensor's wake_at there is no stale value to filter out here.
   if (task?.status === "ready" && task.quota_wait_since) {
-    return { label: "Waiting on quota", detail: task.quota_wait_detail || task.quota_wait_since };
+    const queued = queuedOn(task.quota_wait_detail);
+    return {
+      label: QUEUED_LABEL[queued],
+      detail: task.quota_wait_detail || task.quota_wait_since,
+      queued,
+    };
   }
   // Only a live row is parked: a resolved sensor keeps its wake_at/wait_url for
   // the record, and showing "waiting" on a succeeded task would be a lie.

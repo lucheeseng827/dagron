@@ -1657,6 +1657,105 @@ class ClientObservabilityTests(GatewayTestCase):
         self.assertEqual(self.client.list_approvals()[0]["task_name"], "gate")
 
 
+class ClientRunnerTests(GatewayTestCase):
+    def test_list_runners(self):
+        self.respond("GET", "/api/runners", 200, [{"id": "r1", "sessions": [{"live": True}]}])
+        self.assertTrue(self.client.list_runners()[0]["sessions"][0]["live"])
+        req = self.last_request()
+        self.assertEqual((req["method"], req["path"], req["query"], req["body"]), ("GET", "/api/runners", {}, ""))
+
+    def test_runner_queue_joins_labels_and_omits_them_when_unset(self):
+        queue = {"labels": [{"label": "gpu", "ready": 3, "running": 1, "sessions": 1, "capacity": 2}]}
+        self.respond("GET", "/api/runners/queue", 200, queue)
+        self.assertEqual(self.client.runner_queue(labels=["gpu", "linux"]), queue)
+        self.assertEqual(self.last_request()["method"], "GET")
+        self.assertEqual(self.last_request()["query"], {"labels": ["gpu,linux"]})
+
+        self.client.runner_queue()
+        self.assertEqual(self.last_request()["query"], {})
+
+    def test_drain_runner_escapes_the_id(self):
+        self.respond("POST", "/api/runners/r%2F1/drain", 200, {"draining": 2})
+        self.assertEqual(self.client.drain_runner("r/1"), {"draining": 2})
+        req = self.last_request()
+        self.assertEqual((req["method"], req["path"], req["body"]), ("POST", "/api/runners/r%2F1/drain", ""))
+
+    def test_revoke_runner_escapes_the_id(self):
+        self.respond("POST", "/api/runners/r%2F1/revoke", 200, {"revoked": True, "sessions_ended": 1})
+        self.assertEqual(self.client.revoke_runner("r/1")["sessions_ended"], 1)
+        req = self.last_request()
+        self.assertEqual((req["method"], req["path"], req["body"]), ("POST", "/api/runners/r%2F1/revoke", ""))
+
+    def test_create_join_token(self):
+        self.respond("POST", "/api/runners/join-tokens", 201, {"id": "j1", "token": "dgrj_secret"})
+        token = self.client.create_join_token(("gpu", "linux"), max_uses=5, ttl_secs=3600)
+        self.assertEqual(token["token"], "dgrj_secret")
+        self.assertEqual(self.last_request()["method"], "POST")
+        self.assertEqual(
+            json.loads(self.last_request()["body"]),
+            {"labels": ["gpu", "linux"], "max_uses": 5, "ttl_secs": 3600},
+        )
+
+    def test_create_join_token_omits_unset_limits(self):
+        self.respond("POST", "/api/runners/join-tokens", 201, {"id": "j1"})
+        self.client.create_join_token(["gpu"])
+        self.assertEqual(json.loads(self.last_request()["body"]), {"labels": ["gpu"]})
+
+    def test_create_join_token_takes_a_bare_string_as_one_label(self):
+        # Not ["l", "i", "n", "u", "x"]: the server would accept those one-letter
+        # classes and mint a token whose runners never serve `linux`.
+        self.respond("POST", "/api/runners/join-tokens", 201, {"id": "j1"})
+        self.client.create_join_token("linux")
+        self.assertEqual(json.loads(self.last_request()["body"]), {"labels": ["linux"]})
+
+    def test_list_join_tokens(self):
+        self.respond("GET", "/api/runners/join-tokens", 200, [{"id": "j1", "uses": 0}])
+        self.assertEqual(self.client.list_join_tokens()[0]["id"], "j1")
+        req = self.last_request()
+        self.assertEqual((req["method"], req["path"], req["query"]), ("GET", "/api/runners/join-tokens", {}))
+
+    def test_revoke_join_token_escapes_the_id(self):
+        self.respond("POST", "/api/runners/join-tokens/j%2F1/revoke", 200, {"revoked": True})
+        self.assertEqual(self.client.revoke_join_token("j/1"), {"revoked": True})
+        req = self.last_request()
+        self.assertEqual(
+            (req["method"], req["path"], req["body"]), ("POST", "/api/runners/join-tokens/j%2F1/revoke", "")
+        )
+
+    def test_refusals_surface_as_dagron_error(self):
+        # An API token cannot mint: the server answers in plain text, not JSON.
+        msg = "managing API tokens requires signing in with a password, not an API token"
+        self.respond("POST", "/api/runners/join-tokens", 403, msg)
+        with self.assertRaises(DagronError) as cm:
+            self.client.create_join_token(["gpu"])
+        self.assertEqual((cm.exception.status, cm.exception.message), (403, msg))
+
+        self.respond("POST", "/api/runners/join-tokens", 422, "Failed to deserialize the JSON body")
+        with self.assertRaises(DagronError) as cm:
+            self.client.create_join_token(["gpu"], max_uses=5)
+        self.assertEqual(cm.exception.status, 422)
+
+        self.respond("POST", "/api/runners/r1/drain", 403, {"error": "admin group required"})
+        with self.assertRaises(DagronError) as cm:
+            self.client.drain_runner("r1")
+        self.assertEqual((cm.exception.status, cm.exception.message), (403, "admin group required"))
+
+        self.respond("POST", "/api/runners/r1/revoke", 404, {"error": "no such runner"})
+        with self.assertRaises(DagronError) as cm:
+            self.client.revoke_runner("r1")
+        self.assertEqual((cm.exception.status, cm.exception.message), (404, "no such runner"))
+
+        self.respond("POST", "/api/runners/join-tokens/j1/revoke", 404, {"error": "no such join token"})
+        with self.assertRaises(DagronError) as cm:
+            self.client.revoke_join_token("j1")
+        self.assertEqual(cm.exception.status, 404)
+
+        self.respond("GET", "/api/runners", 501, {"error": "not served by a one-node (SQLite) dagron-api"})
+        with self.assertRaises(DagronError) as cm:
+            self.client.list_runners()
+        self.assertEqual(cm.exception.status, 501)
+
+
 class DagSubmitTests(GatewayTestCase):
     def test_dag_submit_posts_yaml_field(self):
         self.respond("POST", "/api/runs", 201, {"run_id": "r-1"})

@@ -117,7 +117,7 @@ offers `tag` and returns the registry whole.
 | `dagron_check_step` | `step`, `with?` | `POST /api/steps/check` — `{ok}` or `{ok: false, error}`, nothing saved, no connection made | read-only |
 
 A spec may run a **step** dagron knows instead of a command: `step: csv-clean`
-(or `sql-export`, `http-extract`, `file-fetch`, `connector`) with its `with:`.
+(or `sql-export`, `sql-parity`, `http-extract`, `file-fetch`, `connector`) with its `with:`.
 `dagron_list_steps` tells an agent which steps there are and what each `with:`
 takes, and `dagron_check_step` runs a `with:` through the step's own rules
 before anything is saved, so an agent writing ETL is not guessing at keys. Both
@@ -710,6 +710,17 @@ fails halfway there is nothing to resume, and nothing that records it happened.
 
 Full example: [`examples/ai/mcp_tool_step.yaml`](../examples/ai/mcp_tool_step.yaml).
 
+A task whose `command[0]` is `dagron-step-mcp` (the bare name, or any path to
+it) and that names no `timeout_secs` is given **15 minutes** by the engine,
+not the 25 s other tasks get, under `DAGRON_MAX_TASK_TIMEOUT_SECS`. A task
+that runs the step through a shell (`sh -c "… && dagron-step-mcp"`) is not
+seen as one, and gets 25 s: give it a `timeout_secs`, as the examples do.
+With `DAGRON_MCP_STEP_TIMEOUT_SECS` unset, the step takes its task's clock as
+its own deadline (30 s past it, so the engine's kill, a timeout that
+`retry_on_timeout` sees, ends a long call). Where it is set, it still ends the
+call at that value, as an ordinary failure: raise it with `timeout_secs` for a
+call that needs longer.
+
 | Env | Purpose |
 |---|---|
 | `DAGRON_MCP_STEP_SERVER` | MCP server program to spawn (**required**, unless a gateway is set) |
@@ -720,7 +731,7 @@ Full example: [`examples/ai/mcp_tool_step.yaml`](../examples/ai/mcp_tool_step.ya
 | `DAGRON_MCP_STEP_ARGS` | JSON **object** of tool arguments (default `{}`) |
 | `DAGRON_MCP_STEP_ARGS_FILE` | read them from a file instead (`-` = stdin) |
 | `DAGRON_MCP_STEP_OUTPUT` | write the result here instead of stdout |
-| `DAGRON_MCP_STEP_TIMEOUT_SECS` | whole-exchange deadline (default 300) |
+| `DAGRON_MCP_STEP_TIMEOUT_SECS` | whole-exchange deadline (default: the task's clock where it is 300 s or longer, else 300) |
 | `LOG_LEVEL` / `RUST_LOG` | how much the step logs, to stderr (default `warn`: stdout is the task's output, and the Docker and Kubernetes executors keep stderr in it too, a warning included). A spawned server's own stderr is the step's, and is there too, whatever the level |
 
 ### Calling through a gateway
@@ -732,7 +743,7 @@ to the real server:
 ```yaml
 env:
   - { name: DAGRON_MCP_STEP_GATEWAY, value: "127.0.0.1:7878" }
-  - { name: DAGRON_MCP_STEP_TOOL, value: "read_file" }
+  - { name: DAGRON_MCP_STEP_TOOL, value: "fs__read_file" }   # as the gateway lists it
   - { name: DAGRON_MCP_STEP_ARGS, value: '{"path": "{{ doc }}"}' }
 ```
 
@@ -744,14 +755,24 @@ the artifact, the approval gate in front of it.
 
 Details worth knowing:
 
+- **Name the tool as the gateway lists it.** The step sends
+  `DAGRON_MCP_STEP_TOOL` as written. MCPdef lists each tool with its server's
+  prefix before it, `<prefix>__<tool>`: the server's `prefix` where it sets
+  one, or else its id, so `fs__read_file` for a server whose id is `fs`.
+  That is its default from 0.7.0 (`tool_namespace = "prefix"`); with
+  `tool_namespace = "off"`, its default before then, it lists each tool by its
+  server's own name. Another gateway may name tools its own way, so list them
+  through it first.
 - **A bare `host:port` is fine** and means `http://host:port/mcp`. A full URL
   keeps its path.
 - **Plain HTTP only.** `https://` is refused rather than silently downgraded.
   The step is meant to reach a loopback or cluster-local gateway; if TLS is in
   the way, terminate it in front of the step.
 - **`DAGRON_MCP_STEP_SERVER` is ignored** when a gateway is set, and the step
-  logs that once. A workflow that already names its server can gain governance by
-  setting one variable on the task, without being edited.
+  logs that once. A workflow that already names its server gains governance by
+  setting one variable on the task, and naming its tool as the gateway lists it:
+  behind MCPdef from 0.7.0, `fs__read_file` where it named `read_file`, unless
+  the gateway sets `tool_namespace = "off"`.
 - **A denial is a task failure with the reason.** A gateway that refuses the call
   answers with an MCP tool error, which this step treats like any other failing
   tool: non-zero exit, the reason in the run's logs, and the engine's retry
@@ -772,8 +793,12 @@ Details worth knowing:
   that 404s without its session id, a chunked SSE answer behind two progress
   notifications, and an IPv6 endpoint.
 
-`module_58` (MCPdef) is the in-house gateway this was built against; any
-Streamable-HTTP MCP gateway that speaks the same wire works — with the one
+[MCPdef](https://github.com/lucheeseng827/mcpdef) is the gateway this was built
+against. From 0.7.0, its deployment guide has a worked recipe: dagron's own MCP server behind
+it, a workflow's steps calling through it under a key of their own, each call in
+its audit ledger, and a step refused the tools that take a workflow's spec
+([A dagron workflow's tool calls](https://github.com/lucheeseng827/mcpdef/blob/main/docs/DEPLOY.md#a-dagron-workflows-tool-calls)).
+Any Streamable-HTTP MCP gateway that speaks the same wire works — with the one
 exception above, that it must be reachable without TLS.
 
 Details worth knowing before you write one:

@@ -49,6 +49,69 @@ pub fn list(items: &[String]) -> String {
     serde_json::to_string(items).expect("a list of strings is JSON")
 }
 
+/// A list column (a runner's or a session's `labels`, a session's
+/// `agents`) as a row reads it: an array on Postgres, the JSON text of one on
+/// SQLite. Select it as [`list_col`] says, and read it with [`items`].
+#[cfg(feature = "postgres")]
+pub type ListCol = Vec<String>;
+#[cfg(feature = "sqlite")]
+pub type ListCol = String;
+
+/// The list column `name` as a `SELECT` reads it into a [`ListCol`]. A
+/// SQLite column written before it held JSON (`agents`, empty by default)
+/// reads as an empty list.
+#[cfg(feature = "postgres")]
+pub fn list_col(name: &str) -> String {
+    name.to_string()
+}
+#[cfg(feature = "sqlite")]
+pub fn list_col(name: &str) -> String {
+    format!("COALESCE(NULLIF({name}, ''), '[]') AS {}", name.rsplit('.').next().unwrap_or(name))
+}
+
+/// The items of a [`ListCol`]. A SQLite value that is not a JSON list of
+/// strings, which nothing here writes, reads as empty.
+#[cfg(feature = "postgres")]
+pub fn items(col: ListCol) -> Vec<String> {
+    col
+}
+#[cfg(feature = "sqlite")]
+pub fn items(col: ListCol) -> Vec<String> {
+    serde_json::from_str(&col).unwrap_or_default()
+}
+
+/// `expr` with its ASCII letters lowered and no others, as
+/// `str::eq_ignore_ascii_case` compares: Postgres's `lower` follows the
+/// database's locale (a Turkish one lowers `I` to `ı`), so it is spelled
+/// out; SQLite's `lower` is ASCII alone.
+#[cfg(feature = "postgres")]
+pub fn ascii_lower(expr: &str) -> String {
+    format!("translate({expr}, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')")
+}
+#[cfg(feature = "sqlite")]
+pub fn ascii_lower(expr: &str) -> String {
+    format!("lower({expr})")
+}
+
+/// What a subquery in `FROM` ends with so the planner keeps it apart from
+/// the outer query and computes each of its columns once a row, rather than
+/// pulling it up and computing an expression again at each mention.
+#[cfg(feature = "postgres")]
+pub const FENCE: &str = " OFFSET 0";
+#[cfg(feature = "sqlite")]
+pub const FENCE: &str = " LIMIT -1 OFFSET 0";
+
+/// The length in bytes of the text `expr`. SQLite's `octet_length` is 3.43
+/// on; a cast to a blob counts its bytes on every version.
+#[cfg(feature = "postgres")]
+pub fn octet_length(expr: &str) -> String {
+    format!("octet_length({expr})")
+}
+#[cfg(feature = "sqlite")]
+pub fn octet_length(expr: &str) -> String {
+    format!("length(CAST({expr} AS BLOB))")
+}
+
 #[cfg_attr(feature = "sqlite", allow(dead_code))]
 fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> T {
     std::env::var(key)
@@ -57,22 +120,68 @@ fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> T {
         .unwrap_or(default)
 }
 
-/// The pool's ceiling: `configured`, and at least 2 where the live-events
-/// listener shares the pool (no `DATABASE_LISTEN_URL`). That listener holds
-/// one of the pool's connections for as long as it listens, so a pool of one
-/// would leave none for requests.
+/// `DATABASE_LISTEN_URL`, trimmed, `None` where unset or blank: read once,
+/// so the pool's size (`pool_max`), the sweeper's floor
+/// (`routes::actions::sweep::spawn`) and the live-events listener
+/// (`stream`) all see the one value. For the production paths alone:
+/// being read once, a test that sets `DATABASE_LISTEN_URL` would change it
+/// for every other test in the binary, or for none; tests must not set it,
+/// and pass the value in instead (as `pool_max` and
+/// `min_pool_for_sweeper` take it).
 #[cfg(feature = "postgres")]
-fn pool_max(configured: u32, listen_url: Option<&str>) -> u32 {
+pub fn listen_url() -> Option<&'static str> {
+    static URL: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    URL.get_or_init(|| {
+        std::env::var("DATABASE_LISTEN_URL")
+            .ok()
+            .map(|url| url.trim().to_string())
+            .filter(|url| !url.is_empty())
+    })
+    .as_deref()
+}
+
+#[cfg(feature = "postgres")]
+/// The fewest connections the write pool may have for the sweeper to run:
+/// a pass holds one, its lock's transaction, for the whole pass, and does
+/// its work on another; two are kept for requests during a pass (which may
+/// take minutes); and where the live-events listener shares the pool
+/// (`listens_apart` false: no `DATABASE_LISTEN_URL`), it holds one more for
+/// as long as it listens. So 5 shared, 4 apart. The pool is never made
+/// smaller (`db::pool_max`).
+pub fn min_pool_for_sweeper(listens_apart: bool) -> u32 {
+    if listens_apart {
+        4
+    } else {
+        5
+    }
+}
+
+/// The pool's ceiling: `configured`, and at least a floor. Where this
+/// replica's action sweeper will run (`wants_sweeper`), the sweeper's own
+/// ([`min_pool_for_sweeper`], so the two never disagree): 5 where the
+/// live-events listener shares the pool (no `DATABASE_LISTEN_URL`), 4
+/// where it listens apart; a pass holds one connection for its lock and
+/// works on another, two are kept for requests, and the listener sharing
+/// the pool holds one while it listens. Elsewhere the floor it always had: 2
+/// shared (the listener's and a request's), 1 apart.
+#[cfg(feature = "postgres")]
+fn pool_max(configured: u32, listen_url: Option<&str>, wants_sweeper: bool) -> u32 {
     let listens_apart = listen_url.is_some_and(|url| !url.trim().is_empty());
-    configured.max(if listens_apart { 1 } else { 2 })
+    let floor = match (wants_sweeper, listens_apart) {
+        (true, apart) => min_pool_for_sweeper(apart),
+        (false, true) => 1,
+        (false, false) => 2,
+    };
+    configured.max(floor)
 }
 
 /// Open the pool, as `DATABASE_URL` names it.
 ///
 /// Pool discipline (LOW_LATENCY R-2). Every knob defaults to the previous
 /// hard-coded behaviour; the low-latency profile is what changes them:
-///  - DAGRON_DB_MAX_CONNECTIONS (default 8; at least 2 without
-///    DATABASE_LISTEN_URL, as `pool_max` says)
+///  - DAGRON_DB_MAX_CONNECTIONS (default 8; at least 5 without
+///    DATABASE_LISTEN_URL and 4 with it where the action sweeper runs
+///    (`wants_sweeper`), 2 and 1 elsewhere, as `pool_max` says)
 ///  - DAGRON_DB_MIN_CONNECTIONS (default 0) — a floor of warm connections;
 ///    also acquired once at startup below, so a replica is never marked
 ///    Ready with a cold pool (market open must not pay TLS + auth
@@ -84,11 +193,18 @@ fn pool_max(configured: u32, listen_url: Option<&str>) -> u32 {
 ///    liveness round trip; the profile turns it off and lets the query
 ///    itself surface a dead connection.
 #[cfg(feature = "postgres")]
-pub async fn connect(database_url: &str) -> Result<Pool> {
-    let db_max = pool_max(
-        env_parse("DAGRON_DB_MAX_CONNECTIONS", 8),
-        std::env::var("DATABASE_LISTEN_URL").ok().as_deref(),
-    );
+pub async fn connect(database_url: &str, wants_sweeper: bool) -> Result<Pool> {
+    let configured: u32 = env_parse("DAGRON_DB_MAX_CONNECTIONS", 8);
+    let db_max = pool_max(configured, listen_url(), wants_sweeper);
+    if db_max > configured {
+        tracing::warn!(
+            configured,
+            floor = db_max,
+            wants_sweeper,
+            "DAGRON_DB_MAX_CONNECTIONS is under this replica's floor, and the pool is made \
+             at the floor instead"
+        );
+    }
     let db_min: u32 = env_parse("DAGRON_DB_MIN_CONNECTIONS", 0).min(db_max);
     let db_acquire_ms: u64 = env_parse("DAGRON_DB_ACQUIRE_TIMEOUT_MS", 10_000).max(50);
     let db_test_before_acquire = std::env::var("DAGRON_DB_TEST_BEFORE_ACQUIRE")
@@ -235,16 +351,42 @@ mod tests {
 mod pg_tests {
     use super::pool_max;
 
-    /// The listener shares the pool unless it has an endpoint of its own:
-    /// sharing it, a pool of one would leave no connection for a request.
+    /// Where the sweeper runs, a pool is never under its floor: 5 where
+    /// the listener shares it (the lock, the pass's work, two for requests,
+    /// the listener), 4 where it has an endpoint of its own. So a pool this
+    /// makes always runs the sweeper.
     #[test]
-    fn a_pool_the_listener_shares_is_never_one() {
-        assert_eq!(pool_max(8, None), 8);
-        assert_eq!(pool_max(1, None), 2);
-        assert_eq!(pool_max(0, None), 2);
-        assert_eq!(pool_max(1, Some(" ")), 2);
-        assert_eq!(pool_max(1, Some("postgres://db:5432/dagron")), 1);
-        assert_eq!(pool_max(0, Some("postgres://db:5432/dagron")), 1);
+    fn a_pool_that_sweeps_is_never_under_the_sweeper_s_floor() {
+        let apart = Some("postgres://db:5432/dagron");
+        assert_eq!(pool_max(8, None, true), 8);
+        assert_eq!(pool_max(8, apart, true), 8);
+        for small in [0, 1, 2, 3, 4] {
+            assert_eq!(pool_max(small, None, true), 5);
+            assert_eq!(pool_max(small, Some(" "), true), 5, "blank is no endpoint");
+        }
+        for small in [0, 1, 2, 3] {
+            assert_eq!(pool_max(small, apart, true), 4);
+        }
+        assert_eq!(pool_max(5, None, true), 5);
+        use super::min_pool_for_sweeper;
+        assert_eq!(min_pool_for_sweeper(false), 5);
+        assert_eq!(min_pool_for_sweeper(true), 4);
+        assert_eq!(pool_max(0, None, true), min_pool_for_sweeper(false));
+        assert_eq!(pool_max(0, apart, true), min_pool_for_sweeper(true));
+    }
+
+    /// Where the sweeper does not run, the floor is the one the pool always
+    /// had: 2 where the listener shares it, 1 apart.
+    #[test]
+    fn a_pool_that_does_not_sweep_keeps_its_old_floor() {
+        let apart = Some("postgres://db:5432/dagron");
+        assert_eq!(pool_max(8, None, false), 8);
+        for small in [0, 1] {
+            assert_eq!(pool_max(small, None, false), 2);
+            assert_eq!(pool_max(small, apart, false), 1.max(small));
+        }
+        assert_eq!(pool_max(0, apart, false), 1);
+        assert_eq!(pool_max(3, None, false), 3);
     }
 }
 

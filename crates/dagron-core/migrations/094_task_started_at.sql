@@ -1,0 +1,13 @@
+-- When a task's latest attempt began: the time a worker claimed it.
+--
+-- `scheduled_at` is when a task became ready (or when it may next be tried),
+-- and `finished_at` when it ended, so the time it ran was nowhere: a step's
+-- runtime could only be read from a log line or from outside dagron. Every
+-- claim, the gang's too, writes this with the lease it takes, and every reset
+-- that clears `finished_at` for the task to run again clears it too, so the
+-- two bracket the latest attempt. A claim for a teardown alone is not an
+-- attempt, and does not move it.
+--
+-- NULL on every existing row, and on a task no worker has claimed: an
+-- approval gate, a sensor, a cache hit.
+ALTER TABLE task_runs ADD COLUMN started_at TEXT;

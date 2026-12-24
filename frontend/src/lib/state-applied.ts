@@ -42,7 +42,8 @@ export function appliedOfSpec(text: string): AppliedPlan | null {
   }
   if (!isObject(spec) || !Array.isArray(spec.tasks)) return null;
   const inputs = spec.tasks.map((t) => (isObject(t) && isObject(t.input) ? t.input : null));
-  const models = inputs.flatMap((i) => (i && typeof i.model === "string" ? [i.model] : []));
+  // A move has a few tasks for each model.
+  const models = [...new Set(inputs.flatMap((i) => (i && typeof i.model === "string" ? [i.model] : [])))];
   if (models.length === 0) return null;
   const block = inputs.find((i) => i && isObject(i.provenance))?.provenance;
   const tags = Array.isArray(spec.tags) ? spec.tags : [];
@@ -50,6 +51,19 @@ export function appliedOfSpec(text: string): AppliedPlan | null {
     from: provenance({ plan: { models: [] }, options: { tags }, provenance: isObject(block) ? block : undefined }),
     models,
   };
+}
+
+/// Whether a spec is the check of what a plan rebuilt: its tasks say which model each
+/// compares. dagron-api records its run under `PLAN_SOURCE` too, and it applied nothing.
+export function isCheckSpec(text: string): boolean {
+  let spec: unknown;
+  try {
+    spec = yaml.load(text);
+  } catch {
+    return false;
+  }
+  const tasks = isObject(spec) && Array.isArray(spec.tasks) ? spec.tasks : [];
+  return tasks.some((t) => isObject(t) && isObject(t.input) && typeof t.input.checked_model === "string");
 }
 
 /// Each run's plan, from `GET /api/runs/specs` — whose groups list every run

@@ -45,19 +45,42 @@ pub async fn stream_run(
 /// Feeds the list pages' live mode: each event carries the affected run_id and
 /// the client coalesces bursts into a debounced list refetch, so idle sessions
 /// cost nothing (no polling) and busy ones are bounded by the client throttle.
+///
+/// A run the intent path made is told of only to a reader of its intent
+/// (`crate::readscope::RunReads`, each run asked once a connection): a run
+/// whose reading cannot be told is left out, so the feed fails closed.
 pub async fn stream_events(
-    _auth: AuthUser,
+    AuthUser(claims): AuthUser,
     State(state): State<AppState>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let rx = state.tx.subscribe();
+    let reads = std::sync::Arc::new(tokio::sync::Mutex::new(crate::readscope::RunReads::new(
+        Some(claims),
+    )));
+    let pool = state.write_pool.clone();
 
-    let stream = BroadcastStream::new(rx).filter_map(|item| match item {
-        // A conversation's inbox woke a runner's claim: no run changed, and
-        // its id is not the list pages' to see.
-        Ok(ev) if ev.run_id.starts_with(dagron_core::conversation::WAKE_PREFIX) => None,
-        Ok(ev) => Some(Ok(event_json(&ev))),
-        Err(_lagged) => Some(Ok(Event::default().event("resync").data("lagged"))),
+    let stream = BroadcastStream::new(rx).then(move |item| {
+        let (reads, pool) = (reads.clone(), pool.clone());
+        async move {
+            match item {
+                // A conversation's inbox woke a runner's claim: no run changed,
+                // and its id is not the list pages' to see.
+                Ok(ev)
+                    if ev
+                        .run_id
+                        .starts_with(dagron_core::conversation::WAKE_PREFIX) =>
+                {
+                    None
+                }
+                Ok(ev) => {
+                    let told = reads.lock().await.reads(&pool, &ev.run_id).await;
+                    told.then(|| Ok(event_json(&ev)))
+                }
+                Err(_lagged) => Some(Ok(Event::default().event("resync").data("lagged"))),
+            }
+        }
     });
+    let stream = stream.filter_map(|told| told);
 
     Sse::new(stream).keep_alive(KeepAlive::default())
 }

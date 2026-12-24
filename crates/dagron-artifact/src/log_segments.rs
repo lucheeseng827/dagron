@@ -512,14 +512,79 @@ impl SegmentStore {
     ) -> Result<Option<String>> {
         let mut text = String::new();
         for name in segments {
-            // A segment the count names and the store has not: the attempt
-            // was begun again since the count was read.
-            match self.get_segment(name).await {
-                Ok(segment) => text.push_str(&segment),
-                Err(e) => return Err(anyhow::Error::new(Moved).context(format!("{e:#}"))),
+            text.push_str(&self.counted_segment(name).await?);
+        }
+        let open = self.open_part(key, segments).await?;
+        if segments.is_empty() && open.is_none() {
+            return Ok(None);
+        }
+        if let Some(open) = open {
+            text.push_str(&open);
+        }
+        if let Some(row) = row {
+            text.push_str(row);
+        }
+        Ok(Some(text))
+    }
+
+    /// The end of a task attempt's log as kept, as [`Self::assemble`] puts
+    /// it together, read from its end: its last `max_chars + 1` characters
+    /// where it is longer than `max_chars` (with `true`), else the whole of
+    /// it. Only the segments the end reaches into are read, newest first, so
+    /// what is held is the end and at most one segment more, however long
+    /// the log. `None` as for [`Self::assemble`].
+    pub async fn assemble_tail(
+        &self,
+        key: &LogKey,
+        segments: &[String],
+        row: Option<&str>,
+        max_chars: usize,
+    ) -> Result<Option<(String, bool)>> {
+        let open = self.open_part(key, segments).await?;
+        if segments.is_empty() && open.is_none() {
+            return Ok(None);
+        }
+        // Newest first.
+        let mut parts: Vec<String> = Vec::new();
+        let mut have = 0usize;
+        for part in [row.map(str::to_string), open].into_iter().flatten() {
+            have += part.chars().count();
+            parts.push(part);
+        }
+        let mut older = segments.iter().rev();
+        while have <= max_chars {
+            let Some(name) = older.next() else { break };
+            let segment = self.counted_segment(name).await?;
+            have += segment.chars().count();
+            parts.push(segment);
+        }
+        let mut text: String = parts.into_iter().rev().collect();
+        let cut = have > max_chars;
+        if cut {
+            let skip = have - (max_chars + 1);
+            if let Some((at, _)) = text.char_indices().nth(skip) {
+                // A copy of the end alone: draining would keep the whole
+                // read's allocation behind it.
+                text = text[at..].to_owned();
             }
         }
-        let open = match self {
+        Ok(Some((text, cut)))
+    }
+
+    /// A segment a reader's count names; one the store has not means the
+    /// attempt was begun again since the count was read ([`Moved`]).
+    async fn counted_segment(&self, name: &str) -> Result<String> {
+        self.get_segment(name)
+            .await
+            .map_err(|e| anyhow::Error::new(Moved).context(format!("{e:#}")))
+    }
+
+    /// The open part after `segments`, as a reader that counted them finds
+    /// it: the next segment's file of a `file://` store, none of a store
+    /// that keeps it in the row. [`Moved`] where the log moved on since the
+    /// count.
+    async fn open_part(&self, key: &LogKey, segments: &[String]) -> Result<Option<String>> {
+        Ok(match self {
             SegmentStore::Dir(_) => {
                 let next = segments.len() as i64;
                 let open = self.read_open(key, next).await?;
@@ -543,17 +608,7 @@ impl SegmentStore {
                 open
             }
             _ => None,
-        };
-        if segments.is_empty() && open.is_none() {
-            return Ok(None);
-        }
-        if let Some(open) = open {
-            text.push_str(&open);
-        }
-        if let Some(row) = row {
-            text.push_str(row);
-        }
-        Ok(Some(text))
+        })
     }
 }
 
@@ -611,6 +666,33 @@ pub async fn kept_logs(
         }
         if let Some(text) = store.assemble(&key, &names, task.log).await? {
             out.insert(task.task_id.to_string(), text);
+        }
+    }
+    Ok(out)
+}
+
+/// The ends of the logs of `tasks` that are kept in `store`, as
+/// [`kept_logs`] has them whole: each its last `max_chars + 1` characters and
+/// `true` where it is longer than `max_chars`, else the whole of it and
+/// `false` ([`SegmentStore::assemble_tail`]). A task's `log` may be its row's
+/// own end, cut to as many: the end of a log is the end of its row.
+pub async fn kept_tails(
+    store: &SegmentStore,
+    tasks: &[TaskRow<'_>],
+    max_chars: usize,
+) -> Result<std::collections::HashMap<String, (String, bool)>> {
+    let mut out = std::collections::HashMap::new();
+    for task in tasks {
+        let key = LogKey::new(task.task_id, task.fence, task.gen);
+        let names: Vec<String> = (0..task.segments).map(|seq| key.segment(seq)).collect();
+        if names.is_empty() && store.open_in_row() {
+            continue;
+        }
+        if let Some(tail) = store
+            .assemble_tail(&key, &names, task.log, max_chars)
+            .await?
+        {
+            out.insert(task.task_id.to_string(), tail);
         }
     }
     Ok(out)
@@ -711,6 +793,71 @@ mod tests {
         store.remove_open(&key, 1).await.unwrap();
         std::fs::remove_file(dir.path().join(&first)).unwrap();
         assert_eq!(store.assemble(&key, &[], None).await.unwrap(), None);
+    }
+
+    /// The end of a kept log is its whole log's end, one character more
+    /// than asked for, read from the newest segment back only as far as it
+    /// reaches: a segment before that is not read, so one gone is not met.
+    #[tokio::test]
+    async fn a_log_s_end_reads_only_the_segments_it_reaches() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SegmentStore::Dir(dir.path().to_path_buf());
+        let key = LogKey::new("t-9", 1, 0);
+        let names = vec![
+            store.put_segment(&key, 0, "aaaa\nbbbb\n").await.unwrap(),
+            store.put_segment(&key, 1, "cccc\ndddd\n").await.unwrap(),
+        ];
+        store.append_open(&key, 2, "eé\n").await.unwrap();
+        let whole = store
+            .assemble(&key, &names, Some("note\n"))
+            .await
+            .unwrap()
+            .unwrap();
+        let n = whole.chars().count();
+        // Long enough: the whole of it, not cut.
+        let all = store
+            .assemble_tail(&key, &names, Some("note\n"), n)
+            .await
+            .unwrap();
+        assert_eq!(all, Some((whole.clone(), false)));
+        // Shorter: its end, one character more than asked, on characters.
+        for max in [0, 3, 6, 9, 12, n - 1] {
+            let (text, cut) = store
+                .assemble_tail(&key, &names, Some("note\n"), max)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(cut, "{max}");
+            assert_eq!(
+                text,
+                whole.chars().skip(n - max - 1).collect::<String>(),
+                "{max}"
+            );
+        }
+        // Its end within the last segment: the first is not read.
+        std::fs::remove_file(dir.path().join(&names[0])).unwrap();
+        let (text, cut) = store
+            .assemble_tail(&key, &names, Some("note\n"), 12)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((text.as_str(), cut), ("dddd\neé\nnote\n", true));
+        // Reaching it: the log moved on.
+        let gone = store
+            .assemble_tail(&key, &names, Some("note\n"), n)
+            .await
+            .unwrap_err();
+        assert!(is_moved(&gone), "{gone:#}");
+        // Through kept_tails, as a reader has its rows.
+        let row = TaskRow {
+            task_id: "t-9",
+            fence: 1,
+            gen: 0,
+            log: Some("note\n"),
+            segments: 2,
+        };
+        let tails = kept_tails(&store, &[row], 4).await.unwrap();
+        assert_eq!(tails["t-9"], ("note\n".to_string(), true));
     }
 
     /// A reader that counted the segments before a close finds the open part

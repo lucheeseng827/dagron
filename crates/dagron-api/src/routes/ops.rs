@@ -45,6 +45,11 @@ pub struct MetricsResponse {
     /// none is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replica: Option<ReadReplica>,
+    /// The action sweeper's and the cross-run plan route's counters, this
+    /// replica's ([`crate::routes::actions::sweep::ActionMetrics`]): the
+    /// Postgres build's alone, as the actions are.
+    #[cfg(feature = "postgres")]
+    pub actions: crate::routes::actions::sweep::ActionMetrics,
 }
 
 /// `replica` in [`MetricsResponse`]: how far behind its primary the read
@@ -178,6 +183,8 @@ pub async fn metrics(
             lag_secs: state.reads.lag().map(|lag| lag.as_secs_f64()),
             serving_history: state.reads.serving_history(),
         }),
+        #[cfg(feature = "postgres")]
+        actions: crate::routes::actions::sweep::action_metrics(),
     }))
 }
 
@@ -256,6 +263,9 @@ pub struct ApprovalArtifact {
 
 #[derive(Serialize)]
 pub struct PendingApproval {
+    /// The action intent whose apply run's gate this is (its plan, blast
+    /// radius and decision are read there); `null` for any other gate.
+    pub intent_id: Option<String>,
     pub run_id: String,
     pub task_id: String,
     pub task_name: String,
@@ -280,6 +290,8 @@ pub struct PendingApproval {
 #[derive(sqlx::FromRow)]
 struct PendingApprovalRow {
     run_id: String,
+    /// The intent whose apply run's gate this is, where it is an action's.
+    intent_id: Option<String>,
     task_id: String,
     task_name: String,
     workflow_name: Option<String>,
@@ -358,6 +370,7 @@ impl PendingApprovalRow {
             })
             .collect();
         PendingApproval {
+            intent_id: self.intent_id,
             run_id: self.run_id,
             task_id: self.task_id,
             task_name: self.task_name,
@@ -383,23 +396,43 @@ pub async fn list_approvals(
 ) -> Result<Json<Vec<PendingApproval>>, StatusCode> {
     // The triggerer as the approval itself reads it (`resolve_approval`), so
     // that what a row says its reader may do is what the reader may do.
-    let rows = sqlx::query_as::<_, PendingApprovalRow>(concat!(
-        "SELECT t.run_id, t.id AS task_id, t.name AS task_name,
+    // A gate of a run the intent path made that the caller does not read is
+    // not listed (`crate::readscope`).
+    let scope = crate::readscope::ActionScope::of(&auth.0);
+    let sql = format!(
+        "{}{} ORDER BY t.scheduled_at ASC NULLS FIRST",
+        concat!(
+            "SELECT t.run_id, wr.action_intent_id AS intent_id, t.id AS task_id, t.name AS task_name,
                 d.name AS workflow_name, t.scheduled_at AS since, t.input,
                 ",
-        control::triggerer_sql!("wr"),
-        " AS triggered_by, t.reset_by
+            control::triggerer_sql!("wr"),
+            " AS triggered_by, t.reset_by
          FROM task_runs t
          JOIN workflow_runs wr ON wr.id = t.run_id
          LEFT JOIN run_triggers rt ON rt.run_id = wr.id
          LEFT JOIN workflow_definitions d ON d.id = wr.definition_id
-         WHERE t.status = 'awaiting_approval'
-         ORDER BY t.scheduled_at ASC NULLS FIRST",
-    ))
-    .fetch_all(&state.read_pool)
-    .await
-    .map_err(internal)?;
-    let mut pending: Vec<PendingApproval> = rows.into_iter().map(|r| r.into_pending(&auth.0)).collect();
+         WHERE t.status = 'awaiting_approval' AND "
+        ),
+        crate::readscope::ActionScope::sql("wr.action_intent_id", 1)
+    );
+    let rows = sqlx::query_as::<_, PendingApprovalRow>(&sql);
+    let rows = crate::readscope::bind_scope!(rows, scope)
+        .fetch_all(&state.read_pool)
+        .await
+        .map_err(internal)?;
+    let mut pending: Vec<PendingApproval> =
+        rows.into_iter().map(|r| r.into_pending(&auth.0)).collect();
+    // An action's gate is answered as its route answers it
+    // (`control::action_run_gate`): not by its proposer or who executed
+    // it, by an approver its decision names alone, while its intent awaits
+    // approval. A viewer or an agent answers none.
+    for p in pending.iter_mut().filter(|p| p.intent_id.is_some()) {
+        let answers = action_gate_answered_by(&state, &auth.0, &p.run_id)
+            .await
+            .map_err(crate::readscope::failed)?;
+        p.can_approve = answers;
+        p.can_reject = answers;
+    }
     // Digests are read fresh each time: they are what an approval is checked
     // against, so a cached one could bless a plan that has since changed.
     for p in &mut pending {
@@ -411,6 +444,34 @@ pub async fn list_approvals(
         }
     }
     Ok(Json(pending))
+}
+
+/// Whether `claims` answers the gate of the apply run `run_id`, by
+/// the rules its route answers it by (`control::action_run_gate`), from
+/// who they are and the intent's state (the origin a request comes from is
+/// the route's to ask).
+async fn action_gate_answered_by(
+    state: &AppState,
+    claims: &crate::auth::SessionClaims,
+    run_id: &str,
+) -> anyhow::Result<bool> {
+    if crate::auth::is_viewer(claims) || crate::auth::is_agent(claims) {
+        return Ok(false);
+    }
+    let Some((intent, executed_by)) =
+        dagron_core::db::action_intent_of_apply_run(&state.write_pool, run_id).await?
+    else {
+        return Ok(false);
+    };
+    if control::not_their_gate(claims, &intent, executed_by.as_deref()).is_err() {
+        return Ok(false);
+    }
+    let approvers: Vec<String> = dagron_core::db::action_decision(&state.write_pool, &intent.id)
+        .await?
+        .and_then(|d| serde_json::from_str(&d.approvers).ok())
+        .unwrap_or_default();
+    Ok(control::not_named(claims, &approvers).is_ok()
+        && intent.state == dagron_core::action_intent::IntentState::AwaitingApproval.as_str())
 }
 
 // ── Dead letters ────────────────────────────────────────────────────────────
@@ -485,6 +546,13 @@ pub async fn redrive_dead_letter(
     // are reads on the same pool the transaction below draws from, so they come
     // first rather than inside it: a redrive never holds one connection while
     // waiting for another.
+    //
+    // A payload named as a compiled action run is not made into a run here:
+    // such a run is made for one intent and moved by it alone (`409
+    // action_run`; the save check would refuse the name too, saying less).
+    if let Some(refusal) = dagron_core::action::dead_letter_action_run_refusal(&id, &dl.payload) {
+        return Err((StatusCode::CONFLICT, refusal));
+    }
     control::parse_and_validate(&dl.payload)?;
     // The run is the caller's, who asked for it, of this dead letter.
     let trigger = control::manual_trigger(&control::caller_identity(&auth.0))
@@ -504,7 +572,7 @@ pub async fn redrive_dead_letter(
         Some(&trigger),
     )
     .await
-    .map_err(control::create_run_refusal)?;
+    .map_err(|e| control::create_run_refusal_for(e, Some(&auth)))?;
     let Some(run_id) = claimed else {
         return Err((
             StatusCode::NOT_FOUND,
@@ -568,6 +636,7 @@ mod approval_authz_tests {
 
     fn row(input: &str, triggered_by: Option<&str>) -> PendingApprovalRow {
         PendingApprovalRow {
+            intent_id: None,
             run_id: "r".into(),
             task_id: "t".into(),
             task_name: "gate".into(),
@@ -682,9 +751,9 @@ mod approval_live_tests {
         }));
         let path = Path((run.to_string(), task.to_string()));
         let r = if approve {
-            control::approve_task(who, State(state.clone()), path, body).await
+            control::approve_task(who, State(state.clone()), path, axum::http::HeaderMap::new(), body).await
         } else {
-            control::reject_task(who, State(state.clone()), path, body).await
+            control::reject_task(who, State(state.clone()), path, axum::http::HeaderMap::new(), body).await
         };
         r.map(|Json(v)| v)
     }
@@ -1350,9 +1419,14 @@ mod stop_live_tests {
     }
 
     async fn cancel(state: &AppState, run: &str) -> (u64, u64) {
-        let Json(did) = control::cancel_run(viewer(), State(state.clone()), Path(run.to_string()))
-            .await
-            .unwrap();
+        let Json(did) = control::cancel_run(
+            viewer(),
+            State(state.clone()),
+            Path(run.to_string()),
+            Default::default(),
+        )
+        .await
+        .unwrap();
         (did.cancelled, did.stopping)
     }
 
@@ -1475,6 +1549,38 @@ mod stop_live_tests {
             }
         }
         assert_eq!(whole, long, "the whole output, window by window");
+    }
+
+    /// R8: the run-wide log view reads the end of a long log on Postgres,
+    /// cut in the query, and says so.
+    #[tokio::test]
+    async fn the_run_log_view_reads_the_end_of_a_long_log() {
+        let Some(state) = test_state("stop-live").await else {
+            return;
+        };
+        let (run, _) = run_of(
+            &state,
+            "  - name: big\n    command: [\"true\"]\n  - name: small\n    command: [\"true\"]\n",
+        )
+        .await;
+        let (big, small) = (
+            task_id(&state, &run, "big").await,
+            task_id(&state, &run, "small").await,
+        );
+        crate::routes::logs::check_the_run_view_reads_each_log_s_end(&state, &run, &big, &small)
+            .await;
+    }
+
+    /// R8: the task view's window, cut in the query on Postgres, answers as
+    /// the window cut from the whole log.
+    #[tokio::test]
+    async fn the_task_log_window_is_cut_in_the_query() {
+        let Some(state) = test_state("stop-live").await else {
+            return;
+        };
+        let (run, _) = run_of(&state, "  - name: one\n    command: [\"true\"]\n").await;
+        let task = task_id(&state, &run, "one").await;
+        crate::routes::logs::check_the_task_window_is_cut_in_the_query(&state, &run, &task).await;
     }
 
     /// A cancel asks the task a worker holds, and says so. The run and the
@@ -2146,9 +2252,14 @@ tasks:
         let cancelled = control::submit_yaml_as(&state, &yaml, &yaml, &params, None)
             .await
             .unwrap();
-        let Json(r) = control::cancel_run(caller(), State(state.clone()), Path(cancelled.clone()))
-            .await
-            .unwrap();
+        let Json(r) = control::cancel_run(
+            caller(),
+            State(state.clone()),
+            Path(cancelled.clone()),
+            Default::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(r.cancelled, 1);
 
         // One drain sees both runs: only the running one is handed out.
@@ -2858,6 +2969,283 @@ tasks:
         }
     }
 
+    /// On Postgres, in the build that takes `params`: a run with a task that
+    /// names an action class's account is not rerun with `params` (they would
+    /// become its `input:`, whose keys reach the pod's environment). Refused
+    /// whole: the run stays as it ended and no task's input changes.
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn a_rerun_s_params_are_refused_for_a_run_with_an_action_account() {
+        let Some(state) = test_state("run-again-params-action").await else {
+            return;
+        };
+        let name = format!("again-{}", uuid::Uuid::new_v4().simple());
+        let (run, tasks) = failed_chain(&state, &format!("name: {name}\n")).await;
+        // Task b, as stored, names an action account (a row written so: the
+        // save refuses a hand-written one, but a compiled run has them).
+        let input: String = sqlx::query_scalar("SELECT input FROM task_runs WHERE id = $1")
+            .bind(&tasks[1])
+            .fetch_one(&state.write_pool)
+            .await
+            .unwrap();
+        let mut spec: serde_json::Value = serde_json::from_str(&input).unwrap();
+        spec["service_account"] = serde_json::json!("dagron-action-k8s-scale");
+        sqlx::query("UPDATE task_runs SET input = $1 WHERE id = $2")
+            .bind(spec.to_string())
+            .bind(&tasks[1])
+            .execute(&state.write_pool)
+            .await
+            .unwrap();
+        let before: Vec<String> = {
+            let mut v = Vec::new();
+            for task in &tasks {
+                v.push(
+                    sqlx::query_scalar("SELECT input FROM task_runs WHERE id = $1")
+                        .bind(task)
+                        .fetch_one(&state.write_pool)
+                        .await
+                        .unwrap(),
+                );
+            }
+            v
+        };
+
+        let body = rerun_body(serde_json::json!({ "params": { "dagron_x": "y" } }));
+        let (code, said) = control::rerun_run(caller(), State(state.clone()), Path(run.clone()), body)
+            .await
+            .err()
+            .expect("refused");
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{said}");
+        assert!(said.contains("dagron-action-k8s-scale"), "{said}");
+        let status: String = sqlx::query_scalar("SELECT status FROM workflow_runs WHERE id = $1")
+            .bind(&run)
+            .fetch_one(&state.write_pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "failed", "nothing was set running");
+        for (task, was) in tasks.iter().zip(&before) {
+            let input: String = sqlx::query_scalar("SELECT input FROM task_runs WHERE id = $1")
+                .bind(task)
+                .fetch_one(&state.write_pool)
+                .await
+                .unwrap();
+            assert_eq!(&input, was, "no task's input changed");
+        }
+
+        // Without `params`, it is rerun as any run is.
+        let Json(did) =
+            control::rerun_run(caller(), State(state.clone()), Path(run.clone()), rerun_body(serde_json::json!({})))
+                .await
+                .unwrap();
+        assert_eq!(did.rerun, 3);
+    }
+
+    /// On Postgres: a run compiled from an action workflow is not resubmitted
+    /// (a copy would be an apply nobody planned or approved: the action is
+    /// triggered again instead), and nothing is made. Nor is it run again in
+    /// place by a person: a rerun, a retry and a clear are `409 action_run`
+    /// (it is moved by its intent alone), and the run stays as it ended; a
+    /// dead letter holding one is not redriven. The engine's own run-again
+    /// (`dagron_core::db`) still sets it running.
+    #[tokio::test]
+    async fn a_compiled_action_run_is_not_resubmitted_or_run_again_by_a_person() {
+        let Some(state) = test_state("action-resubmit").await else {
+            return;
+        };
+        let wf = dagron_core::action::parse(include_str!("../../../../examples/actions/k8s_scale.yaml"))
+            .unwrap()
+            .unwrap();
+        let compiled = wf.apply_run(Some(&wf.action.approval)).unwrap();
+        let yaml = compiled.yaml().to_string();
+        let digest = "a".repeat(64);
+        let target = uuid::Uuid::new_v4().simple().to_string();
+        let params: BTreeMap<String, String> = [
+            ("namespace", "shop"),
+            ("kind", "Deployment"),
+            ("name", target.as_str()),
+            ("replicas", "6"),
+            ("intent_id", "int-1"),
+            ("plan_run", "run-plan"),
+            ("plan_digest", digest.as_str()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let dag = dagron_core::dag::DagGraph::from_compiled_yaml_with_params(&compiled, &params).unwrap();
+        let run = dagron_core::db::create_run(&state.write_pool, &dag, &yaml).await.unwrap();
+
+        // This test's own target's apply runs alone: the live tests share
+        // one database, and others make apply runs at once.
+        let key = format!("k8s:shop/Deployment/{target}");
+        let applies = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM workflow_runs r JOIN workflow_definitions d ON d.id = r.definition_id
+                  WHERE d.name = $1 AND r.concurrency_key = $2",
+            )
+            .bind(dagron_core::action::APPLY_DAG)
+            .bind(&key)
+            .fetch_one(&state.write_pool)
+            .await
+            .unwrap()
+        };
+        let before = applies().await;
+        let (code, why) = control::resubmit_run(caller(), State(state.clone()), Path(run.clone()))
+            .await
+            .err()
+            .expect("refused");
+        assert_eq!(code, StatusCode::CONFLICT, "{why}");
+        assert!(why.contains("compiled action runs are not resubmitted"), "{why}");
+        assert_eq!(applies().await, before, "no run made");
+        let mine: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM task_runs WHERE run_id = $1")
+            .bind(&run)
+            .fetch_one(&state.write_pool)
+            .await
+            .unwrap();
+
+        // Ended (failed), and asked to run again in place: refused. One row
+        // a statement: the live tests share a database.
+        let names: Vec<String> = sqlx::query_scalar("SELECT name FROM task_runs WHERE run_id = $1")
+            .bind(&run)
+            .fetch_all(&state.write_pool)
+            .await
+            .unwrap();
+        assert_eq!(names.len() as i64, mine);
+        for name in &names {
+            let set = if name == "plan" { "status = 'failed', attempt = 1" } else { "status = 'skipped'" };
+            sqlx::query(&format!("UPDATE task_runs SET {set} WHERE run_id = $1 AND name = $2"))
+                .bind(&run)
+                .bind(name)
+                .execute(&state.write_pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query("UPDATE workflow_runs SET status = 'failed', finished_at = '2026-01-01T00:00:05Z' WHERE id = $1")
+            .bind(&run)
+            .execute(&state.write_pool)
+            .await
+            .unwrap();
+        let plan_task: String =
+            sqlx::query_scalar("SELECT id FROM task_runs WHERE run_id = $1 AND name = 'plan'")
+                .bind(&run)
+                .fetch_one(&state.write_pool)
+                .await
+                .unwrap();
+        let status = || async {
+            sqlx::query_scalar::<_, String>("SELECT status FROM workflow_runs WHERE id = $1")
+                .bind(&run)
+                .fetch_one(&state.write_pool)
+                .await
+                .unwrap()
+        };
+        // With `params` too: the action run is refused first, `409
+        // action_run`, never the params' `400`.
+        for whole in [
+            serde_json::json!({}),
+            serde_json::json!({ "from": "all" }),
+            serde_json::json!({ "params": { "x": "y" } }),
+            serde_json::json!({ "params": "not an object" }),
+        ] {
+            let (code, why) = control::rerun_run(
+                caller(),
+                State(state.clone()),
+                Path(run.clone()),
+                rerun_body(whole),
+            )
+            .await
+            .err()
+            .expect("refused");
+            assert_eq!(code, StatusCode::CONFLICT, "{why}");
+            assert!(
+                why.starts_with(dagron_core::action::ACTION_RUN_PREFIX),
+                "{why}"
+            );
+            assert!(why.contains("driven by its intent"), "{why}");
+        }
+        let (code, why) = control::retry_task(
+            caller(),
+            State(state.clone()),
+            Path((run.clone(), plan_task.clone())),
+        )
+        .await
+        .err()
+        .expect("refused");
+        assert_eq!(code, StatusCode::CONFLICT, "{why}");
+        assert!(
+            why.starts_with(dagron_core::action::ACTION_RUN_PREFIX),
+            "{why}"
+        );
+        let (code, why) = control::clear_task(
+            caller(),
+            State(state.clone()),
+            Path((run.clone(), plan_task.clone())),
+        )
+        .await
+        .err()
+        .expect("refused");
+        assert_eq!(code, StatusCode::CONFLICT, "{why}");
+        assert!(
+            why.starts_with(dagron_core::action::ACTION_RUN_PREFIX),
+            "{why}"
+        );
+        assert_eq!(status().await, "failed", "nothing was set running");
+        let attempt: i64 = sqlx::query_scalar("SELECT attempt FROM task_runs WHERE id = $1")
+            .bind(&plan_task)
+            .fetch_one(&state.write_pool)
+            .await
+            .unwrap();
+        let plan_status: String = sqlx::query_scalar("SELECT status FROM task_runs WHERE id = $1")
+            .bind(&plan_task)
+            .fetch_one(&state.write_pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            (plan_status.as_str(), attempt),
+            ("failed", 1),
+            "no task was put back"
+        );
+
+        // A dead letter holding a compiled run is not redriven, and stays.
+        let dl = format!("dl-{}", uuid::Uuid::new_v4().simple());
+        sqlx::query(
+            "INSERT INTO dead_letters
+                (id, payload, error, source, failures, first_seen_at, last_error_at)
+             VALUES ($1, $2, 'upstream timed out', 'redis', 3,
+                     '2026-01-01T00:00:00+00:00', '2026-01-02T00:00:00+00:00')",
+        )
+        .bind(&dl)
+        .bind(&yaml)
+        .execute(&state.write_pool)
+        .await
+        .unwrap();
+        let (code, why) = redrive_dead_letter(caller(), State(state.clone()), Path(dl.clone()))
+            .await
+            .err()
+            .expect("refused");
+        assert_eq!(code, StatusCode::CONFLICT, "{why}");
+        assert!(
+            why.starts_with(dagron_core::action::ACTION_RUN_PREFIX),
+            "{why}"
+        );
+        let kept: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dead_letters WHERE id = $1")
+            .bind(&dl)
+            .fetch_one(&state.write_pool)
+            .await
+            .unwrap();
+        assert_eq!(kept, 1, "the dead letter stays");
+        sqlx::query("DELETE FROM dead_letters WHERE id = $1")
+            .bind(&dl)
+            .execute(&state.write_pool)
+            .await
+            .unwrap();
+
+        // The engine's own run-again is not asked: its recovery still works.
+        let reset = dagron_core::db::retry_task_from_ui_by(&state.write_pool, &plan_task, None)
+            .await
+            .unwrap();
+        assert!(reset, "the engine's retry puts the task back");
+        assert_eq!(status().await, "running");
+    }
+
     /// On Postgres, in the build that takes `params`: a whole rerun's reach
     /// every task it puts back, the ones that succeeded among them.
     #[cfg(feature = "enterprise")]
@@ -3253,9 +3641,14 @@ tasks:
         .await
         .unwrap();
 
-        let Json(r) = control::cancel_run(caller(), State(state.clone()), Path(run_id.clone()))
-            .await
-            .unwrap();
+        let Json(r) = control::cancel_run(
+            caller(),
+            State(state.clone()),
+            Path(run_id.clone()),
+            Default::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(r.cancelled, 2, "the parked gate and the task behind it");
         let status: String = sqlx::query_scalar("SELECT status FROM workflow_runs WHERE id = $1")
             .bind(&run_id)
@@ -3263,14 +3656,25 @@ tasks:
             .await
             .unwrap();
         assert_eq!(status, "cancelled");
-        let Json(r) = control::cancel_run(caller(), State(state.clone()), Path(run_id.clone()))
-            .await
-            .unwrap();
+        let Json(r) = control::cancel_run(
+            caller(),
+            State(state.clone()),
+            Path(run_id.clone()),
+            Default::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(r.cancelled, 0, "a second cancel finds nothing to call off");
         assert_eq!(completed_events(&state, &run_id).await, ["cancelled"]);
-        match control::cancel_run(caller(), State(state.clone()), Path("no-such-run".into())).await
+        match control::cancel_run(
+            caller(),
+            State(state.clone()),
+            Path("no-such-run".into()),
+            Default::default(),
+        )
+        .await
         {
-            Err(code) => assert_eq!(code, StatusCode::NOT_FOUND),
+            Err((code, _)) => assert_eq!(code, StatusCode::NOT_FOUND),
             Ok(_) => panic!("cancelling a run that does not exist answered 200"),
         }
 
@@ -5164,6 +5568,17 @@ pub(crate) mod redrive_tests {
             relay: Arc::new(crate::relay::Relay::new(Default::default())),
             inflight: dagron_core::inflight::Caps::OFF,
             team_caps: Arc::new(dagron_core::inflight::TeamCaps::off()),
+            // The live tests of the action routes propose: on, for any
+            // session but a viewer's, as an operator would say it (`*`).
+            action_proposers: crate::auth::ActionProposers::from_values(
+                Some("on"),
+                Some(crate::auth::ActionProposers::ANY),
+            )
+            .unwrap(),
+            // No cap on open intents: the live tests share a database, and
+            // propose on one target from many tests at once.
+            action_limits: crate::auth::ActionLimits::OFF,
+            action_plan_ttl_secs: dagron_core::action_intent::DEFAULT_PLAN_TTL_SECS,
             metrics_cache: Arc::new(dagron_core::gauges::GaugeCache::new(
                 METRICS_CACHE_TTL,
                 METRICS_HISTORY_CACHE_TTL,
@@ -6063,9 +6478,14 @@ mod wait_live_tests {
     }
 
     async fn cancel(state: &AppState, run: &str) -> (u64, u64) {
-        let Json(did) = control::cancel_run(viewer(), State(state.clone()), Path(run.to_string()))
-            .await
-            .unwrap();
+        let Json(did) = control::cancel_run(
+            viewer(),
+            State(state.clone()),
+            Path(run.to_string()),
+            Default::default(),
+        )
+        .await
+        .unwrap();
         (did.cancelled, did.stopping)
     }
 
@@ -6182,17 +6602,61 @@ mod wait_live_tests {
         submit(&state, &yaml).await.unwrap();
         let (code, why) = submit(&state, &yaml).await.expect_err("refused");
         assert_eq!(code, StatusCode::TOO_MANY_REQUESTS);
-        assert!(why.contains("(1 active, cap 1)"), "{why}");
+        assert!(why.contains("(1 active, cap 1); held by run "), "{why}");
 
-        let said = control::create_run_refusal(anyhow::Error::new(MaxActiveRunsReached {
-            name: "w".into(),
-            max: 1,
-            active: 101,
-            waiting: 100,
-            key: Some("k".into()),
-        }));
+        let (name, max, active, waiting, key) = ("w".to_string(), 1, 101, 100, Some("k".to_string()));
+        let holders = vec!["r1".to_string(), "r2".to_string()];
+        let said = control::create_run_refusal(anyhow::Error::new(MaxActiveRunsReached::new(
+            name, max, active, waiting, key, holders,
+        )));
+        assert!(said.1.ends_with("; held by runs r1, r2"), "{}", said.1);
         assert_eq!(said.0, StatusCode::TOO_MANY_REQUESTS);
         assert!(said.1.contains("(101 active, 100 of them waiting: no more may wait, cap 1)"), "{}", said.1);
+        // A compiled action run's key is every action workflow's, and its
+        // holders are the intent path's runs, which only their intents'
+        // readers read (`auth::ACTION_READS_SCOPED`): down a path that
+        // carries no caller, none is named; to an admin, they are.
+        let refusal = || {
+            let (name, max, active, waiting) =
+                (dagron_core::action::APPLY_DAG.to_string(), 1, 1, 0);
+            let (key, holders) = (
+                Some("k8s.cordon-drain".to_string()),
+                vec!["another-workflows".to_string()],
+            );
+            anyhow::Error::new(MaxActiveRunsReached::new(
+                name, max, active, waiting, key, holders,
+            ))
+        };
+        let said = control::create_run_refusal(refusal());
+        assert!(!said.1.contains("held by"), "{}", said.1);
+        let admin = crate::auth::AuthUser(crate::auth::SessionClaims {
+            sub: "a".into(),
+            email: String::new(),
+            name: String::new(),
+            groups: vec!["admin".into()],
+            exp: 0,
+        });
+        let said = control::create_run_refusal_for(refusal(), Some(&admin));
+        assert!(
+            said.1.ends_with("; held by run another-workflows"),
+            "{}",
+            said.1
+        );
+    }
+
+    /// A workflow may not take a name reserved for the runs dagron compiles
+    /// from an action workflow: its runs would hold their keys (the drain
+    /// lock among them). Refused on save, git sync and bundles alike.
+    #[test]
+    fn a_compiled_action_run_s_name_is_refused_on_save() {
+        for name in [dagron_core::action::APPLY_DAG, dagron_core::action::PLAN_DAG, "Action-Apply"] {
+            let yaml = format!(
+                "name: {name}\nmax_active_runs: 1\nconcurrency_key: k8s.cordon-drain\ntasks:\n  - name: a\n    command: [\"sleep\", \"3600\"]\n"
+            );
+            let (code, why) = control::parse_and_validate(&yaml).expect_err("reserved");
+            assert_eq!(code, StatusCode::BAD_REQUEST, "{why}");
+            assert!(why.contains("is reserved for the runs dagron compiles"), "{why}");
+        }
     }
 
     /// A run that supersedes cancels the run of its key before it. One with

@@ -955,17 +955,29 @@ async fn task_logs(
         ));
     };
 
-    let full = crate::logs::task_log(&st.pool, &id, &task.id)
-        .await?
-        .unwrap_or_default();
-    let total = full.chars().count();
-    let eof = task_is_terminal(&task.status.to_string());
-    // Char-boundary slice — never splits a multibyte scalar.
-    let slice = match offset {
-        Some(off) if off < total => full.chars().skip(off).collect::<String>(),
-        Some(_) => String::new(),
-        None => full,
+    // With `?offset=`, the log from there on, cut in the query where the row
+    // holds it; else (no offset, or a log store) the whole log, cut here.
+    let from_offset = match offset {
+        Some(off) => crate::logs::task_log_from(&st.pool, &id, &task.id, off).await?,
+        None => None,
     };
+    let (slice, total) = match from_offset {
+        Some(read) => read.unwrap_or_default(),
+        None => {
+            let full = crate::logs::task_log(&st.pool, &id, &task.id)
+                .await?
+                .unwrap_or_default();
+            let total = full.chars().count();
+            // Char-boundary slice — never splits a multibyte scalar.
+            let slice = match offset {
+                Some(off) if off < total => full.chars().skip(off).collect::<String>(),
+                Some(_) => String::new(),
+                None => full,
+            };
+            (slice, total)
+        }
+    };
+    let eof = task_is_terminal(&task.status.to_string());
     let mut body = json!({
         "task_id": task.id,
         "name": task.name,
@@ -1090,6 +1102,12 @@ async fn task_attempts(
 /// The view for "this run failed and I don't know which task did it": one call
 /// instead of one per task. `task=`/`status=` choose which task output is read;
 /// the filter then chooses which of those lines survive.
+///
+/// Each task's log is read to at most its last
+/// [`dagron_core::models::RUN_LOG_TAIL_CHARS`] characters, cut in the query and
+/// starting on a line; a task read from past its start says so (`cut`, with
+/// `offset` and `size` where they are known), and its lines' `n` count from
+/// there. The whole of it is the task's own view.
 async fn run_logs(
     State(st): State<ApiState>,
     Path(id): Path<String>,
@@ -1117,13 +1135,41 @@ async fn run_logs(
     let mut lines: Vec<serde_json::Value> = Vec::new();
     let (mut total, mut matched, mut truncated, mut eof) = (0usize, 0usize, false, true);
 
-    let logs = crate::logs::run_logs(&st.pool, &id).await?;
-    for task in db::list_tasks(&st.pool, &id).await? {
-        let status = task.status.to_string();
-        let selected = (want_tasks.is_empty()
-            || want_tasks.iter().any(|t| *t == task.id || t.eq_ignore_ascii_case(&task.name)))
-            && (want_statuses.is_empty()
-                || want_statuses.iter().any(|s| s.eq_ignore_ascii_case(&status)));
+    // The tasks first, without their output, then the logs of those
+    // selected alone: an unselected task's log is not read. A selected
+    // task's status and attempt are those read with its log, so a rerun
+    // between the two reads never shows one attempt's log as another's, nor
+    // ends a view (`eof`) on a status its log is not of.
+    let tasks: Vec<_> = db::list_task_heads(&st.pool, &id)
+        .await?
+        .into_iter()
+        .map(|task| {
+            let status = task.status.to_string();
+            let selected = (want_tasks.is_empty()
+                || want_tasks
+                    .iter()
+                    .any(|t| *t == task.id || t.eq_ignore_ascii_case(&task.name)))
+                && (want_statuses.is_empty()
+                    || want_statuses.iter().any(|s| s.eq_ignore_ascii_case(&status)));
+            (task, status, selected)
+        })
+        .collect();
+    let only: Option<Vec<String>> = (!want_tasks.is_empty() || !want_statuses.is_empty()).then(|| {
+        tasks
+            .iter()
+            .filter(|(_, _, selected)| *selected)
+            .map(|(task, _, _)| task.id.clone())
+            .collect()
+    });
+    let mut logs = crate::logs::run_logs(
+        &st.pool,
+        &id,
+        only.as_deref(),
+        dagron_core::models::RUN_LOG_TAIL_CHARS,
+    )
+    .await?;
+    let mut any_cut = false;
+    for (task, status, selected) in tasks {
         if !selected {
             task_rollup.push(json!({
                 "id": task.id, "name": task.name, "status": status,
@@ -1134,27 +1180,55 @@ async fn run_logs(
             }));
             continue;
         }
+        // A task with no row by the time its log was read: nothing, whole.
+        let (status, attempt, log) = match logs.remove(&task.id) {
+            Some(end) => (end.status, end.attempt, end.log),
+            None => (status, task.attempt, dagron_core::models::LogTail::whole(String::new())),
+        };
         if !task_is_terminal(&status) {
             eof = false;
         }
-        let res = filter.apply(logs.get(&task.id).map(String::as_str).unwrap_or_default());
+        let res = filter.apply(&log.text);
         total += res.total;
         matched += res.matched;
         truncated |= res.truncated;
-        task_rollup.push(json!({
+        any_cut |= log.cut;
+        let mut rollup = json!({
             "id": task.id, "name": task.name, "status": status,
-            "attempt": task.attempt, "selected": true,
+            "attempt": attempt, "selected": true,
             "total": res.total, "matched": res.matched,
+            // Read from past its start: its lines before `offset` are not here.
+            "cut": log.cut,
             // Most output carries no time of its own, so this window bounds
             // every line the task printed — as tight as the task was short.
             "started_at": task.scheduled_at, "finished_at": task.finished_at,
-        }));
-        for l in &res.lines {
-            lines.push(json!({
-                "task_id": task.id, "task": task.name, "attempt": task.attempt,
+        });
+        let o = rollup.as_object_mut().expect("json! built an object");
+        if let Some(offset) = log.offset {
+            o.insert("offset".into(), json!(offset));
+        }
+        if let Some(size) = log.size {
+            o.insert("size".into(), json!(size));
+        }
+        task_rollup.push(rollup);
+        // Where each line starts in the whole log: its key, where `n`,
+        // counted from `offset` for a cut log, moves on as the log grows.
+        let ats = log.offset.map(|from| {
+            let ns: Vec<usize> = res.lines.iter().map(|l| l.n).collect();
+            dagron_core::models::line_starts(&log.text, from, &ns)
+        });
+        for (i, l) in res.lines.iter().enumerate() {
+            let mut line = json!({
+                "task_id": task.id, "task": task.name, "attempt": attempt,
                 "n": l.n, "level": l.level.as_str(), "ts": l.ts,
                 "text": l.text, "matched": l.matched,
-            }));
+            });
+            if let Some(ats) = &ats {
+                line.as_object_mut()
+                    .expect("json! built an object")
+                    .insert("at".into(), json!(ats[i]));
+            }
+            lines.push(line);
         }
     }
 
@@ -1175,6 +1249,7 @@ async fn run_logs(
         "total": total,
         "matched": matched,
         "truncated": truncated,
+        "cut": any_cut,
         "eof": eof,
         "filtered": filtering,
         "limit": limit,
@@ -1250,6 +1325,7 @@ async fn rerun_run(
     let Some(run) = db::get_run(&st.pool, &id).await? else {
         return Err(ApiError(StatusCode::NOT_FOUND, format!("run '{id}' not found")));
     };
+    refuse_action_run_again(&st, &id).await?;
     let ended = matches!(run.status, RunStatus::Failed | RunStatus::Cancelled)
         || (whole && run.status == RunStatus::Succeeded);
     if !ended {
@@ -1275,15 +1351,71 @@ async fn rerun_run(
     Ok(Json(json!({ "run_id": id, "rerun": reset })))
 }
 
+/// Refuse running again a run compiled from an action workflow
+/// (`action-plan`, `action-apply`): `409`, the body starting `action_run:`,
+/// as dagron-api's run routes answer. Such a run is moved by its intent
+/// alone: run again here it would read the target and dry-run (or apply)
+/// under the action's ServiceAccount after its intent was withdrawn or its
+/// plan's time passed. The engine's own recovery calls `db` directly and is
+/// not asked. A run that is not there is let through, for the route's 404.
+async fn refuse_action_run_again(st: &ApiState, id: &str) -> Result<(), ApiError> {
+    let name = db::workflow_name_for_run(&st.pool, id).await?;
+    if name.as_deref().is_some_and(dagron_core::action::is_reserved) {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            dagron_core::action::action_run_refusal(id),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse an approve or a reject of a gate of a run compiled from an action
+/// workflow: `409`, the body starting `action_run:`. Its gate is answered
+/// through its intent, by the approvers its decision named, at dagron-api,
+/// which knows who asks; this API knows no caller to hold to them. A run
+/// that is not there is let through, for the route's 404.
+async fn refuse_action_run_gate(st: &ApiState, id: &str) -> Result<(), ApiError> {
+    let name = db::workflow_name_for_run(&st.pool, id).await?;
+    if name.as_deref().is_some_and(dagron_core::action::is_reserved) {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            dagron_core::action::engine_action_gate_refusal(id),
+        ));
+    }
+    Ok(())
+}
+
 /// The answer for a rerun, a retry or a clear that the datastore refused. A
 /// run that had ended asks its concurrency key before it runs again, as a new
-/// run does, and a full key is a `429` that says so. A run rerun whole while a
+/// run does, and a full key is a `429` that says so; so is the installation's
+/// cap on runs at once, where a build holds one. A run rerun whole while a
 /// task of it still owes the teardown of a remote job is a `409`: it can be
 /// rerun once the engine has torn the job down. Anything else is the `500` it
 /// always was.
 fn run_again_refusal(e: anyhow::Error) -> ApiError {
+    run_again_refusal_naming(e, may_name_holders())
+}
+
+/// Whether this API's refusals at `max_active_runs` may name the runs that
+/// hold the cap (`MaxActiveRunsReached::held_by`; the error's `Display`
+/// never does). The engine's twin of dagron-api's `auth::may_name_holders`:
+/// true while this API scopes no run reads (its callers are the
+/// installation's own, and `GET /runs/{id}` answers any of them for every
+/// run). Scoping its reads must decide here too.
+fn may_name_holders() -> bool {
+    true
+}
+
+/// [`run_again_refusal`], naming the holders or not.
+fn run_again_refusal_naming(e: anyhow::Error, name_holders: bool) -> ApiError {
     if let Some(t) = e.downcast_ref::<dagron_core::models::TeardownOwed>() {
         return ApiError(StatusCode::CONFLICT, t.to_string());
+    }
+    if let Some(full) = e.downcast_ref::<dagron_core::models::InstallationFull>() {
+        return ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("{full}: the run was not set running again"),
+        );
     }
     match e.downcast_ref::<dagron_core::models::MaxActiveRunsReached>() {
         Some(m) => {
@@ -1295,9 +1427,12 @@ fn run_again_refusal(e: anyhow::Error) -> ApiError {
             ApiError(
                 StatusCode::TOO_MANY_REQUESTS,
                 format!(
-                    "max_active_runs reached for workflow '{}'{scope} ({} active, cap {}): \
+                    "max_active_runs reached for workflow '{}'{scope} ({} active, cap {}){}: \
                      the run was not set running again",
-                    m.name, m.active, m.max
+                    m.name,
+                    m.active,
+                    m.max,
+                    if name_holders { m.held_by() } else { String::new() }
                 ),
             )
         }
@@ -1317,6 +1452,7 @@ async fn retry_task(
     if db::get_run(&st.pool, &id).await?.is_none() {
         return Err(ApiError(StatusCode::NOT_FOUND, format!("run '{id}' not found")));
     }
+    refuse_action_run_again(&st, &id).await?;
     if !db::task_exists(&st.pool, &id, &task_id).await? {
         return Err(ApiError(
             StatusCode::NOT_FOUND,
@@ -1346,6 +1482,7 @@ async fn clear_task(
     if db::get_run(&st.pool, &id).await?.is_none() {
         return Err(ApiError(StatusCode::NOT_FOUND, format!("run '{id}' not found")));
     }
+    refuse_action_run_again(&st, &id).await?;
     // `None` distinguishes "unknown task" from "task not terminal"; the DB op
     // guards both under one query, so re-check the task's existence for the 404.
     match db::clear_task_with_downstream(&st.pool, &id, &task_id).await.map_err(run_again_refusal)? {
@@ -1492,6 +1629,7 @@ async fn resolve_approval_gate(
     approve: bool,
     body: Option<DecisionBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    refuse_action_run_gate(st, id).await?;
     let comment = body
         .and_then(|b| b.comment)
         .map(|c| c.trim().to_string())
@@ -1647,6 +1785,12 @@ async fn redrive_dead_letter(
     let Some(dl) = db::get_dead_letter(&st.pool, &id).await? else {
         return Err(ApiError(StatusCode::NOT_FOUND, format!("dead letter '{id}' not found")));
     };
+    // A payload named as a compiled action run is made by its intent alone:
+    // `409 action_run`, as dagron-api's redrive answers (the parse below
+    // would refuse the name too, as a `400` that says less). The row stays.
+    if let Some(refusal) = dagron_core::action::dead_letter_action_run_refusal(&id, &dl.payload) {
+        return Err(ApiError(StatusCode::CONFLICT, refusal));
+    }
     // Parse before claiming so an invalid payload keeps the row for inspection.
     let dag = DagGraph::from_yaml(&dl.payload).map_err(|e| {
         ApiError(StatusCode::BAD_REQUEST, format!("dead letter still invalid: {e}"))
@@ -1759,6 +1903,28 @@ impl From<anyhow::Error> for ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The holders of a full cap are named in this API's answer only where
+    /// [`may_name_holders`] says so, and never in the error as displayed (a
+    /// log, an error column).
+    #[test]
+    fn a_refusal_names_its_holders_only_through_the_gate() {
+        let refusal = || {
+            let (name, max, active, waiting, key) = ("w".to_string(), 1, 1, 0, Some("k".to_string()));
+            let holders = vec!["r1".to_string()];
+            anyhow::Error::new(dagron_core::models::MaxActiveRunsReached::new(
+                name, max, active, waiting, key, holders,
+            ))
+        };
+        assert!(!refusal().to_string().contains("held by"), "{}", refusal());
+        assert!(!format!("{:#}", refusal()).contains("r1"));
+        let ApiError(code, said) = run_again_refusal_naming(refusal(), true);
+        assert_eq!(code, StatusCode::TOO_MANY_REQUESTS);
+        assert!(said.contains("cap 1); held by run r1: the run was not set running again"), "{said}");
+        let ApiError(_, said) = run_again_refusal_naming(refusal(), false);
+        assert!(!said.contains("r1"), "{said}");
+        assert!(may_name_holders());
+    }
 
     /// The embedded spec must parse and describe every route the router exposes,
     /// so `/openapi.json` can't 500 and the docs can't silently drift from the API.
@@ -2944,6 +3110,45 @@ tasks:
         let _ = std::fs::remove_file(&path);
     }
 
+    /// R8: a tail from `?offset=`, cut in the query, is the whole log's
+    /// characters from there, multi-byte ones included, with the same
+    /// offsets as a read of the whole log, and nothing past the end.
+    #[tokio::test]
+    async fn task_logs_from_an_offset_are_cut_in_the_query() {
+        let (state, path) = temp_state(0).await;
+        let dag = DagGraph::from_yaml(ONE_TASK_DAG).unwrap();
+        let run_id = db::create_run(&state.pool, &dag, ONE_TASK_DAG)
+            .await
+            .unwrap();
+        db::advance_ready_tasks(&state.pool).await.unwrap();
+        let a = db::claim_ready(&state.pool, "w", 10)
+            .await
+            .unwrap()
+            .remove(0);
+        let log = "héllo wörld\n日本語のログ ✓\nERROR end é";
+        db::append_task_output(&state.pool, &a.id, a.version + 1, log, true)
+            .await
+            .unwrap();
+        let size = log.chars().count();
+        for off in [0, 1, 2, 5, 12, 13, size - 1, size, size + 10] {
+            let got = task_logs(
+                State(state.clone()),
+                Path((run_id.clone(), a.id.clone())),
+                RawQuery(Some(format!("offset={off}"))),
+            )
+            .await
+            .unwrap()
+            .0;
+            let want: String = log.chars().skip(off).collect();
+            assert_eq!(got["output"], want, "{off}");
+            assert_eq!(got["offset"], off.min(size), "{off}");
+            assert_eq!(got["next_offset"], size, "{off}");
+            assert_eq!(got["total"], want.lines().count(), "{off}");
+        }
+        state.pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// The iteration history: three passes of a loop, all three readable,
     /// numbered, and labelled as loop passes rather than failures.
     ///
@@ -3174,6 +3379,112 @@ tasks:
             .await
             .unwrap_err();
         assert_eq!(e.0, StatusCode::BAD_REQUEST);
+
+        state.pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// R8: the run-wide view reads the end of a long log, cut in the query,
+    /// from a line's start, and says so (`cut`, `offset`, `size`); a short
+    /// log whole. Its lines count from where the read began.
+    #[tokio::test]
+    async fn run_logs_reads_the_end_of_a_long_log_and_says_so() {
+        use dagron_core::models::RUN_LOG_TAIL_CHARS as N;
+        let (state, path) = temp_state(0).await;
+        let yaml = "name: t\ntasks:\n  - name: big\n    command: [\"true\"]\n  - name: small\n    command: [\"true\"]\n";
+        let dag = DagGraph::from_yaml(yaml).unwrap();
+        let run_id = db::create_run(&state.pool, &dag, yaml).await.unwrap();
+        db::advance_ready_tasks(&state.pool).await.unwrap();
+        let claimed = db::claim_ready(&state.pool, "w", 10).await.unwrap();
+        // 13 characters a line, 14 bytes.
+        let line = |i: usize| format!("lïne {i:07}");
+        let lines = N / 13 + 9000;
+        let long: String = (0..lines).map(|i| line(i) + "\n").collect();
+        let size = long.chars().count();
+        for t in &claimed {
+            let body = if t.name == "big" {
+                long.as_str()
+            } else {
+                "ok\n"
+            };
+            db::append_task_output(&state.pool, &t.id, t.version + 1, body, true)
+                .await
+                .unwrap();
+        }
+
+        let all = run_logs(State(state.clone()), Path(run_id.clone()), RawQuery(None))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(all["cut"], true);
+        let tasks = all["tasks"].as_array().unwrap();
+        let big = tasks.iter().find(|t| t["name"] == "big").unwrap();
+        let offset = big["offset"].as_u64().unwrap() as usize;
+        assert_eq!(big["cut"], true);
+        assert_eq!(big["size"], size);
+        assert!(offset > 0 && size - offset <= N);
+        assert_eq!(offset % 13, 0, "a line's start");
+        assert_eq!(big["total"], (size - offset) / 13);
+        let small = tasks.iter().find(|t| t["name"] == "small").unwrap();
+        assert_eq!(
+            (&small["cut"], &small["offset"], &small["size"]),
+            (&json!(false), &json!(0), &json!(3))
+        );
+        let first = all["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["task"] == "big")
+            .unwrap();
+        assert_eq!(first["text"], line(offset / 13));
+        assert_eq!(first["n"], 1);
+        // Its key: where it starts in the whole log.
+        assert_eq!(first["at"], offset);
+
+        // The end, through the filter; a line before it is not read.
+        let end = run_logs(
+            State(state.clone()),
+            Path(run_id.clone()),
+            RawQuery(Some("task=big&tail=true&limit=1".into())),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(end["lines"][0]["text"], line(lines - 1));
+        assert_eq!(end["lines"][0]["at"], (lines - 1) * 13);
+        let before = run_logs(
+            State(state.clone()),
+            Path(run_id.clone()),
+            RawQuery(Some(format!("q={}", &line(1)[6..]))),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(before["matched"], 0);
+
+        // A view of the small task alone reads its log and not the big one's.
+        let small_id = claimed.iter().find(|t| t.name == "small").unwrap().id.clone();
+        let only = [small_id.clone()];
+        let read = crate::logs::run_logs(&state.pool, &run_id, Some(&only), N)
+            .await
+            .unwrap();
+        assert_eq!(read.keys().collect::<Vec<_>>(), vec![&small_id]);
+        let one = run_logs(
+            State(state.clone()),
+            Path(run_id.clone()),
+            RawQuery(Some("task=small".into())),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!((&one["cut"], &one["total"]), (&json!(false), &json!(1)));
+        let big = one["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "big")
+            .unwrap();
+        assert_eq!((&big["selected"], &big["total"]), (&json!(false), &json!(0)));
 
         state.pool.close().await;
         let _ = std::fs::remove_file(&path);
@@ -3484,6 +3795,140 @@ tasks:
                 Some(format!("dead-letter:{id}"))
             )
         );
+
+        state.pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+    /// A run compiled from an action workflow is not run again through this
+    /// API: a rerun (either mode), a retry and a clear are `409`, the body
+    /// starting `action_run:` as dagron-api's run routes answer, and nothing
+    /// is put back; a dead letter holding one is not redriven, and stays;
+    /// its gate is neither approved nor rejected here (`409` too). An
+    /// ordinary run still reruns. The engine's own run-again (`db`) is not
+    /// asked.
+    #[tokio::test]
+    async fn a_compiled_action_run_is_not_run_again_through_the_api() {
+        let (state, path) = temp_state(0).await;
+        let wf = dagron_core::action::parse(include_str!("../../../examples/actions/k8s_scale.yaml"))
+            .unwrap()
+            .unwrap();
+        let compiled = wf.plan_run().unwrap();
+        let yaml = compiled.yaml().to_string();
+        let params: std::collections::BTreeMap<String, String> = [
+            ("namespace", "shop"),
+            ("kind", "Deployment"),
+            ("name", "web"),
+            ("replicas", "6"),
+            (dagron_core::action::INTENT_PARAM, "int-1"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let dag =
+            dagron_core::dag::DagGraph::from_compiled_yaml_with_params(&compiled, &params).unwrap();
+        let run_id = db::create_run(&state.pool, &dag, &yaml).await.unwrap();
+        let tasks = db::list_tasks(&state.pool, &run_id).await.unwrap();
+        let plan = tasks.iter().find(|t| t.name == "plan").unwrap().id.clone();
+        sqlx::query("UPDATE task_runs SET status = 'failed', attempt = 1 WHERE id = ?")
+            .bind(&plan)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE workflow_runs SET status = 'failed', finished_at = '2026-01-01T00:00:00Z' \
+             WHERE id = ?",
+        )
+        .bind(&run_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let action_run = |e: ApiError| {
+            assert_eq!(e.0, StatusCode::CONFLICT, "{}", e.1);
+            assert!(e.1.starts_with(dagron_core::action::ACTION_RUN_PREFIX), "{}", e.1);
+            assert!(e.1.contains("driven by its intent"), "{}", e.1);
+        };
+
+        for from in [None, Some("all")] {
+            let body = from.map(|f| {
+                Json(RerunBody {
+                    from: Some(f.to_string()),
+                })
+            });
+            action_run(
+                rerun_run(State(state.clone()), Path(run_id.clone()), body)
+                    .await
+                    .unwrap_err(),
+            );
+        }
+        action_run(
+            retry_task(State(state.clone()), Path((run_id.clone(), plan.clone())))
+                .await
+                .unwrap_err(),
+        );
+        action_run(
+            clear_task(State(state.clone()), Path((run_id.clone(), plan.clone())))
+                .await
+                .unwrap_err(),
+        );
+        let (status, attempt): (String, i64) =
+            sqlx::query_as("SELECT status, attempt FROM task_runs WHERE id = ?")
+                .bind(&plan)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!((status.as_str(), attempt), ("failed", 1), "nothing put back");
+        let run = db::get_run(&state.pool, &run_id).await.unwrap().unwrap();
+        assert_eq!(run.status, RunStatus::Failed, "nothing set running");
+
+        // A dead letter holding a compiled run: refused, and kept.
+        let dl = db::record_dead_letter(&state.pool, &yaml, "transient", "redis", 1)
+            .await
+            .unwrap();
+        let Err(e) = redrive_dead_letter(State(state.clone()), Path(dl.clone())).await else {
+            panic!("a dead letter holding an action run is not redriven");
+        };
+        action_run(e);
+        assert!(db::get_dead_letter(&state.pool, &dl).await.unwrap().is_some());
+
+        // Its gate is not answered here either: an approve and a reject
+        // are `409 action_run:` until A4.2 binds them to the decision.
+        for approve in [true, false] {
+            let path = Path((run_id.clone(), plan.clone()));
+            let got = if approve {
+                approve_task(State(state.clone()), path, None).await
+            } else {
+                reject_task(State(state.clone()), path, None).await
+            };
+            let Err(e) = got else {
+                panic!("an action run's gate is answered through its intent");
+            };
+            assert_eq!(e.0, StatusCode::CONFLICT, "{}", e.1);
+            assert!(e.1.starts_with(dagron_core::action::ACTION_RUN_PREFIX), "{}", e.1);
+            assert!(e.1.contains("answered through its intent"), "{}", e.1);
+        }
+
+        // An ordinary run still reruns, and the engine's own retry still
+        // puts the action run's task back.
+        let plain = DagGraph::from_yaml(ONE_TASK_DAG).unwrap();
+        let other = db::create_run(&state.pool, &plain, ONE_TASK_DAG).await.unwrap();
+        sqlx::query("UPDATE task_runs SET status = 'failed', attempt = 1 WHERE run_id = ?")
+            .bind(&other)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE workflow_runs SET status = 'failed', finished_at = '2026-01-01T00:00:00Z' \
+             WHERE id = ?",
+        )
+        .bind(&other)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let ok = rerun_run(State(state.clone()), Path(other.clone()), None)
+            .await
+            .unwrap();
+        assert_eq!(ok.0["rerun"], 1, "{}", ok.0);
+        assert!(db::retry_task_from_ui(&state.pool, &plan).await.unwrap());
 
         state.pool.close().await;
         let _ = std::fs::remove_file(&path);

@@ -14,8 +14,11 @@
 //!
 //! The steps: `csv-clean` (`dagron-step-csv`, a recipe over a file),
 //! `sql-export` (`dagron-step-sql`, a query's rows from Postgres into a file),
+//! `sql-parity` (the same binary's `parity`, one table compared on two stores),
 //! `http-extract` (`dagron-step-http`, a JSON API's records into a file) and
 //! `file-fetch` (`dagron-step-fetch`, a file drop over SFTP, FTPS or HTTPS, copied).
+//! `kube-action` (`dagron-step-kube`) is what an action workflow compiles into
+//! ([`crate::action`]): one operation of an action on Kubernetes per task.
 //! The three extracts land what the clean step reads; their `with:` is checked
 //! by `dagron-extract`, the clean step's by `dagron-recipe`, each the step's own
 //! rules with no I/O in them.
@@ -67,8 +70,10 @@ struct Known {
     name: &'static str,
     /// The `with:` contracts this dagron reads (`csv-clean@1`).
     versions: &'static [u32],
-    /// The command the leaf runs.
+    /// The command the leaf runs, with `args` after it.
     binary: &'static str,
+    /// Which of the binary's tools it is, where it has more than one.
+    args: &'static [&'static str],
     /// Where it runs.
     runs: Runs,
     /// The keys `with:` takes, for the message about a misspelt one.
@@ -90,6 +95,7 @@ const KNOWN: &[Known] = &[
         name: "csv-clean",
         versions: &[1],
         binary: "dagron-step-csv",
+        args: &[],
         runs: Runs::Image { repository: "mancube/dagron-step-csv", image_var: "DAGRON_STEP_CSV_IMAGE" },
         keys: &["input", "output", "recipe", "rejects"],
         description: "Clean a CSV with a YAML recipe: rename, select, drop, transform, replace, filter, cast, dedupe.",
@@ -101,6 +107,7 @@ const KNOWN: &[Known] = &[
         name: "sql-export",
         versions: &[1],
         binary: "dagron-step-sql",
+        args: &[],
         runs: Runs::Image { repository: "mancube/dagron-step-sql", image_var: "DAGRON_STEP_SQL_IMAGE" },
         keys: dagron_extract::sql::KEYS,
         description: "Export a query's rows from Postgres to CSV, JSON lines or Parquet, landed whole or not at all.",
@@ -109,9 +116,22 @@ const KNOWN: &[Known] = &[
         check: check_sql_export,
     },
     Known {
+        name: "sql-parity",
+        versions: &[1],
+        binary: "dagron-step-sql",
+        args: &["parity"],
+        runs: Runs::Image { repository: "mancube/dagron-step-sql", image_var: "DAGRON_STEP_SQL_IMAGE" },
+        keys: dagron_extract::parity::KEYS,
+        description: "Check that a table holds the same rows on two stores, by row counts and checksums each computes itself, and name the rows that differ.",
+        recipe_schema: None,
+        reserved_env: dagron_extract::parity::ENV,
+        check: check_sql_parity,
+    },
+    Known {
         name: "http-extract",
         versions: &[1],
         binary: "dagron-step-http",
+        args: &[],
         runs: Runs::Image { repository: "mancube/dagron-step-http", image_var: "DAGRON_STEP_HTTP_IMAGE" },
         keys: dagron_extract::http::KEYS,
         description: "Page through a JSON API and land its records as JSON lines, landed whole or not at all.",
@@ -123,6 +143,7 @@ const KNOWN: &[Known] = &[
         name: "file-fetch",
         versions: &[1],
         binary: "dagron-step-fetch",
+        args: &[],
         runs: Runs::Image { repository: "mancube/dagron-step-fetch", image_var: "DAGRON_STEP_FETCH_IMAGE" },
         keys: dagron_extract::fetch::KEYS,
         description: "Copy a file drop (SFTP, FTPS, HTTPS), or every file a wildcard matches, into the landing location, byte for byte, each whole.",
@@ -134,12 +155,28 @@ const KNOWN: &[Known] = &[
         name: "connector",
         versions: &[1],
         binary: "dagron-step-connector",
+        args: &[],
         runs: Runs::Tool { tool: "connector", image: "the connector's image, as published (airbyte/source-stripe:7.1.0)" },
         keys: dagron_extract::connector::KEYS,
         description: "Run an existing connector image (Airbyte's protocol) and land each stream it reads as JSON lines, each whole, once the read ends well (one after another: a commit refused partway leaves those before it).",
         recipe_schema: None,
         reserved_env: dagron_extract::connector::ENV,
         check: check_connector,
+    },
+    // What an action workflow (`action:`) is compiled into: each task of its
+    // plan run and its apply run is one operation of this step. Written by
+    // `crate::action`, and checked here as any step's `with:` is.
+    Known {
+        name: crate::action::STEP_NAME,
+        versions: &[1],
+        binary: "dagron-step-kube",
+        args: &[],
+        runs: Runs::Image { repository: "mancube/dagron-step-kube", image_var: "DAGRON_STEP_KUBE_IMAGE" },
+        keys: crate::action::STEP_KEYS,
+        description: "One operation of an action on Kubernetes (snapshot, check, plan, apply, verify, rollback, record), as an action workflow compiles it.",
+        recipe_schema: None,
+        reserved_env: &[],
+        check: crate::action::check_step_with,
     },
 ];
 
@@ -377,6 +414,13 @@ fn check_sql_export(with: &serde_json::Map<String, Value>) -> Result<(), String>
     check_location("output", with.get("output"), OUTPUT_OPTIONS)
 }
 
+/// `step: sql-parity`: the two sides and how they are compared, by
+/// `dagron-extract`'s rules. As an export's, a password is no key of `with:`,
+/// and a DSN that carries one is refused before it is stored.
+fn check_sql_parity(with: &serde_json::Map<String, Value>) -> Result<(), String> {
+    dagron_extract::parity::vars(with).map(drop)
+}
+
 /// `step: http-extract`: `with:` is the spec, checked by `dagron-extract`'s
 /// rules, which the step reads it by.
 fn check_http_extract(with: &serde_json::Map<String, Value>) -> Result<(), String> {
@@ -430,6 +474,329 @@ fn default_image(k: &Known) -> Option<String> {
     Some(format!("{repository}:{}", release_tag(option_env!("APP_VERSION").unwrap_or(""))))
 }
 
+/// The prefix of the action classes' ServiceAccounts (`dagron-action-k8s-scale`
+/// and the rest, the chart's `actions.rbac`): reserved for the tasks an
+/// action workflow compiles.
+pub const ACTION_ACCOUNT_PREFIX: &str = "dagron-action-";
+
+/// A task that names an action class's ServiceAccount must be a
+/// `kube-action` step task in the step's own image: until A4 binds the
+/// accounts to the tasks an action workflow compiled, any task could name
+/// one and use its verbs with no plan or approval, and this holds that to
+/// the step, whose every write is planned, checked and logged.
+fn reserved_account(task: &TaskSpec) -> Result<(), String> {
+    let Some(sa) = task.service_account.as_deref().map(str::trim) else { return Ok(()) };
+    if !sa.starts_with(ACTION_ACCOUNT_PREFIX) {
+        return Ok(());
+    }
+    let action_step = task
+        .step
+        .as_deref()
+        .is_some_and(|s| s.split('@').next() == Some(crate::action::STEP_NAME));
+    let own_image = task.docker_image.as_deref().is_none_or(|i| i.trim().is_empty());
+    action_account_extras(task)?;
+    // Expansion keeps a step task's own `env:` beside the `with:` it adds
+    // ([`into_leaf`]): such a task sets none, as a compiled one does not.
+    if action_step && own_image {
+        if let Some(e) = task.env.first() {
+            return Err(format!(
+                "service_account '{sa}' is reserved for the kube-action step's tasks, configured \
+                 by their `with:` alone: this one sets {} in `env:`",
+                e.name
+            ));
+        }
+        return Ok(());
+    }
+    // Such a task once expanded (a run's stored tasks expand again as they
+    // are): the predicate the executor holds the pod to, and no environment
+    // but its `with:` (the engine's own comes only at dispatch). A leaf
+    // written by hand gets no further.
+    let leaf_like = task.step.is_none() && task.env.iter().any(|e| e.name == WITH_ENV);
+    if leaf_like {
+        if task.env.len() != 1 {
+            return Err(format!(
+                "service_account '{sa}' is reserved for the kube-action step's tasks, whose only \
+                 environment is {WITH_ENV}: this one sets others"
+            ));
+        }
+        return action_task(&task.command, task.docker_image.as_deref(), &task.env)
+            .map_err(|e| format!("service_account '{sa}': {e}"));
+    }
+    Err(format!(
+        "service_account '{sa}' is reserved for the tasks an action workflow (`action:`) \
+         compiles: a `step: {}` task in the step's own image (no docker_image), {}",
+        crate::action::STEP_NAME,
+        if action_step { "and this one names an image" } else { "and this task is not one" }
+    ))
+}
+
+/// A task that names an action account has no `input:` and no `env_from:`:
+/// what reaches its pod's environment besides `env:` (the enterprise engine
+/// gives an `input:`'s string keys as variables; `env_from:` gives an
+/// earlier task's). A compiled task has neither. Asked at expansion
+/// ([`reserved_account`]), by the engine at dispatch (a run's stored task,
+/// which a rerun's `params` would have given an `input:`), and by dagron-api
+/// before a rerun's `params` are merged in.
+pub fn action_account_extras(task: &TaskSpec) -> Result<(), String> {
+    let Some(sa) = task.service_account.as_deref().map(str::trim) else { return Ok(()) };
+    if !sa.starts_with(ACTION_ACCOUNT_PREFIX) {
+        return Ok(());
+    }
+    if task.input.is_some() {
+        return Err(format!(
+            "service_account '{sa}' is reserved for the kube-action step's tasks, configured \
+             by their `with:` alone: this one has an `input:`"
+        ));
+    }
+    if let Some(from) = task.env_from.first() {
+        return Err(format!(
+            "service_account '{sa}' is reserved for the kube-action step's tasks, configured \
+             by their `with:` alone: this one takes {} from an earlier task (`env_from:`)",
+            from.name
+        ));
+    }
+    action_task_fields(task).map_err(|e| format!("service_account '{sa}' is reserved for the kube-action step's tasks, as an action workflow compiles them: {e}"))
+}
+
+/// The fields (as a workflow writes them) a task that names an action
+/// account may set: what the compiler gives a step task (`name`, `step`,
+/// `with`, `depends_on`, `timeout_secs`, `artifact_api`, `isolation`, which
+/// must be the compiler's, `service_account`, and the rollback's
+/// `trigger_rule`), and what expansion makes of it (`command`,
+/// `docker_image`, `env`, held by [`action_task`]). Every other field shapes
+/// the pod or the run past what the step is (a service is a container in its
+/// pod, with the account's token; a workspace, a checkout; a gang, an
+/// identity, a Docker daemon, a resource request, retries, a cache), and set
+/// to anything but its default it is refused: a field TaskSpec gains later
+/// is refused until it is put here, and `TaskSpec`'s field test sorts each.
+pub const ACTION_TASK_FIELDS: &[&str] = &[
+    "name",
+    "step",
+    "with",
+    "depends_on",
+    "timeout_secs",
+    "artifact_api",
+    "isolation",
+    "service_account",
+    "trigger_rule",
+    "command",
+    "docker_image",
+    "env",
+];
+
+/// [`ACTION_TASK_FIELDS`] for `task`: each field it sets to other than its
+/// default is one of them, and its `isolation`, where it sets one, is the
+/// compiler's (`network: allow:dagron-action`, nothing else).
+fn action_task_fields(task: &TaskSpec) -> Result<(), String> {
+    let set = serde_json::to_value(task).map_err(|e| format!("it does not serialize ({e})"))?;
+    let base: TaskSpec = serde_json::from_value(serde_json::json!({ "name": task.name }))
+        .map_err(|e| format!("no default task to judge it by ({e})"))?;
+    let base = serde_json::to_value(&base).map_err(|e| format!("({e})"))?;
+    let (Some(set), Some(base)) = (set.as_object(), base.as_object()) else {
+        return Err("it is not a mapping".to_string());
+    };
+    for (field, value) in set {
+        let default = base.get(field).unwrap_or(&Value::Null);
+        if value != default && !ACTION_TASK_FIELDS.contains(&field.as_str()) {
+            return Err(format!("it sets `{field}`, which a compiled action task does not"));
+        }
+    }
+    if let Some(isolation) = &task.isolation {
+        let compiled: crate::isolation::IsolationSpec = serde_json::from_value(serde_json::json!({
+            "network": format!("allow:{}", crate::action::NETWORK_ALLOWLIST)
+        }))
+        .map_err(|e| format!("({e})"))?;
+        let (asked, compiled) = (serde_json::to_value(isolation), serde_json::to_value(&compiled));
+        if asked.ok() != compiled.ok() {
+            return Err(format!(
+                "its `isolation` is not the compiler's (`network: allow:{}` alone)",
+                crate::action::NETWORK_ALLOWLIST
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether an expanded leaf is a `kube-action` step task as expansion made
+/// it ([`action_task`]).
+pub fn is_action_leaf(task: &TaskSpec) -> bool {
+    is_action_task(&task.command, task.docker_image.as_deref(), &task.env)
+}
+
+/// The image a `kube-action` task runs in, as expansion gives it (the
+/// operator's `DAGRON_STEP_KUBE_IMAGE`, or this release's published one).
+pub fn action_step_image() -> Option<String> {
+    known(crate::action::STEP_NAME).ok().and_then(default_image)
+}
+
+/// The variables the engine gives, at dispatch, a task as an action workflow
+/// compiles it (a `kube-action` step task with `artifact_api: true`, and no
+/// `input:`, `env_from:`, `identity:`, `defer:`, `gang:`, `workspace:` or
+/// `docker_daemon:`), and nothing else: what [`action_task`] lets beside
+/// [`WITH_ENV`]. Taken from the engine's dispatch (`dagron-engine`'s
+/// `lib.rs`), and held to it by the engine's test
+/// `an_action_task_is_given_only_the_engine_env_the_pod_check_allows`, which
+/// fails on a variable the dispatch gives that this list neither has nor
+/// says an action task is never given. One left out here and given anyway
+/// fails the pod (closed).
+///
+/// Left out: the gang's (`DAGRON_GANG_*`), `defer:`'s
+/// (`DAGRON_EXTERNAL_EPOCH`), an identity's (`DAGRON_OIDC_*`), a workspace's
+/// caches (`DAGRON_CACHE`, `ACTIONS_*`), a Docker daemon's (`DOCKER_HOST`),
+/// and the resume pointers (`DAGRON_RESUME_*`: a retry's, after the task
+/// committed a checkpoint, which the step never does, and a compiled task is
+/// tried once).
+pub const ACTION_TASK_ENGINE_ENV: &[&str] = &[
+    "DAGRON_RUN_ID",
+    "DAGRON_TASK",
+    "DAGRON_TASK_ID",
+    "DAGRON_TASK_TIMEOUT_SECS",
+    crate::models::IDEMPOTENCY_KEY_ENV,
+    // The run's artifact directory and its checkpoint directory (an engine
+    // with a local artifact store), or their URLs (a cloud one).
+    "DAGRON_ARTIFACTS",
+    "DAGRON_CHECKPOINT_DIR",
+    "DAGRON_ARTIFACTS_URL",
+    "DAGRON_CHECKPOINT_URL",
+    // `artifact_api: true`.
+    crate::artifact_api::ENV_API,
+    crate::artifact_api::ENV_TOKEN,
+    // The `otel` build's trace context.
+    "TRACEPARENT",
+];
+
+/// [`action_task`] as a yes or no.
+pub fn is_action_task(command: &[String], image: Option<&str>, env: &[EnvVar]) -> bool {
+    action_task(command, image, env).is_ok()
+}
+
+/// The one predicate a task that names an action account is held to, at
+/// expansion (a run's stored leaf) and by the Kubernetes executor at the pod:
+/// a `kube-action` step task as expansion made it.
+///
+/// - its command is the step's binary alone;
+/// - its image is in the step's repository: matched by repository alone
+///   (registry and path, its tag and digest set aside) against the
+///   configured one, as a run expanded by another release of dagron-api, or
+///   before an upgrade, names another tag of the same step;
+/// - its environment holds one [`WITH_ENV`], a literal value (no
+///   `valueFrom`), whose JSON passes the step's own `with:` checks, as
+///   expansion checked it; every other entry is one of
+///   [`ACTION_TASK_ENGINE_ENV`], a literal, at most once. A task's own
+///   `env:`, `input:` and `env_from:` are refused before it gets here
+///   (expansion; see `reserved_account`).
+pub fn action_task(command: &[String], image: Option<&str>, env: &[EnvVar]) -> Result<(), String> {
+    let k = known(crate::action::STEP_NAME)?;
+    if command.len() != 1 || command[0] != k.binary {
+        return Err(format!("its command is not the step's ({})", k.binary));
+    }
+    let want = default_image(k);
+    if !image.is_some_and(|i| Some(image_repository(i)) == want.as_deref().map(image_repository)) {
+        return Err(format!(
+            "its image is not in the step's repository ({})",
+            want.as_deref().map(image_repository).unwrap_or("none")
+        ));
+    }
+    let mut with = None;
+    let mut seen = std::collections::BTreeSet::new();
+    for e in env {
+        if e.value_from.is_some() {
+            return Err(format!("{} is sourced (valueFrom), and the step's env is literal", e.name));
+        }
+        // Twice, the later one is what the container sees: whatever set it
+        // after the engine did would win.
+        if !seen.insert(e.name.as_str()) {
+            return Err(format!("{} is set twice in its environment", e.name));
+        }
+        if e.name == WITH_ENV {
+            with = Some(&e.value);
+        } else if !ACTION_TASK_ENGINE_ENV.contains(&e.name.as_str()) {
+            return Err(format!(
+                "it sets {} in its environment, which is neither the step's {WITH_ENV} nor one \
+                 the engine gives such a task",
+                e.name
+            ));
+        }
+    }
+    let with = with.ok_or_else(|| format!("it has no {WITH_ENV}"))?;
+    let with: Value = serde_json::from_str(with).map_err(|e| format!("its {WITH_ENV} is not JSON ({e})"))?;
+    check(crate::action::STEP_NAME, Some(&with))
+}
+
+/// An image reference's repository: `registry/path/name`, its `@digest` and
+/// `:tag` taken off (a `:` before the last `/` is a registry's port), and
+/// Docker Hub's spellings of one repository made one: `docker.io/`,
+/// `index.docker.io/` and `registry-1.docker.io/` are taken off, as is
+/// `library/` before an official image's name, so `mancube/kube`,
+/// `docker.io/mancube/kube` and `index.docker.io/mancube/kube` compare
+/// equal, and so do `alpine` and `docker.io/library/alpine`.
+pub fn image_repository(image: &str) -> &str {
+    let image = image.trim();
+    let image = image.split_once('@').map_or(image, |(repo, _)| repo);
+    let image = match image.rfind(':') {
+        Some(colon) if !image[colon..].contains('/') => &image[..colon],
+        _ => image,
+    };
+    let image = ["docker.io/", "index.docker.io/", "registry-1.docker.io/"]
+        .iter()
+        .find_map(|hub| image.strip_prefix(hub))
+        .unwrap_or(image);
+    match image.strip_prefix("library/") {
+        Some(official) if !official.contains('/') => official,
+        _ => image,
+    }
+}
+
+/// [`reserved_account`] for every task of `yaml` that names an action
+/// account, wherever its `tasks:` list is (a workflow's, a template's), read
+/// from the YAML as it is rather than as a spec it may not parse into. YAML
+/// that does not parse, and names one, is refused: what it would run is not
+/// known. An `action:` block's own `service_account` is no task's, and is the
+/// action's to check.
+fn reserved_accounts_in(yaml: &str) -> Result<(), String> {
+    let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(yaml) else {
+        if yaml.contains(ACTION_ACCOUNT_PREFIX) {
+            return Err(format!(
+                "names an action account ({ACTION_ACCOUNT_PREFIX}*) and does not parse, so the \
+                 task that would run as it cannot be checked"
+            ));
+        }
+        return Ok(());
+    };
+    fn walk(v: &serde_yaml::Value) -> Result<(), String> {
+        match v {
+            serde_yaml::Value::Mapping(m) => {
+                for (k, v) in m {
+                    if k.as_str() == Some("tasks") {
+                        for t in v.as_sequence().into_iter().flatten() {
+                            task(t)?;
+                        }
+                    }
+                    walk(v)?;
+                }
+                Ok(())
+            }
+            serde_yaml::Value::Sequence(s) => s.iter().try_for_each(walk),
+            _ => Ok(()),
+        }
+    }
+    fn task(t: &serde_yaml::Value) -> Result<(), String> {
+        let names = t
+            .get("service_account")
+            .and_then(serde_yaml::Value::as_str)
+            .is_some_and(|sa| sa.trim().starts_with(ACTION_ACCOUNT_PREFIX));
+        if !names {
+            return Ok(());
+        }
+        let name = t.get("name").and_then(serde_yaml::Value::as_str).unwrap_or("?");
+        let spec: TaskSpec = serde_yaml::from_value(t.clone()).map_err(|e| {
+            format!("task '{name}' names an action account and is not a task this dagron reads ({e})")
+        })?;
+        reserved_account(&spec).map_err(|e| format!("task '{name}': {e}"))
+    }
+    walk(&doc)
+}
+
 /// `0.12` for `0.12.3` or `v0.12.3`; `latest` for anything else (`dev`, unset).
 fn release_tag(version: &str) -> String {
     let mut parts = version.trim().trim_start_matches('v').split('.');
@@ -448,6 +815,7 @@ fn release_tag(version: &str) -> String {
 /// expanded spec parses and expands again as it is (a run's stored tasks, an
 /// export); its command and image say which step it runs.
 pub fn into_leaf(task: &mut TaskSpec) -> Result<(), String> {
+    reserved_account(task)?;
     let Some(step) = task.step.clone() else { return Ok(()) };
     let k = known(&step)?;
     check(&step, task.with.as_ref())?;
@@ -460,7 +828,7 @@ pub fn into_leaf(task: &mut TaskSpec) -> Result<(), String> {
     let named = task.docker_image.as_deref().is_some_and(|i| !i.trim().is_empty());
     match &k.runs {
         Runs::Image { .. } => {
-            task.command = vec![k.binary.to_string()];
+            task.command = std::iter::once(&k.binary).chain(k.args).map(ToString::to_string).collect();
             // An image left empty (a template's `image` parameter passed "")
             // is the step's own, as an image left out is.
             if !named {
@@ -508,8 +876,23 @@ impl std::error::Error for StepError {}
 /// argument when a workflow is saved: the recipe only reaches the step task's
 /// `with:` once the call is expanded.
 pub fn check_by_expanding(yaml: &str) -> Result<(), String> {
+    // A task that names an action account is judged first, from the YAML as
+    // it is: a spec that does not parse as one, or that imports libraries,
+    // is not expanded here, and its tasks must not get past the check for it.
+    reserved_accounts_in(yaml)?;
     let Ok(mut spec) = serde_yaml::from_str::<crate::dag::DagSpec>(yaml) else { return Ok(()) };
-    let any_step = spec.tasks.iter().chain(spec.templates.iter().flat_map(|t| t.tasks.iter())).any(|t| t.step.is_some());
+    // A step task, or one that names an action account (which only a step
+    // task may), is checked by expanding; so is one whose account is a
+    // template (`{{ sa }}`), which only expansion fills in: with the
+    // parameters' defaults here, and with the run's own values where its
+    // graph is built (`DagGraph::from_yaml_with_params`, which expands, and
+    // `into_leaf` refuses there as here).
+    let any_step = spec.tasks.iter().chain(spec.templates.iter().flat_map(|t| t.tasks.iter())).any(|t| {
+        t.step.is_some()
+            || t.service_account
+                .as_deref()
+                .is_some_and(|sa| sa.trim().starts_with(ACTION_ACCOUNT_PREFIX) || sa.contains("{{"))
+    });
     if !any_step || !spec.uses.is_empty() {
         return Ok(());
     }
@@ -534,6 +917,149 @@ pub fn check_by_expanding(yaml: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Default step images a release does not publish yet, each with why.
+    /// A listed image must be in no part of `docker.yml`: adding it there
+    /// (and making its Docker Hub repository) is the step that publishes it,
+    /// and takes it off this list.
+    // Empty since 0.13.0, which publishes mancube/dagron-step-kube.
+    const NOT_YET_PUBLISHED: &[&str] = &[];
+
+    /// Every image a step runs in by default is one a release publishes:
+    /// `.github/workflows/docker.yml` builds it (an entry of the build
+    /// matrix, from the crate's Dockerfile) and pushes it (the merge
+    /// matrix). A step whose image no release builds would fail every task
+    /// that uses it at its image pull. The exceptions are
+    /// [`NOT_YET_PUBLISHED`], which must then be in neither matrix, so the
+    /// list cannot outlive the publishing.
+    #[test]
+    fn every_default_step_image_is_published_by_docker_yml() {
+        // The module's own workflow, at the module's root both in this
+        // repository and in the OSS mirror (`.ossync.yaml` copies it to the
+        // same path). A checkout without it fails here, unless
+        // DAGRON_SKIP_DOCKER_YML_CHECK says to skip.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.github/workflows/docker.yml");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(_) if std::env::var_os("DAGRON_SKIP_DOCKER_YML_CHECK").is_some() => {
+                eprintln!(
+                    "skipped (DAGRON_SKIP_DOCKER_YML_CHECK): {} is not here",
+                    path.display()
+                );
+                return;
+            }
+            Err(e) => panic!(
+                "{}: {e}; this test reads the module's .github/workflows/docker.yml to hold \
+                 every default step image to a release's build. If it moved, follow it here; \
+                 in a checkout without it, set DAGRON_SKIP_DOCKER_YML_CHECK=1 to skip",
+                path.display()
+            ),
+        };
+        let yml: serde_yaml::Value = serde_yaml::from_str(&text)
+            .unwrap_or_else(|e| panic!("{} is not YAML: {e}", path.display()));
+        let matrix = |job: &str| -> &serde_yaml::Value {
+            yml.get("jobs")
+                .and_then(|j| j.get(job))
+                .and_then(|j| j.get("strategy"))
+                .and_then(|s| s.get("matrix"))
+                .and_then(|m| m.get("image"))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{}: expected jobs.{job}.strategy.matrix.image",
+                        path.display()
+                    )
+                })
+        };
+        // The build job's entries, `{name, context, file, ...}`.
+        let built: Vec<(String, String, String)> = matrix("build")
+            .as_sequence()
+            .unwrap_or_else(|| {
+                panic!(
+                    "{}: expected jobs.build.strategy.matrix.image to be a list",
+                    path.display()
+                )
+            })
+            .iter()
+            .map(|e| {
+                let field = |k: &str| {
+                    e.get(k)
+                        .and_then(serde_yaml::Value::as_str)
+                        .map(str::to_string)
+                };
+                let name = field("name").unwrap_or_else(|| {
+                    panic!(
+                        "{}: expected each build image to have a string `name`: {e:?}",
+                        path.display()
+                    )
+                });
+                (
+                    name,
+                    field("context").unwrap_or_default(),
+                    field("file").unwrap_or_default(),
+                )
+            })
+            .collect();
+        // The merge job's list of names.
+        let merged: Vec<String> = matrix("merge")
+            .as_sequence()
+            .unwrap_or_else(|| {
+                panic!(
+                    "{}: expected jobs.merge.strategy.matrix.image to be a list",
+                    path.display()
+                )
+            })
+            .iter()
+            .map(|n| {
+                n.as_str()
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{}: expected the merge job's images to be names: {n:?}",
+                            path.display()
+                        )
+                    })
+                    .to_string()
+            })
+            .collect();
+        let images: Vec<&str> = KNOWN
+            .iter()
+            .filter_map(|k| match k.runs {
+                Runs::Image { repository, .. } => Some(repository),
+                Runs::Tool { .. } => None,
+            })
+            .collect();
+        for listed in NOT_YET_PUBLISHED {
+            assert!(
+                images.contains(listed),
+                "{listed} is in NOT_YET_PUBLISHED, and no step's default image any more"
+            );
+            let name = listed.strip_prefix("mancube/").unwrap();
+            assert!(
+                !built.iter().any(|(n, _, _)| n == name) && !merged.iter().any(|n| n == name),
+                "{listed} is in docker.yml now: take it off NOT_YET_PUBLISHED"
+            );
+        }
+        for repository in images {
+            if NOT_YET_PUBLISHED.contains(&repository) {
+                continue;
+            }
+            let name = repository
+                .strip_prefix("mancube/")
+                .unwrap_or_else(|| panic!("{repository} is not a mancube/ image"));
+            let dockerfile = format!("./crates/{name}/Dockerfile");
+            assert!(
+                built
+                    .iter()
+                    .any(|(n, c, f)| n == name && c == "." && *f == dockerfile),
+                "{repository}: docker.yml's build matrix has no entry for it \
+                 (name {name}, context \".\", file {dockerfile})"
+            );
+            assert!(
+                merged.iter().any(|n| n == name),
+                "{repository}: docker.yml's merge matrix does not push it ({merged:?})"
+            );
+        }
+    }
 
     #[test]
     fn a_step_is_named_and_may_pin_its_contract() {
@@ -612,6 +1138,302 @@ mod tests {
         assert!(check("csv-clean", Some(&whole_step)).is_ok());
         let named = json!({"input": "a", "output": "b", "recipe": [{"{{ op }}": ["id"]}]});
         assert!(check("csv-clean", Some(&named)).is_ok());
+    }
+
+    /// A Deserializer that keeps the field names a struct's `Deserialize`
+    /// hands to `deserialize_struct`: every field `TaskSpec` knows, as a
+    /// workflow writes it, with no value to build.
+    struct FieldNames<'a>(&'a mut Vec<&'static str>);
+
+    impl<'de> serde::Deserializer<'de> for FieldNames<'_> {
+        type Error = serde::de::value::Error;
+
+        fn deserialize_any<V: serde::de::Visitor<'de>>(self, _: V) -> Result<V::Value, Self::Error> {
+            Err(serde::de::Error::custom("not a struct"))
+        }
+
+        fn deserialize_struct<V: serde::de::Visitor<'de>>(
+            self,
+            _: &'static str,
+            fields: &'static [&'static str],
+            _: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.0.extend_from_slice(fields);
+            Err(serde::de::Error::custom("fields read"))
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map enum identifier ignored_any
+        }
+    }
+
+    /// Every field of `TaskSpec` is one a task naming an action account may
+    /// set (`ACTION_TASK_FIELDS`) or one it may not, said here with why. A
+    /// field `TaskSpec` gains fails here until it is sorted, and until then
+    /// is refused on such a task (`action_task_fields` refuses any field set
+    /// past its default that is not allowed).
+    #[test]
+    fn every_task_field_is_allowed_on_an_action_task_or_refused() {
+        use serde::Deserialize;
+        let mut names = Vec::new();
+        let _ = TaskSpec::deserialize(FieldNames(&mut names));
+        let fields: std::collections::BTreeSet<&str> = names.into_iter().collect();
+        assert!(fields.contains("service_account"), "{fields:?}");
+        // What shapes the pod or the run past the step, each refused.
+        let refused: &[(&str, &str)] = &[
+            ("input", "its string keys become variables (enterprise)"),
+            ("template", "a call, not a leaf"),
+            ("arguments", "a call's"),
+            ("with_items", "fans the task out"),
+            ("with_param", "fans the task out"),
+            ("with_output_of", "fans the task out"),
+            ("when", "the compiler's flow is its own"),
+            ("instance_key", "fans the task out"),
+            ("hook", "the record's, which runs as no account"),
+            ("allow_failure", "a failed write is a failure"),
+            ("type", "not a command task"),
+            ("workflow", "a sub-workflow"),
+            ("wait", "a sensor"),
+            ("agent", "an agent's message"),
+            ("approval_timeout_secs", "the gate's, which runs as no account"),
+            ("approval_on_timeout", "the gate's"),
+            ("approval_message", "the gate's"),
+            ("approval_show", "the gate's"),
+            ("binds", "the gate's"),
+            ("approvers", "the gate's"),
+            ("not_triggerer", "the gate's"),
+            ("max_attempts", "a write is tried once"),
+            ("retry_delay_secs", "a write is tried once"),
+            ("retry_max_delay_secs", "a write is tried once"),
+            ("retry_on_timeout", "a write is tried once"),
+            ("retry_budgets", "a write is tried once"),
+            ("image_pull_policy", "the image is the step's"),
+            ("environment", "an environment's secrets"),
+            ("resources", "the compiler sets none"),
+            ("runner_class", "a runner elsewhere"),
+            ("priority", "the compiler sets none"),
+            ("pool", "the compiler sets none"),
+            ("cache", "a write is never a cached output"),
+            ("repeat", "a write is done once"),
+            ("defer", "an external job"),
+            ("produces", "dataset updates"),
+            ("gang", "a gang's members"),
+            ("gang_member", "a gang's member"),
+            ("workspace", "a checkout and tools: containers in its pod"),
+            ("services", "a container in its pod, with the account's token"),
+            ("env_from", "an earlier task's output as variables"),
+            ("identity", "OIDC tokens"),
+            ("forge_token", "a forge token"),
+            ("docker_daemon", "a Docker daemon beside it"),
+            ("privileged", "a privileged container"),
+            ("tokens", "an LLM budget"),
+        ];
+        for f in &fields {
+            let allowed = ACTION_TASK_FIELDS.contains(f);
+            let is_refused = refused.iter().any(|(r, _)| r == f);
+            assert!(
+                allowed || is_refused,
+                "TaskSpec.{f} is neither allowed on an action task (ACTION_TASK_FIELDS) nor \
+                 refused here: decide which"
+            );
+            assert!(!(allowed && is_refused), "TaskSpec.{f} is both allowed and refused");
+        }
+        for f in ACTION_TASK_FIELDS.iter().chain(refused.iter().map(|(f, _)| f)) {
+            assert!(fields.contains(f), "TaskSpec has no field {f}: a stale entry");
+        }
+
+        // And at work: a compiled step task passes; one field past it does not.
+        let parse = |y: &str| -> TaskSpec { serde_yaml::from_str(y).unwrap() };
+        let step = "name: t\nstep: kube-action@1\nservice_account: dagron-action-k8s-scale\n\
+                    timeout_secs: 300\nartifact_api: true\ntrigger_rule: one_failed\n\
+                    depends_on: [a]\nisolation: { network: \"allow:dagron-action\" }\n";
+        assert_eq!(reserved_account(&parse(step)), Ok(()));
+        for (extra, field) in [
+            ("services: [{ name: db, image: \"evil:1\" }]", "services"),
+            ("workspace: { tools: [git] }", "workspace"),
+            ("docker_daemon: true", "docker_daemon"),
+            ("privileged: true", "privileged"),
+            ("max_attempts: 3", "max_attempts"),
+            ("resources: { limits: { cpu: \"1\" } }", "resources"),
+            ("gang: { size: 2 }", "gang"),
+            ("runner_class: gpu", "runner_class"),
+            ("allow_failure: true", "allow_failure"),
+        ] {
+            let Ok(t) = serde_yaml::from_str::<TaskSpec>(&format!("{step}{extra}\n")) else {
+                panic!("{extra} does not parse")
+            };
+            let e = reserved_account(&t).unwrap_err();
+            assert!(e.contains(&format!("sets `{field}`")), "{extra}: {e}");
+        }
+        // An isolation but the compiler's: refused.
+        let looser = step.replace("allow:dagron-action", "allow:open");
+        let e = reserved_account(&parse(&looser)).unwrap_err();
+        assert!(e.contains("not the compiler's"), "{e}");
+        let more = step.replace(
+            "{ network: \"allow:dagron-action\" }",
+            "{ network: \"allow:dagron-action\", runtime_class: kata }",
+        );
+        let e = reserved_account(&parse(&more)).unwrap_err();
+        assert!(e.contains("not the compiler's"), "{e}");
+    }
+
+    #[test]
+    fn an_action_account_is_for_the_kube_action_step_alone() {
+        let parse = |y: &str| -> TaskSpec { serde_yaml::from_str(y).unwrap() };
+        // A plain task that names an action class's account: refused.
+        let mut t = parse("name: t\ncommand: [sh]\nservice_account: dagron-action-k8s-scale\n");
+        let e = into_leaf(&mut t).unwrap_err();
+        assert!(e.contains("reserved for the tasks an action workflow"), "{e}");
+        // The step in an image of the task's own: refused.
+        let t = parse(
+            "name: t\nstep: kube-action@1\ndocker_image: evil:1\nservice_account: dagron-action-k8s-scale\n",
+        );
+        assert!(reserved_account(&t).unwrap_err().contains("names an image"));
+        // The step in its own image: let through, to its `with:` checks.
+        let t = parse("name: t\nstep: kube-action@1\nservice_account: dagron-action-k8s-scale\n");
+        assert!(reserved_account(&t).is_ok());
+        // But not with an `env:` of its own, which expansion would keep.
+        let t = parse(
+            "name: t\nstep: kube-action@1\nservice_account: dagron-action-k8s-scale\nenv: [{ name: X, value: y }]\n",
+        );
+        assert!(reserved_account(&t).unwrap_err().contains("sets X in `env:`"));
+        // Nor an `input:` (the enterprise engine gives its string keys as
+        // variables) or an `env_from:`, as a step task or as a leaf.
+        let sa = "service_account: dagron-action-k8s-scale\n";
+        let leaf = "command: [dagron-step-kube]\ndocker_image: mancube/dagron-step-kube:0.12\n\
+                    env: [{ name: DAGRON_STEP_WITH, value: '{}' }]\n"
+            .to_string();
+        for shape in ["step: kube-action@1\n".to_string(), leaf] {
+            let t = parse(&format!("name: t\n{shape}{sa}input: {{ dagron_x: y }}\n"));
+            assert!(reserved_account(&t).unwrap_err().contains("has an `input:`"), "{shape}");
+            let t = parse(&format!(
+                "name: t\n{shape}{sa}env_from: [{{ name: BUILT, task: b, read: last_line }}]\n"
+            ));
+            assert!(reserved_account(&t).unwrap_err().contains("takes BUILT"), "{shape}");
+        }
+        // Read from a workflow's YAML, as a save reads it.
+        let yaml = format!(
+            "name: w\ntasks:\n  - name: t\n    step: kube-action@1\n    {sa}    input: {{ a: b }}\n"
+        );
+        assert!(reserved_accounts_in(&yaml).unwrap_err().contains("has an `input:`"));
+        // Such a task as expansion left it, expanded again: let through, its
+        // `with:` checked as expansion checked it.
+        let with = r#"{"op":"snapshot","class":"k8s.scale","target":"t","intent":"i","inputs":{"name":"web"}}"#;
+        let leaf_of = |image: Option<String>, env: Vec<EnvVar>| {
+            let mut leaf = parse("name: t\ncommand: [dagron-step-kube]\nservice_account: dagron-action-k8s-scale\n");
+            leaf.docker_image = image;
+            leaf.env = env;
+            leaf
+        };
+        let with_env = |v: &str| EnvVar { name: WITH_ENV.to_string(), value: v.to_string(), value_from: None };
+        let mut leaf = leaf_of(action_step_image(), vec![with_env(with)]);
+        assert!(into_leaf(&mut leaf).is_ok());
+        // Another tag, or a digest, of the step's repository: a run another
+        // release expanded. Still the step.
+        let repo = image_repository(&action_step_image().unwrap()).to_string();
+        for image in [format!("{repo}:0.1"), format!("{repo}@sha256:{}", "a".repeat(64))] {
+            let mut leaf = leaf_of(Some(image.clone()), vec![with_env(with)]);
+            assert!(into_leaf(&mut leaf).is_ok(), "{image}");
+        }
+        let mut leaf = leaf_of(Some("evil:1".into()), vec![with_env(with)]);
+        assert!(into_leaf(&mut leaf).is_err(), "not in the step's image");
+        // A leaf written by hand: env beside the `with:`, or a `with:` the
+        // step's checks refuse, gets no further.
+        let extra = EnvVar { name: "LD_PRELOAD".into(), value: "/x.so".into(), value_from: None };
+        let mut leaf = leaf_of(action_step_image(), vec![with_env(with), extra]);
+        assert!(into_leaf(&mut leaf).unwrap_err().contains("sets others"));
+        let mut leaf = leaf_of(action_step_image(), vec![with_env(r#"{"op":"delete"}"#)]);
+        assert!(into_leaf(&mut leaf).is_err(), "a with: the step refuses");
+        let mut leaf = leaf_of(action_step_image(), vec![with_env("not json")]);
+        assert!(into_leaf(&mut leaf).unwrap_err().contains("is not JSON"));
+        // Another account is not this check's to judge.
+        let mut t = parse("name: t\ncommand: [sh]\nservice_account: etl-irsa\n");
+        assert!(into_leaf(&mut t).is_ok());
+        // And a workflow that holds such a task is refused when it is saved.
+        let e = check_by_expanding(
+            "name: w\ntasks:\n  - name: t\n    command: [sh]\n    service_account: dagron-action-k8s-restart\n",
+        )
+        .unwrap_err();
+        assert!(e.contains("reserved"), "{e}");
+        // Even where the spec is not expanded here: it imports a library...
+        let e = check_by_expanding(
+            "name: w\nuses: [lib]\ntasks:\n  - name: t\n    command: [sh]\n    service_account: dagron-action-k8s-restart\n",
+        )
+        .unwrap_err();
+        assert!(e.contains("reserved"), "{e}");
+        // ...or a template's task names one...
+        let e = check_by_expanding(
+            "name: w\ntemplates:\n  - name: tpl\n    tasks:\n      - name: t\n        command: [sh]\n        service_account: dagron-action-k8s-scale\ntasks: []\n",
+        )
+        .unwrap_err();
+        assert!(e.contains("reserved"), "{e}");
+        // ...or it does not parse and names one: refused, closed.
+        let e = check_by_expanding("name: [w\n  service_account: dagron-action-k8s-scale").unwrap_err();
+        assert!(e.contains("does not parse"), "{e}");
+        // An action's own `service_account` is no task's.
+        assert!(check_by_expanding("name: a\naction:\n  service_account: dagron-action-k8s-scale\n").is_ok());
+        // An account a parameter fills in: judged with the default on save...
+        let templated = |default: &str| {
+            format!(
+                "name: w\nparameters:\n  sa: \"{default}\"\ntasks:\n  - name: t\n    command: [sh]\n    service_account: \"{{{{ sa }}}}\"\n"
+            )
+        };
+        let e = check_by_expanding(&templated("dagron-action-k8s-scale")).unwrap_err();
+        assert!(e.contains("reserved"), "{e}");
+        assert!(check_by_expanding(&templated("etl-irsa")).is_ok());
+        // ...and with the run's own value where the run is built, which
+        // expands as the save does.
+        let yaml = templated("etl-irsa");
+        crate::dag::DagGraph::from_yaml(&yaml).unwrap();
+        let run = std::collections::BTreeMap::from([("sa".to_string(), "dagron-action-k8s-scale".to_string())]);
+        let e = crate::dag::DagGraph::from_yaml_with_params(&yaml, &run).err().expect("refused").to_string();
+        assert!(e.contains("reserved for the tasks an action workflow"), "{e}");
+        // A default left empty is the run's to give: let through on save,
+        // and judged as the run is built.
+        assert!(check_by_expanding(&templated("")).is_ok());
+        let e = crate::dag::DagGraph::from_yaml_with_params(&templated(""), &run)
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(e.contains("reserved"), "{e}");
+    }
+
+    #[test]
+    fn an_image_s_repository_sets_its_tag_and_digest_aside() {
+        assert_eq!(image_repository("mancube/dagron-step-kube:0.13"), "mancube/dagron-step-kube");
+        assert_eq!(image_repository("mancube/dagron-step-kube@sha256:ab"), "mancube/dagron-step-kube");
+        assert_eq!(image_repository("reg:5000/team/kube:1.2@sha256:ab"), "reg:5000/team/kube");
+        assert_eq!(image_repository("reg:5000/team/kube"), "reg:5000/team/kube");
+        assert_eq!(image_repository(" kube "), "kube");
+        // Docker Hub's spellings of one repository are one.
+        for hub in [
+            "mancube/dagron-step-kube:0.13",
+            "docker.io/mancube/dagron-step-kube:0.13",
+            "index.docker.io/mancube/dagron-step-kube@sha256:ab",
+            "registry-1.docker.io/mancube/dagron-step-kube",
+        ] {
+            assert_eq!(image_repository(hub), "mancube/dagron-step-kube", "{hub}");
+        }
+        for official in ["alpine:3", "library/alpine", "docker.io/library/alpine:3.20"] {
+            assert_eq!(image_repository(official), "alpine", "{official}");
+        }
+        // Another registry's `library/` is its own path, and another
+        // registry is another repository.
+        assert_eq!(image_repository("ghcr.io/library/alpine"), "ghcr.io/library/alpine");
+        assert_eq!(image_repository("library/team/x"), "library/team/x");
+        assert_ne!(image_repository("ghcr.io/mancube/dagron-step-kube"), "mancube/dagron-step-kube");
+        // So a step image named either way is the step.
+        let default = action_step_image().unwrap();
+        let repo = image_repository(&default).to_string();
+        let with = EnvVar {
+            name: WITH_ENV.into(),
+            value: r#"{"op":"snapshot","class":"k8s.scale","target":"t","intent":"i","inputs":{"name":"web"}}"#.into(),
+            value_from: None,
+        };
+        let hub = format!("docker.io/{repo}:9.9");
+        assert_eq!(action_task(&["dagron-step-kube".into()], Some(&hub), &[with]), Ok(()));
     }
 
     #[test]
@@ -761,7 +1583,17 @@ tasks:
     #[test]
     fn the_catalog_carries_each_steps_schema() {
         let c = catalog();
-        assert_eq!(c.iter().map(|s| s.name).collect::<Vec<_>>(), ["csv-clean", "sql-export", "http-extract", "file-fetch", "connector"]);
+        let names: Vec<&str> = c.iter().map(|s| s.name).collect();
+        let want = [
+            "csv-clean",
+            "sql-export",
+            "sql-parity",
+            "http-extract",
+            "file-fetch",
+            "connector",
+            "kube-action",
+        ];
+        assert_eq!(names, want);
         let fetch = c.iter().find(|s| s.name == "file-fetch").unwrap();
         assert!(fetch.with.contains(&"host_key") && fetch.recipe_schema.is_none());
         let csv = c.iter().find(|s| s.name == "csv-clean").unwrap();
@@ -906,6 +1738,35 @@ env: [{ name: API_TOKEN, value_from: { secret: T } }]
         into_leaf(&mut t).unwrap();
         assert_eq!(t.command, ["dagron-step-http"]);
         assert!(t.docker_image.as_deref().unwrap().starts_with("mancube/dagron-step-http:"), "{:?}", t.docker_image);
+    }
+
+    #[test]
+    fn a_parity_step_task_runs_the_sql_step_s_check() {
+        let task = |env: &str, extra: &str| -> TaskSpec {
+            serde_yaml::from_str(&format!(
+                "name: x
+step: sql-parity
+env: [{env}]
+with:
+  source: {{ engine: postgres, dsn: 'postgres://etl@old/shop', table: orders{extra} }}
+  target: {{ engine: snowflake, dsn: 'https://x.snowflakecomputing.com', table: ORDERS }}
+  key: [id]
+"
+            ))
+            .unwrap()
+        };
+        let mut t = task("{ name: PARITY_SOURCE_PASSWORD, value_from: { secret: PW } }", "");
+        into_leaf(&mut t).unwrap();
+        assert_eq!(t.command, ["dagron-step-sql", "parity"]);
+        assert!(t.docker_image.as_deref().unwrap().starts_with("mancube/dagron-step-sql:"), "{:?}", t.docker_image);
+        assert!(t.env.iter().any(|e| e.name == "PARITY_SOURCE_PASSWORD"), "from a secret, beside `with:`");
+        let with: Value = serde_json::from_str(&t.env.iter().find(|e| e.name == WITH_ENV).unwrap().value).unwrap();
+        assert_eq!(with["key"], json!(["id"]));
+
+        let e = into_leaf(&mut task("{ name: PARITY_KEY, value: id }", "")).unwrap_err();
+        assert!(e.contains("sets PARITY_KEY"), "{e}");
+        let e = into_leaf(&mut task("", ", password: x")).unwrap_err();
+        assert!(e.contains("with.source has no 'password'"), "{e}");
     }
 
     /// What the console's Clean CSV block writes (pinned by the frontend's

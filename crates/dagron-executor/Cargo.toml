@@ -53,3 +53,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 # buffer as kube's client puts it in front of the budget.
 tokio = { version = "1", features = ["macros", "rt", "test-util", "time"] }
 tower = { version = "0.5", default-features = false, features = ["buffer", "util"] }
+# The word an allowlist's pod is cleared with begins with the one
+# `dagron-ci-exec wait-cleared` waits for by default: a test holds the two
+# equal. Its own dependencies are in the lock already.
+dagron-ci-exec = { path = "../dagron-ci-exec" }

@@ -13,6 +13,10 @@ import { useToast } from "@/components/Toasts";
 import type { StateExplanation } from "@/types/dagron";
 import type { PlanModel } from "@/lib/state-pending";
 
+// Only an http(s) link is made one: dagron-state checked it, and this keeps any
+// other scheme from becoming a link even so.
+const asLink = (url?: string) => (url && /^https?:\/\//i.test(url) ? url : undefined);
+
 const REASON_COLOR: Record<string, string> = {
   directly_changed: "var(--amber, #b45309)",
   downstream: "var(--blue)",
@@ -64,6 +68,13 @@ export function Explanation({
     <>
       <div className="dy-card" style={{ marginBottom: 16 }}>
         <strong>{explanation.summary}</strong>
+        {asLink(explanation.plan_url) && (
+          <div className="dy-subtitle" style={{ marginTop: 4 }}>
+            <a href={asLink(explanation.plan_url)} target="_blank" rel="noopener noreferrer">
+              The plan, where it is shown ↗
+            </a>
+          </div>
+        )}
         {dialect && (
           <div className="dy-subtitle" style={{ marginTop: 4 }}>
             Rendered as <span className="mono">{dialect}</span> SQL: {statements} statement
@@ -77,6 +88,20 @@ export function Explanation({
           <strong style={{ color: "var(--amber)" }}>A cold plan: made with no committed state, so every model rebuilds.</strong>{" "}
           Nothing says any of them was built before. Check that the target&apos;s state was not lost before approving it;
           once it has run and been committed, later plans rebuild only what changed.
+        </div>
+      )}
+
+      {explanation.warnings && explanation.warnings.length > 0 && (
+        <div className="dy-card" role="alert" style={{ marginBottom: 16, borderColor: "var(--amber)" }}>
+          <strong style={{ color: "var(--amber)" }}>The planner warns about this project.</strong> A model it names may
+          be missing from this plan, or run beside the model it meant: check each before approving.
+          <ul style={{ margin: "8px 0 0", paddingLeft: 20 }}>
+            {explanation.warnings.map((w, i) => (
+              <li key={`${i}:${w.model}:${w.table}`}>
+                <Inline text={w.message} />
+              </li>
+            ))}
+          </ul>
         </div>
       )}
 
@@ -130,7 +155,15 @@ export function Explanation({
               const statementsOf = sql?.get(row.model);
               return (
                 <tr key={row.task}>
-                  <td className="mono">{row.model}</td>
+                  <td className="mono">
+                    {asLink(row.link) ? (
+                      <a href={asLink(row.link)} target="_blank" rel="noopener noreferrer" title="This model in the plan">
+                        {row.model}
+                      </a>
+                    ) : (
+                      row.model
+                    )}
+                  </td>
                   <td>
                     <span className="dy-pill" style={{ color: REASON_COLOR[row.reason] }}>
                       {row.reason === "directly_changed" ? "directly changed" : "downstream"}

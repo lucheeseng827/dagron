@@ -20,9 +20,19 @@ usage: dagron-ci-exec              run the steps this environment describes (ste
        dagron-ci-exec wait-no-network SECS
                                     exit 0 once this pod's network is seen to be gone,
                                     and 125 if it still has one after SECS seconds
-       dagron-ci-exec wait-allowlist SECS
+       dagron-ci-exec wait-allowlist SECS [PROBE]
                                     exit 0 once this pod is seen to be held to its
-                                    allowlist, and 125 if it is not after SECS seconds
+                                    allowlist (PROBE, addresses and ports it does not
+                                    admit, comma-separated, no longer answer), and 125
+                                    if it is not after SECS seconds
+       dagron-ci-exec wait-cleared SECS FILE [WORD]
+                                    exit 0 once FILE says WORD (`cleared` where none is
+                                    given: the engine's word, through a downward API
+                                    volume), and 125 if it does not after SECS seconds
+                                    or WORD is empty
+       dagron-ci-exec sentinel PORT
+                                    take and close every connection on PORT: the
+                                    address wait-allowlist is given as PROBE
        dagron-ci-exec --version";
 
 /// What dagron-ci-exec exits with when it failed, rather than a step: the
@@ -75,7 +85,15 @@ fn main() -> ExitCode {
             ExitCode::from(u8::try_from(code).unwrap_or(1))
         }
         [Some("wait-no-network"), Some(secs)] => wait_no_network(secs),
-        [Some("wait-allowlist"), Some(secs)] => wait_allowlist(secs),
+        [Some("wait-allowlist"), Some(secs)] => wait_allowlist(secs, None),
+        [Some("wait-allowlist"), Some(secs), Some(probe)] => wait_allowlist(secs, Some(probe)),
+        [Some("wait-cleared"), Some(secs), Some(file)] => {
+            wait_cleared(secs, file, dagron_ci_exec::gate::CLEARED)
+        }
+        [Some("wait-cleared"), Some(secs), Some(file), Some(word)] => {
+            wait_cleared(secs, file, word)
+        }
+        [Some("sentinel"), Some(port)] => sentinel(port),
         [Some("--version" | "-V")] => {
             println!("dagron-ci-exec {VERSION} (step protocols 1, 2, 3, 4 and 5)");
             ExitCode::SUCCESS
@@ -144,11 +162,75 @@ fn matrix() -> ExitCode {
 }
 
 /// Hold this pod until it is seen to be held to its allowlist: see
-/// [`dagron_ci_exec::gate`].
-fn wait_allowlist(secs: &str) -> ExitCode {
+/// [`dagron_ci_exec::gate`]. With a probe, at that address alone; without
+/// one, as an engine from before the sentinel asks, at the API server.
+fn wait_allowlist(secs: &str, probe: Option<&str>) -> ExitCode {
     let host = std::env::var("KUBERNETES_SERVICE_HOST").ok();
     let port = std::env::var("KUBERNETES_SERVICE_PORT").ok();
-    match dagron_ci_exec::gate::run_allowlist(secs, host.as_deref(), port.as_deref()) {
+    let waited = match probe {
+        Some(probe) => dagron_ci_exec::gate::run_sentinel(secs, probe),
+        None => dagron_ci_exec::gate::run_allowlist(secs, host.as_deref(), port.as_deref()),
+    };
+    match waited {
+        Ok(said) => {
+            println!("{said}");
+            ExitCode::SUCCESS
+        }
+        Err(why) => {
+            eprintln!("{why}");
+            ExitCode::from(FAILED)
+        }
+    }
+}
+
+/// Be the network sentinel an allowlist's gate asks: see
+/// [`dagron_ci_exec::gate::serve`]. It runs until it is stopped, and ends
+/// at once on SIGTERM or SIGINT (see [`end_on_term`]); it ends by itself
+/// only where it cannot listen.
+fn sentinel(port: &str) -> ExitCode {
+    let listener = match dagron_ci_exec::gate::sentinel_port(port)
+        .and_then(dagron_ci_exec::gate::sentinel_listener)
+    {
+        Ok(listener) => listener,
+        Err(why) => {
+            eprintln!("{why}");
+            return ExitCode::from(FAILED);
+        }
+    };
+    end_on_term();
+    match listener.local_addr() {
+        Ok(addr) => println!("the network sentinel is listening on {addr}"),
+        Err(_) => println!("the network sentinel is listening on port {port}"),
+    }
+    dagron_ci_exec::gate::serve(&listener)
+}
+
+/// The sentinel is its container's first process, which the kernel does
+/// not end for a signal it has no handler for: without one, a pod being
+/// stopped (a rollout, a drain) waits out its whole grace period. It holds
+/// nothing to put away, so it ends at once, with 0.
+#[cfg(unix)]
+fn end_on_term() {
+    extern "C" fn end(_: libc::c_int) {
+        // Async-signal-safe: no unwinding, no buffers flushed.
+        unsafe { libc::_exit(0) }
+    }
+    let handler: extern "C" fn(libc::c_int) = end;
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        // SAFETY: `end` calls only `_exit`, which a signal handler may.
+        unsafe {
+            libc::signal(signal, handler as libc::sighandler_t);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn end_on_term() {}
+
+/// Wait for the engine to clear this pod: see
+/// [`dagron_ci_exec::gate::run_cleared`].
+fn wait_cleared(secs: &str, file: &str, word: &str) -> ExitCode {
+    match dagron_ci_exec::gate::run_cleared(secs, file, word) {
         Ok(said) => {
             println!("{said}");
             ExitCode::SUCCESS

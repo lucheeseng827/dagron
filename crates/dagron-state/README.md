@@ -131,12 +131,14 @@ mounts it at `/api/state`.
 
 | Route | In dagron | What it does |
 |---|---|---|
-| `GET /contract` | `/api/state/contract` | The wire contract revision this build reads, and the move contract (`move_contract`) |
+| `GET /contract` | `/api/state/contract` | The wire contract revision this build reads, and the contracts of a move (`move_contract`) and a check (`check_contract`) |
 | `POST /plans` | `/api/state/plans` | Compile a plan → workflow YAML. Submits nothing. |
 | `POST /plans/explain` | `/api/state/plans/explain` | Why each model rebuilds: summary, rows, markdown, Mermaid |
 | `POST /plans/submit` | `/api/state/plans/submit` | Compile, then submit as a run |
 | `POST /moves` | `/api/state/moves` | Compile a warehouse move → workflow YAML. Submits nothing. See [Warehouse moves](#warehouse-moves) |
 | `POST /moves/submit` | `/api/state/moves/submit` | Compile a move, then submit it as a run |
+| `POST /checks` | `/api/state/checks` | Compile the check of a rebuild → workflow YAML. Submits nothing. See [Checking a rebuild](#checking-a-rebuild) |
+| `POST /checks/submit` | `/api/state/checks/submit` | Compile a check, then submit it as a run |
 
 `POST /plans` and `POST /plans/explain` are the explainability surface: *what would
 this SQL change rebuild, and as what run graph* — with no side effects. It is the
@@ -155,7 +157,10 @@ freshet plan --project ./models --json | dagron-state explain -
 ```
 
 `validate`, `envelope` and `verdict` read a deploy target's manifest; see
-[Target manifests](#target-manifests).
+[Target manifests](#target-manifests). `costs` reads a finished rebuild back; see
+[What a rebuild took](#what-a-rebuild-took). `move` and `check` compile Freshet's two
+other documents; see [Warehouse moves](#warehouse-moves) and
+[Checking a rebuild](#checking-a-rebuild).
 
 ```markdown
 ## State plan
@@ -204,7 +209,7 @@ come in, so the setup is written once per deploy target, in the repository:
 ```yaml
 # .dagron/state/prod.yaml
 target: prod                     # the file is named after it; runs are tagged target.prod
-contract: planner-embed/7        # the planner's wire revision; newer than this build is refused
+contract: planner-embed/8        # the planner's wire revision; newer than this build is refused
 graph: state-graph.json          # optional {model: [upstreams]}, from the repository root
 options:                         # the envelope's `options`, verbatim (CompileOptions)
   command_template: ["dagron-step-sql"]
@@ -245,9 +250,22 @@ compiles the result first and refuses what `compile` would, so a plan made witho
 read it. An empty plan still makes an envelope. None of the three subcommands takes
 `--command` or `--sequential`: a target's command and ordering are its manifest's.
 
+`--links FILE` says where the plan is shown, as `freshet submit --links` wrote it
+(`{"url", "model_url"}`, `model_url` with `{model}` for a model's name): it becomes
+`options.links`, which only `envelope` sets (a manifest that sets it is refused as an
+unknown key). `compile` gives each task `FRESHET_PLAN_URL`, its model's place in the
+plan (the name put in percent-encoded), or the plan's page where no `model_url` was
+named, so a step can print it or post it where a failure is read; `explain` links the
+plan under the summary and each row to its model, as the console's explanation does.
+A link must be an absolute `http`/`https` URL with nothing in it that would end it
+early (whitespace, a control character, `<`, `>`, `"`, a backtick), or the envelope
+is refused, as is an `options.env` or `options.secret_env` that sets
+`FRESHET_PLAN_URL` itself.
+
 `verdict` says whether an envelope needs a person, under the manifest's
 `auto_approve`: `nothing` (no model rebuilds), `small` (at most `max_models`, with
-no warning `explain` would show — a widened write, statements that are not atomic —
+no warning `explain` would show — a widened write, statements that are not atomic, or
+one of the planner's own `warnings`, such as a table one edit from a model —
 not a restatement, and not a cold plan, which the planner marks `"cold": true` when it
 had no committed state to diff against), or `rebuilds`. The word alone goes to stdout, for a
 pipeline's `when:`; each reason goes to stderr. It takes the envelope rather than
@@ -258,6 +276,45 @@ target's. Without `auto_approve`, every plan that rebuilds anything is `rebuilds
 graph, a sample plan, and the dagron-ci pipeline that plans after a merge, holds the
 envelope for approval in the console (State plans → Pending) unless its verdict is
 `small`, and applies exactly the approved bytes, parked on the rebuild run. `docs/STATE_PLAN_USECASES.md`, "Reviewed apply", has the design.
+
+## What a rebuild took
+
+A plan is priced by Freshet's rate card, and, where the team records what its runs
+cost in `costs.json` (`freshet cost record`), in the team's own unit too. dagron
+stamps when each task's attempt began (`started_at`, at its claim) and when it ended
+(`finished_at`), so a rebuild run says what each of its models took:
+
+```sh
+curl -fsS -H "Authorization: Bearer $TOKEN" "$DAGRON_URL/api/runs/$RUN_ID" > rebuild.json
+dagron-state costs state-envelope.json rebuild.json > costs-of-run.json
+jq -c '.records[]' costs-of-run.json | while read -r r; do
+  partitions=$(printf '%s' "$r" | jq -r '.partitions // empty')
+  freshet cost record --project ./models --unit seconds \
+    --model "$(printf '%s' "$r" | jq -r .model)" --value "$(printf '%s' "$r" | jq -r .seconds)" \
+    ${partitions:+--partitions "$partitions"}
+done
+```
+
+```json
+{"unit": "seconds",
+ "records": [{"model": "stg_orders", "task": "stg_orders", "seconds": 12.4},
+             {"model": "fct_events", "task": "fct_events", "seconds": 31.0, "partitions": 2}],
+ "not_recorded": [{"model": "dim_users", "task": "dim_users", "why": "it was a cache hit: nothing ran"}]}
+```
+
+`costs` takes the envelope the rebuild was submitted as (or the bare plan: the task
+names are the same) and the run's detail, and reads each model's task by the name
+`compile` gives it, so two models whose names sanitize alike stay apart. The rules
+are `freshet cost record`'s: `seconds` of wall-clock time from the claim to the end;
+a model rebuilt whole is one run, one rebuilt over N partitions is recorded with N
+(and kept as its cost over N); a rebuild of no partitions records nothing. A failed,
+cancelled or skipped task is no run of its model, nor is a cache hit, and each model
+not recorded is a line on stderr as well as in `not_recorded`. It refuses a run that
+has not succeeded — a rerun would record its models that had succeeded twice — and a
+run whose tasks are not the envelope's models. It writes nothing: `freshet cost
+record` stays the one writer of `costs.json`. Its lock keeps two writers on one host
+apart; a `costs.json` kept in a bucket is kept whole by what uploads it, as the
+example pipeline's `record` puts it back only over the version it read.
 
 ## Use it
 
@@ -341,7 +398,7 @@ much harder than those thirty lines, the difficulty is in your run API, not here
 | Code | When |
 |---|---|
 | `201` | Submitted; body carries the `run_id` |
-| `400` | The planner reported a failure, no `command_template` was given, the template uses `{{ sql }}` and the plan carries no SQL, or a variable is in both `env` and `secret_env` |
+| `400` | The planner reported a failure, no `command_template` was given, the template uses `{{ sql }}` and the plan carries no SQL, a variable is in both `env` and `secret_env`, or `options.links` holds a link that is not one (or `env` sets `FRESHET_PLAN_URL` beside it) |
 | `401` | No valid credential (dagron layers its own auth over this component) |
 | `422` | The plan is **empty** — nothing to rebuild |
 | `429` | The host is at a capacity limit and made no run: in dagron, the in-flight caps (`MAX_INFLIGHT_RUNS`, `MAX_INFLIGHT_TASKS`) or the workflow's `max_active_runs`. Submit the same plan again later |
@@ -480,7 +537,94 @@ the same `env`/`secret_env`.
 `check_only: true` compiles just the parity tasks, for the side-by-side period: both
 warehouses already rebuild the partition from their own plans, and the question is
 whether they still agree. `sql_command` and `parity_command` override the argv.
+`artifact_api: true` gives the parity tasks the run's
+[artifact API](../../docs/HOWTO.md#a-runs-artifacts-from-a-container-artifact_api), so that
+one that runs in a container keeps its `parity.json` with the run. It is off until you ask,
+since a task that asks for the API fails on an engine whose operator offers none.
 Offline, `dagron-state move <move.json|->` prints the YAML (`--json` prints the same spec as JSON).
+
+## Checking a rebuild
+
+A rebuild that succeeded is one whose statements ran. Whether each table then holds
+what its model's SQL gives is another question, and `freshet plan --check FILE` (or
+`restate --check FILE`) writes it down beside the plan: contract `freshet-check/1`, for
+each model the partitions the plan rebuilds, the model's own SQL, and the table. Each
+**unit** compiles to one task:
+
+```text
+<model>__check     dagron-step-sql parity
+                   source: the model's SQL, run again    target: the table
+                   exit 0 equal, 2 not shown equal, 1 not compared
+```
+
+```sh
+freshet restate --project ./models --model sales --partitions 2026-06-01..2026-06-02 \
+    --sql postgres --schema analytics --json --check check.json > plan.json
+# … run the plan, and once its run has succeeded:
+jq -n --slurpfile check check.json '{check: $check[0], options: {
+    env: {PARITY_SOURCE_DSN: "postgresql://reader@warehouse/analytics",
+          PARITY_TARGET_DSN: "postgresql://reader@warehouse/analytics"},
+    secret_env: {PARITY_SOURCE_PASSWORD: "WAREHOUSE_READER_PASSWORD",
+                 PARITY_TARGET_PASSWORD: "WAREHOUSE_READER_PASSWORD"}}}' \
+  | curl -sS -X POST http://localhost:8080/api/state/checks/submit \
+      -H 'content-type: application/json' -H "authorization: Bearer $DAGRON_TOKEN" -d @-
+```
+
+```json
+{ "run_id": "0f0c…", "unit_count": 3, "task_count": 3,
+  "not_checked": [{ "model": "v_sales", "reason": "a view holds no rows of its own. …" }] }
+```
+
+**What it proves.** That the table holds what the SQL gives now, over the partitions the
+plan rebuilt. Not that the SQL is right: both sides run the same SQL. An input that
+changed after the rebuild shows as a difference too, so check soon after it. It costs one
+more computation of the same partitions. Values are compared at the table's own types, so
+one that was rounded as it was written is no difference, and the verdict says whose types.
+A partition with no row on either side is equal too, so an equal verdict names those of the
+plan's that have none (`…, with no row for 2026-06-03 (1 of 7 partitions)`), and
+`parity.json` has them all in `empty_partitions`. It asks the table for that once more. Of a
+model with more than 100 partitions in the plan, it says instead that it did not look.
+
+**What it does not compare, it says.** Freshet names the models a second run cannot judge
+(a view, a `merge`, …) in `not_checked`: the reply carries them, `dagron-state check`
+prints them on stderr, and the run keeps them in its first task's `input`. A column that
+is another value after each run (`now()`) is left out by `PARITY_EXCLUDE`, and is in its
+task's `input` (`not_compared`), in the step's verdict and in its `parity.json`. So is
+one that you leave out yourself, with `exclude`.
+
+**Nothing to check is not an error.** A plan of views alone, or an empty one, has no
+units. The reply is then a `200` with a `message` and no `run_id`, where a submitted
+check is a `201`. An empty move or plan is a `422` instead. So a script reads
+`unit_count` before it waits on a run.
+
+The check sets each side's `ENGINE`, `SCHEMA`, `TABLE`, `RELATION` and `WHERE`,
+`PARITY_EXCLUDE` and `PARITY_PARTITIONS`, and refuses options that set them too. The rest is
+yours:
+
+- **The connection.** Both sides are in the one store. Names in the model's SQL resolve in
+  the task's session, so the source needs the search path or default dataset the rebuild
+  had. The tasks only read, so an account that can only read is enough, if it may read
+  what the models read. A model whose SQL does more than read is the exception: one that
+  calls `nextval` advances the sequence a second time, and needs the right to.
+- **`exclude`** leaves more columns out, by model: `{"events": ["payload"]}`. That is for a
+  type the step cannot compare (an array, JSON, a time of day), which otherwise fails the
+  task with exit 1 and the column's name, and for a value that changes in a way Freshet
+  does not see. A model that is not in the check is passed over, so one list serves every
+  plan.
+- **`PARITY_NARROW_ROWS`** is `0` unless you set it: no row of a table reaches the log.
+  Set it to see up to that many rows that differ.
+- **`env`** values expand `{{ model }}` and `{{ partitions }}`; `workflow_name`
+  (`backfill-check`), `tags`, `max_attempts`, `timeout_secs`, `parity_command` and
+  `artifact_api` (as for a move, above) are the others. `max_attempts` asks a difference again too, not only a connection that failed.
+
+**A table that did not land has to be rebuilt with everything that reads it.** Its readers
+were rebuilt from what it held, and their SQL is run again on what it holds, so they are
+equal while it is wrong and different once it alone is put right. For the same reason, ask
+every comparison again after that (`POST /api/runs/{id}/rerun` with `{"from":"all"}`), and
+not the failed ones alone. Where more than one failed, the first in the plan's order is the
+one to look at. Offline, `dagron-state check <check.json|->` prints the YAML (`--json` prints
+the same spec as JSON). [`examples/state`](../../examples/state/README.md) runs a check
+between the rebuild and the commit.
 
 ## Dependency edges
 
@@ -537,11 +681,13 @@ buys, and the reason the API level is kept separate.
 `src/wire.rs` mirrors the planner's response DTOs rather than importing them, so the
 duplication needs a guard. Upstream gets one free (an exhaustive, no-wildcard match
 that breaks compilation when a variant is added); this side is guarded by
-`WIRE_CONTRACT_VERSION` (currently `planner-embed/7`) plus fixtures in
+`WIRE_CONTRACT_VERSION` (currently `planner-embed/11`) plus fixtures in
 `tests/wire_contract.rs` — one hand-written, and one per contract revision
 **captured verbatim from the planner CLI as actually built** (v2 fan-in, v3 widening,
-v4 cold plan and v4 restatement, v6 cold plan, which says it is cold, and v7 plan,
-priced from a recorded run, which compiles as a v6 one does).
+v4 cold plan and v4 restatement, v6 cold plan, which says it is cold, v7 plan,
+priced from a recorded run, which compiles as a v6 one does, v8 plan, warning of a
+near miss, which compiles as a v7 one does and keeps its warning, and v11 owed re-plan,
+with `changed_columns` and `owed`, which compiles as the same plan without them does).
 
 If a contract test fails, the contract moved: fix `wire.rs` and bump the version.
 Do not edit the fixture to match the code.
@@ -552,4 +698,6 @@ Do not edit the fixture to match the code.
 cargo test -p dagron-state
 ```
 
-Nothing here needs a database, a network, or a running dagron.
+Nothing here needs a network or a running dagron. `dagron_compat.rs` runs a
+rebuild on dagron's own SQLite store (a file in the temp directory), so `costs` is
+checked against the times dagron's real claim and finish write.

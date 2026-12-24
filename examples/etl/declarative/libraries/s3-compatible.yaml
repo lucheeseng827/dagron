@@ -25,7 +25,7 @@ templates:
       recipe: ""
       # where the dropped rows go, with the step and the reason; "" for none
       rejects: ""
-      image: mancube/dagron-step-csv:0.12
+      image: mancube/dagron-step-csv:0.13
       s3_endpoint: http://minio:9000
       s3_region: us-east-1
       # "true" for a plain-http endpoint (a laptop, a closed network)

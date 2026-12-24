@@ -37,8 +37,8 @@ then redrive or discard.
 
 ```bash
 curl -s localhost:8080/api/dead-letters -b cookies.txt          # list
-curl -s -X POST localhost:8080/api/dead-letters/<id>/redrive -b cookies.txt
-curl -s -X DELETE localhost:8080/api/dead-letters/<id> -b cookies.txt
+curl -s -X POST localhost:8080/api/dead-letters/<id>/redrive -b cookies.txt -H 'Origin: http://localhost:8080'
+curl -s -X DELETE localhost:8080/api/dead-letters/<id> -b cookies.txt -H 'Origin: http://localhost:8080'
 ```
 
 **Python SDK**
@@ -99,7 +99,7 @@ disagrees with what is running.
 
 ```bash
 curl -s localhost:8080/api/settings/dead-letters -b cookies.txt
-curl -s -X PUT localhost:8080/api/settings/dead-letters -b cookies.txt \
+curl -s -X PUT localhost:8080/api/settings/dead-letters -b cookies.txt -H 'Origin: http://localhost:8080' \
   -H 'content-type: application/json' -d '{"max_attempts":5}'
 ```
 

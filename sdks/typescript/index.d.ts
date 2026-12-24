@@ -564,6 +564,43 @@ export interface CreatedToken {
 }
 
 /**
+ * A join token as listed. `revoked_at` is null until revoked; there is no
+ * expired flag, so compare `expires_at` yourself.
+ */
+export interface JoinToken {
+  id: string;
+  /** The runner classes its runners may serve. */
+  labels: string[];
+  max_uses: number;
+  uses: number;
+  created_by: string;
+  created_at: string;
+  expires_at: string;
+  revoked_at: string | null;
+}
+
+/** A minted join token — the only response that ever carries the plaintext. */
+export interface CreatedJoinToken extends JoinToken {
+  /** `dgrj_…`. Shown once. There is no way to retrieve it later. */
+  token: string;
+}
+
+/** What `GET /api/runners/queue` answers: one entry per label, in the order asked. */
+export interface RunnerQueue {
+  labels: Array<{
+    label: string;
+    /** Ready tasks of this runner class that are due. */
+    ready: number;
+    /** Running tasks a session holds. */
+    running: number;
+    /** Live, non-draining sessions serving the label. */
+    sessions: number;
+    /** Sum of those sessions' capacity. */
+    capacity: number;
+  }>;
+}
+
+/**
  * What `GET /api/git-repos` answers: the tracked repositories **plus** the
  * registry's own state. Deliberately not a bare array — a repo list alone
  * cannot say whether a worker is running to sync it, or whether a credential
@@ -852,6 +889,26 @@ export declare class Client {
   syncGitRepo(repoId: string): Promise<Dict>;
   /** Requires the `admin` group; `403` otherwise. */
   disconnectGitRepo(repoId: string): Promise<void>;
+
+  // remote runners (Postgres build; a one-node SQLite gateway answers `501`)
+  /**
+   * Requires the `admin` group and a password session ({@link Client#login}); an API token gets
+   * `403`. Unset options take the server defaults (`maxUses` 1, `ttlSecs` 86400). A bare string
+   * is one label, not one per character.
+   */
+  createJoinToken(labels: string[] | string, opts?: { maxUses?: number; ttlSecs?: number }): Promise<CreatedJoinToken>;
+  /** Requires the `admin` group; `403` otherwise. */
+  listJoinTokens(): Promise<JoinToken[]>;
+  /** Requires the `admin` group; `403` otherwise. Idempotent. */
+  revokeJoinToken(tokenId: string): Promise<{ revoked: boolean }>;
+  /** Any authenticated caller. Each runner carries its `sessions`. */
+  listRunners(): Promise<Dict[]>;
+  /** Requires the `admin` group; `403` otherwise. `draining` counts the sessions newly marked. */
+  drainRunner(runnerId: string): Promise<{ draining: number }>;
+  /** Requires the `admin` group; `403` otherwise. Idempotent. */
+  revokeRunner(runnerId: string): Promise<{ revoked: boolean; sessions_ended: number }>;
+  /** Any authenticated caller. Without `labels`, every label a non-revoked runner serves. */
+  runnerQueue(opts?: { labels?: string[] | string }): Promise<RunnerQueue>;
 
   // observability
   metrics(): Promise<Dict>;

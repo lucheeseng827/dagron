@@ -56,20 +56,34 @@ pub(crate) fn as_task_result(r: RunnerResult) -> Option<TaskResult> {
         // The runner's word: `false` where it could not see the task's
         // process go, which the retry branch then does not try again, as it
         // does not one of this engine's own.
-        retryable: r.retryable,
+        // Never where its process was not seen to go, whatever else it says:
+        // a retry would run beside what is left.
+        retryable: r.retryable && !r.end_unconfirmed,
+        // The runner's own word that it could not see the task's process go,
+        // apart from `retryable`: a failure not tried again for another
+        // reason keeps its output as it is.
+        end_unconfirmed: r.end_unconfirmed,
         fence: r.fence,
         finished: Instant::now(),
         spec: spec.map(Box::new),
         // A task stopped because it was asked to, whose work the runner saw
-        // gone: cancelled, as one of this engine's would be.
-        stopped: if outcome == Outcome::Cancelled {
-            Stopped::Gone
-        } else {
-            Stopped::No
+        // gone: cancelled, as one of this engine's would be; one whose work
+        // it did not see gone is a stop not confirmed, as one of this
+        // engine's would be (its output says so, and a recovery waits on it).
+        stopped: match (outcome, r.end_unconfirmed) {
+            (Outcome::Cancelled, false) => Stopped::Gone,
+            (Outcome::Cancelled, true) => Stopped::Unseen,
+            _ => Stopped::No,
         },
         teardown: false,
         // dagron-api gives no task of a run that is not trusted to a runner.
         confined: false,
+        // A runner that fenced its work says nothing of it: what reaches
+        // this engine is never fenced.
+        fenced: false,
+        // The runner protocol carries only the output: a runner's Kubernetes
+        // end is classified from the line its executor wrote there.
+        fault: None,
     })
 }
 
@@ -86,10 +100,47 @@ mod tests {
             exit_code: Some(3),
             output: Some("boom".into()),
             retryable: true,
+            end_unconfirmed: false,
             run_id: Some("run1".into()),
             attempt: 1,
             input: input.map(str::to_string),
         }
+    }
+
+    /// A runner's end it could not see is never tried again, whatever its
+    /// `retryable` says; a cancel whose work it did not see gone is a stop
+    /// not confirmed (its output says so, which a recovery waits on), one it
+    /// saw gone a cancel.
+    #[test]
+    fn a_runner_s_unseen_end_is_not_retried_and_is_said_so() {
+        let spec = r#"{"name":"build","command":["make"],"max_attempts":3}"#;
+        let mut unseen = word("failed", Some(spec));
+        unseen.end_unconfirmed = true;
+        let r = as_task_result(unseen).unwrap();
+        assert!(!r.retryable && r.end_unconfirmed && r.stopped == Stopped::No);
+
+        let mut cancel = word("cancelled", None);
+        cancel.end_unconfirmed = true;
+        let r = as_task_result(cancel).unwrap();
+        assert!(r.stopped == Stopped::Unseen && !r.retryable);
+        assert!(crate::unconfirmed_stop_note(r.output.as_deref())
+            .starts_with(dagron_core::models::UNCONFIRMED_STOP_NOTE));
+        assert!(as_task_result(word("cancelled", None)).unwrap().stopped == Stopped::Gone);
+    }
+
+    /// A runner's failure it says is not to be tried again, but whose
+    /// process it did not say it could not see go, is no unconfirmed end:
+    /// its output is kept as it is.
+    #[test]
+    fn a_runner_s_permanent_failure_keeps_its_output() {
+        let mut permanent = word("failed", None);
+        permanent.retryable = false;
+        let r = as_task_result(permanent).unwrap();
+        assert!(!r.retryable && !r.end_unconfirmed);
+        assert_eq!(
+            crate::failure_output(r.end_unconfirmed, r.output).as_deref(),
+            Some("boom")
+        );
     }
 
     /// A runner's timeout whose process it could not see go is not to be
@@ -99,9 +150,10 @@ mod tests {
         let spec = r#"{"name":"build","command":["make"],"max_attempts":3}"#;
         let mut unconfirmed = word("timed_out", Some(spec));
         unconfirmed.retryable = false;
+        unconfirmed.end_unconfirmed = true;
         let r = as_task_result(unconfirmed).unwrap();
         assert!(r.timed_out && r.retry_on_timeout && r.max_attempts == 3);
-        assert!(!r.retryable);
+        assert!(!r.retryable && r.end_unconfirmed);
         assert!(
             as_task_result(word("timed_out", Some(spec)))
                 .unwrap()

@@ -68,9 +68,10 @@ async fn run_listener(
     // at PgBouncer (transaction mode), which cannot serve a session-scoped
     // LISTEN — this listener must hit the direct Postgres endpoint
     // (the split-DSN setup). Unset = share the pool config.
-    let mut listener = match std::env::var("DATABASE_LISTEN_URL") {
-        Ok(url) if !url.trim().is_empty() => PgListener::connect(url.trim()).await?,
-        _ => PgListener::connect_with(pool).await?,
+    // Read once (`db::listen_url`), as the pool was sized by it.
+    let mut listener = match crate::db::listen_url() {
+        Some(url) => PgListener::connect(url).await?,
+        None => PgListener::connect_with(pool).await?,
     };
     listener.listen(EVENT_CHANNEL).await?;
     ready.store(true, Ordering::Release);

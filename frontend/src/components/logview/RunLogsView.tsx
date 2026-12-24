@@ -205,7 +205,7 @@ export default function RunLogsView({
                 style={{ cursor: "pointer", fontSize: 11, padding: "3px 8px" }}
                 title={`${t.name} — ${t.status}${
                   t.selected ? ` · ${t.matched.toLocaleString()} of ${t.total.toLocaleString()} lines` : ""
-                }`}
+                }${t.cut ? " · the end of a long log: open the task for all of it" : ""}`}
               >
                 <span
                   className="dy-dot dy-dot-sm"
@@ -219,6 +219,19 @@ export default function RunLogsView({
               </button>
             );
           })}
+        </div>
+      )}
+
+      {/* A long task log is read from its end here (the server reads no more
+          of each than its last 1 Mi characters); the task's own view has it all. */}
+      {data?.cut && (
+        <div style={{ fontSize: 11, color: "var(--dim)" }}>
+          Showing only the end of the log of{" "}
+          {data.tasks
+            .filter((t) => t.cut)
+            .map((t) => t.name)
+            .join(", ")}
+          : open the task to read all of it.
         </div>
       )}
 

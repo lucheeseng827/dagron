@@ -1,0 +1,177 @@
+{{- if and (eq .Values.engine.executor "k8s") .Values.engine.taskNetworkPolicy .Values.engine.taskNetworkAllowlists .Values.engine.taskNetworkSentinel.create }}
+{{- /* The network sentinel: what the gate of a task held to an allowlist
+       asks. Its name, dagron-task-network-sentinel, is the engine's, as the
+       policies' names are. The image is the gate's own, dagron-ci-exec,
+       unless one is given. */}}
+{{- $image := .Values.engine.taskNetworkSentinel.image }}
+{{- if not $image }}
+{{- range .Values.engine.extraEnv }}
+{{- if and (eq (toString .name) "DAGRON_CI_EXEC_IMAGE") .value }}{{- $image = .value }}{{- end }}
+{{- end }}
+{{- end }}
+{{- if not $image }}
+{{- fail "engine.taskNetworkAllowlists runs a network sentinel from the dagron-ci-exec image, and DAGRON_CI_EXEC_IMAGE in engine.extraEnv has no value to take it from (a valueFrom is not read at render): set engine.taskNetworkSentinel.image" }}
+{{- end }}
+{{- $port := int .Values.engine.taskNetworkSentinel.port }}
+# engine.taskNetworkAllowlists: the network sentinel. A task held to an
+# allowlist starts once its pod is seen to be held, and a pod is seen to be
+# held by an address its allowlist does NOT admit no longer answering it:
+# this Service, in front of pods that take every connection and close it.
+# The engine reads it as it starts and before each such task, and refuses
+# the task unless the Service has a cluster address and one TCP port, no
+# NetworkPolicy keeps any pod out of it, and the allowlist's rules leave it
+# out. Where none of its pods is ready by a TCP probe of that port, the
+# task is handed back to wait (no attempt spent) until that has lasted
+# DAGRON_KUBE_SENTINEL_WAIT_SECS (600 s by default), and only then refused;
+# an engine that starts then starts, warning. An allowlist may allow the
+# API server and the name servers.
+#
+# A NetworkPolicy of this namespace that selects these pods must let every
+# pod in on the port (an ingress rule with no `from`, or from
+# `podSelector: {}` or `namespaceSelector: {}`; not an ipBlock; this chart makes none
+# such), and an allowlist must not take in their labels, addresses or port:
+# a `podSelector: {}` rule with no ports does. Only networking.k8s.io/v1
+# NetworkPolicy is read: a CNI's own policies (Cilium's, Calico's) and
+# AdminNetworkPolicy are not, and must not hold these pods.
+#
+# The gate asks the Service and each of these pods at its own address. The
+# engine reads them before a task's pod is made, and again once its gate has
+# let it through, and clears the pod only where nothing moved in between: a
+# sentinel rolled, restarted or made again while a gate asked has that
+# task's pod deleted and the task handed back, unstarted. So the pods are spread across nodes, kept one up through
+# a drain (the PodDisruptionBudget) and rolled one at a time with none down,
+# and the Service sends to ready pods alone, from every node: leave
+# publishNotReadyAddresses and internalTrafficPolicy as they are.
+apiVersion: v1
+kind: Service
+metadata:
+  name: dagron-task-network-sentinel
+  labels:
+    {{- include "dagron.labels" . | nindent 4 }}
+    app.kubernetes.io/component: task-network-sentinel
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: task-network-sentinel
+  ports:
+    - name: sentinel
+      port: {{ $port }}
+      targetPort: sentinel
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dagron-task-network-sentinel
+  labels:
+    {{- include "dagron.labels" . | nindent 4 }}
+    app.kubernetes.io/component: task-network-sentinel
+spec:
+  replicas: {{ .Values.engine.taskNetworkSentinel.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: task-network-sentinel
+  # A new pod ready before an old one goes: never none up.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        {{- include "dagron.labels" . | nindent 8 }}
+        app.kubernetes.io/component: task-network-sentinel
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # It ends at once on SIGTERM and holds nothing: a short grace keeps a
+      # rollout or a drain from waiting on it.
+      terminationGracePeriodSeconds: {{ .Values.engine.taskNetworkSentinel.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- include "dagron.podSecurityContext" (dict "root" $ "uid" 65532) | nindent 8 }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.engine.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.engine.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.engine.taskNetworkSentinel.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- else }}
+      # On different nodes where there are: a node that dies silently takes
+      # one, and the gate asks each.
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/instance: {{ .Release.Name }}
+                    app.kubernetes.io/component: task-network-sentinel
+      {{- end }}
+      {{- with .Values.engine.taskNetworkSentinel.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: sentinel
+          # As given, as the engine's DAGRON_CI_EXEC_IMAGE is.
+          image: {{ $image | quote }}
+          imagePullPolicy: {{ .Values.engine.taskNetworkSentinel.imagePullPolicy | default "IfNotPresent" }}
+          args: ["sentinel", {{ $port | quote }}]
+          ports:
+            - name: sentinel
+              containerPort: {{ $port }}
+              protocol: TCP
+          # What the engine reads to know something listens on the port:
+          # the kubelet connects to it to call the pod ready.
+          readinessProbe:
+            tcpSocket:
+              port: sentinel
+            periodSeconds: 2
+            failureThreshold: 1
+          livenessProbe:
+            tcpSocket:
+              port: sentinel
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.engine.taskNetworkSentinel.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+{{- with .Values.engine.taskNetworkSentinel.podDisruptionBudget }}
+{{- if .enabled }}
+---
+# One up through a drain, so that a voluntary disruption does not take the
+# last: with none up every task held to an allowlist waits, and is refused
+# once that has lasted DAGRON_KUBE_SENTINEL_WAIT_SECS.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: dagron-task-network-sentinel
+  labels:
+    {{- include "dagron.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: task-network-sentinel
+spec:
+  minAvailable: {{ .minAvailable }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ $.Release.Name }}
+      app.kubernetes.io/component: task-network-sentinel
+{{- end }}
+{{- end }}
+{{- end }}

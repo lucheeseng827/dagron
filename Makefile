@@ -24,6 +24,10 @@ SOURCE_STACK ?= compose.yaml
 # The console + REST API (compose stack). The engine's own management API is a
 # different port with a different auth model — see the two "submit" groups.
 API      ?= http://localhost:8080
+# API's origin (scheme://host[:port], any path or trailing slash left off),
+# sent as Origin with a write made with the session cookie (dagron-api's CSRF
+# guard takes one only from its own origin).
+API_ORIGIN = $(shell printf '%s' '$(API)' | sed -E 's|^([A-Za-z][A-Za-z0-9+.-]*://[^/]*).*|\1|')
 ENGINE   ?= http://localhost:8787
 
 # The dev admin compose seeds on first start only. Change both for a real
@@ -184,7 +188,7 @@ login: ## Log in and store the session cookie in cookies.txt
 	  -d '{"email":"$(EMAIL)","password":"$(PASSWORD)"}'
 
 api-submit: login ## Submit a DAG through dagron-api (DAG=…; needs jq)
-	curl -fsS -b "$(COOKIES)" -X POST $(API)/api/runs \
+	curl -fsS -b "$(COOKIES)" -H "Origin: $(API_ORIGIN)" -X POST $(API)/api/runs \
 	  -H 'Content-Type: application/json' \
 	  -d "$$(jq -Rn --arg y "$$(cat $(DAG))" '{yaml:$$y}')"
 
@@ -231,7 +235,7 @@ dead-letters: ## Tasks that exhausted their retries (docs/DEAD_LETTERS.md)
 redrive: ## Put one dead letter back on the queue (ID=…)
 	@[ -n "$(ID)" ] || { echo "usage: make redrive ID=<dead-letter-id>"; exit 2; }
 	$(SESSION)
-	curl -fsS -b "$(COOKIES)" -X POST $(API)/api/dead-letters/$(ID)/redrive
+	curl -fsS -b "$(COOKIES)" -H "Origin: $(API_ORIGIN)" -X POST $(API)/api/dead-letters/$(ID)/redrive
 
 ##@ Build · test · lint (the same commands, in the same order, as CI)
 
@@ -296,7 +300,7 @@ examples: ## List the runnable example DAGs
 
 ETL_DIR        ?= examples/etl/declarative
 # Built from this checkout until the image is published; afterwards
-# `STEP_CSV_IMAGE=mancube/dagron-step-csv:0.12` and skip `etl-image`.
+# `STEP_CSV_IMAGE=mancube/dagron-step-csv:0.13` and skip `etl-image`.
 STEP_CSV_IMAGE ?= dagron-step-csv:local
 DOCKER_SOCK    ?= /var/run/docker.sock
 # Behind a proxy that re-signs TLS, the build's cargo needs to reach it, e.g.

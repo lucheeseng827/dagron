@@ -643,6 +643,128 @@ test("a repository credential is set and cleared", async () => {
   assert.deepEqual(JSON.parse(last().body).auth, { kind: "https", token: "t" });
 });
 
+// ── remote runners ──────────────────────────────────────────────────────────
+
+test("join tokens are minted, listed and revoked", async () => {
+  const api = new Client(base, { token: "tok" });
+  respond("POST", "/api/runners/join-tokens", 201, { id: "j1", token: "dgrj_secret" });
+  assert.equal(
+    (await api.createJoinToken(["gpu", "linux"], { maxUses: 5, ttlSecs: 3600 })).token,
+    "dgrj_secret",
+  );
+  assert.equal(last().method, "POST");
+  assert.deepEqual(JSON.parse(last().body), { labels: ["gpu", "linux"], max_uses: 5, ttl_secs: 3600 });
+
+  // Unset options are left to the server's defaults, not sent as null.
+  await api.createJoinToken(["gpu"]);
+  assert.deepEqual(JSON.parse(last().body), { labels: ["gpu"] });
+
+  // A bare string is one label, not ["l", "i", "n", "u", "x"]: the server would
+  // accept those one-letter classes and mint a token that never serves `linux`.
+  await api.createJoinToken("linux");
+  assert.deepEqual(JSON.parse(last().body), { labels: ["linux"] });
+
+  respond("GET", "/api/runners/join-tokens", 200, [{ id: "j1", uses: 0, revoked_at: null }]);
+  assert.equal((await api.listJoinTokens())[0].id, "j1");
+  assert.equal(last().method, "GET");
+  assert.deepEqual(last().query, {});
+
+  respond("POST", "/api/runners/join-tokens/a%2Fb/revoke", 200, { revoked: true });
+  assert.deepEqual(await api.revokeJoinToken("a/b"), { revoked: true });
+  assert.equal(last().method, "POST");
+  assert.equal(last().path, "/api/runners/join-tokens/a%2Fb/revoke");
+  assert.equal(last().body, "");
+});
+
+test("runners are listed, drained and revoked", async () => {
+  const api = new Client(base, { token: "tok" });
+  respond("GET", "/api/runners", 200, [{ id: "r1", name: "box", sessions: [{ id: "s1", live: true }] }]);
+  assert.equal((await api.listRunners())[0].sessions[0].live, true);
+  assert.equal(last().method, "GET");
+  assert.equal(last().path, "/api/runners");
+  assert.deepEqual(last().query, {});
+
+  respond("POST", "/api/runners/a%2Fb/drain", 200, { draining: 2 });
+  assert.equal((await api.drainRunner("a/b")).draining, 2);
+  assert.equal(last().method, "POST");
+  assert.equal(last().path, "/api/runners/a%2Fb/drain");
+  assert.equal(last().body, "");
+
+  respond("POST", "/api/runners/a%2Fb/revoke", 200, { revoked: true, sessions_ended: 1 });
+  assert.deepEqual(await api.revokeRunner("a/b"), { revoked: true, sessions_ended: 1 });
+  assert.equal(last().method, "POST");
+  assert.equal(last().path, "/api/runners/a%2Fb/revoke");
+  assert.equal(last().body, "");
+});
+
+test("the runner queue takes its labels as one comma-joined parameter", async () => {
+  const api = new Client(base, { token: "tok" });
+  const queue = { labels: [{ label: "gpu", ready: 3, running: 1, sessions: 1, capacity: 2 }] };
+  respond("GET", "/api/runners/queue", 200, queue);
+  assert.deepEqual(await api.runnerQueue({ labels: ["gpu", "linux"] }), queue);
+  assert.equal(last().method, "GET");
+  assert.deepEqual(last().query, { labels: ["gpu,linux"] });
+
+  // No labels: the server answers for every label a live runner serves.
+  await api.runnerQueue();
+  assert.deepEqual(last().query, {});
+  await api.runnerQueue({ labels: [] });
+  assert.deepEqual(last().query, {});
+});
+
+test("a refused or rejected join token surfaces as DagronError", async () => {
+  const api = new Client(base, { token: "dgp_apitoken" });
+  // An API token cannot mint: the gateway answers in plain text, not JSON.
+  respond(
+    "POST",
+    "/api/runners/join-tokens",
+    403,
+    "managing API tokens requires signing in with a password, not an API token",
+  );
+  await assert.rejects(api.createJoinToken(["gpu"]), (err) => {
+    assert.ok(err instanceof DagronError);
+    assert.equal(err.status, 403);
+    assert.match(err.message, /requires signing in with a password/);
+    return true;
+  });
+
+  respond("POST", "/api/runners/join-tokens", 422, "Failed to deserialize the JSON body");
+  await assert.rejects(api.createJoinToken(["gpu"], { maxUses: "lots" }), (err) => {
+    assert.ok(err instanceof DagronError);
+    assert.equal(err.status, 422);
+    return true;
+  });
+
+  respond("POST", "/api/runners/r1/drain", 404, { error: "no such runner" });
+  await assert.rejects(api.drainRunner("r1"), (err) => {
+    assert.equal(err.status, 404);
+    assert.equal(err.message, "dagron-api 404: no such runner");
+    return true;
+  });
+
+  respond("POST", "/api/runners/join-tokens/j1/revoke", 404, { error: "no such join token" });
+  await assert.rejects(api.revokeJoinToken("j1"), (err) => {
+    assert.ok(err instanceof DagronError);
+    assert.equal(err.status, 404);
+    return true;
+  });
+
+  respond("POST", "/api/runners/r1/revoke", 403, { error: "admin group required" });
+  await assert.rejects(api.revokeRunner("r1"), (err) => {
+    assert.ok(err instanceof DagronError);
+    assert.equal(err.status, 403);
+    assert.equal(err.message, "dagron-api 403: admin group required");
+    return true;
+  });
+
+  respond("GET", "/api/runners", 501, { error: "not served by a one-node (SQLite) dagron-api" });
+  await assert.rejects(api.listRunners(), (err) => {
+    assert.ok(err instanceof DagronError);
+    assert.equal(err.status, 501);
+    return true;
+  });
+});
+
 // ── artifacts ───────────────────────────────────────────────────────────────
 
 test("artifacts move as bytes, not JSON", async () => {

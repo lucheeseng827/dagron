@@ -8,16 +8,22 @@ A Helm chart published as an **OCI artifact**. It wires the dagron images togeth
 - **Deploys:** engine · dagron-api · frontend · (optional) Postgres
 - **Website:** dagron.dev · **Source / full docs:** github.com/lucheeseng827/dagron · Apache-2.0
 
+## Where it fits
+
+The chart installs this picture: `dagron-api`, `dagron-engine` and, for a trial, the Postgres between them.
+
+![Operators in a browser and scripts or CI reach dagron-api, which serves the console and REST API; dagron-engine parses and schedules the DAG and runs each task as a local subprocess, Docker container or Kubernetes pod; the two images never call each other and share state through one Postgres.](https://mancube.net/assets/dockerhub/dagron.svg)
+
 ## Versions
 
 | Version | Notes |
 |---|---|
-| `0.12.0` | pulls the `0.12.0` images |
+| `0.13.0` | pulls the `0.13.0` images |
 
 ## Install
 
 ```bash
-helm install dagron oci://registry-1.docker.io/mancube/dagron --version 0.12.0 \
+helm install dagron oci://registry-1.docker.io/mancube/dagron --version 0.13.0 \
   -n dagron --create-namespace \
   --set ingress.enabled=true --set-string ingress.host='dagron.your-host.example.com' \
   --set ingress.tls.enabled=true --set-string ingress.tls.secretName='dagron-tls' \
@@ -28,15 +34,15 @@ helm install dagron oci://registry-1.docker.io/mancube/dagron --version 0.12.0 \
 Inspect first:
 
 ```bash
-helm show values oci://registry-1.docker.io/mancube/dagron --version 0.12.0
-helm template dagron oci://registry-1.docker.io/mancube/dagron --version 0.12.0   # render without installing
+helm show values oci://registry-1.docker.io/mancube/dagron --version 0.13.0
+helm template dagron oci://registry-1.docker.io/mancube/dagron --version 0.13.0   # render without installing
 ```
 
 ## Common values
 
 | Value | Meaning |
 |---|---|
-| `engine.image` / `dagronApi.image` | image refs (default the matching `0.12.0` tags). `frontend.image` is pinned to `0.8.1` and off by default — the console ships in `dagron-api`. |
+| `engine.image` / `dagronApi.image` | image refs (default the matching `0.13.0` tags). `frontend.image` is pinned to `0.8.1` and off by default — the console ships in `dagron-api`. |
 | `dagronApi.jwtSecret` | **required** — session-cookie signing key (≥32 chars). |
 | `dagronApi.admin.{email,password,name}` | bootstrap admin user. |
 | `ingress.*` | host + TLS for the console. |

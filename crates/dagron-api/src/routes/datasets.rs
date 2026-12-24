@@ -106,33 +106,36 @@ pub async fn list_datasets(
 /// `GET /api/datasets/events` — the lineage ledger, newest first, optionally
 /// scoped to one `uri`.
 pub async fn list_dataset_events(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
     Query(q): Query<EventParams>,
 ) -> Result<Json<Vec<DatasetEventRow>>, StatusCode> {
     let limit = clamp_limit(q.limit);
-    let rows = match q.uri {
-        Some(uri) => {
-            sqlx::query_as::<_, DatasetEventRow>(
-                "SELECT id, uri, workflow, run_id, task_id, task_name, source, at
-                 FROM dataset_events WHERE uri = $1 ORDER BY id DESC LIMIT $2",
-            )
-            .bind(uri)
-            .bind(limit)
-            .fetch_all(&state.read_pool)
-            .await
-        }
-        None => {
-            sqlx::query_as::<_, DatasetEventRow>(
-                "SELECT id, uri, workflow, run_id, task_id, task_name, source, at
-                 FROM dataset_events ORDER BY id DESC LIMIT $1",
-            )
-            .bind(limit)
-            .fetch_all(&state.read_pool)
-            .await
-        }
-    }
-    .map_err(internal)?;
+    // An event of a run the intent path made that the caller does not read
+    // is not listed (`crate::readscope`).
+    let scope = crate::readscope::ActionScope::of(&auth.0);
+    let sql = format!(
+        "SELECT e.id, e.uri, e.workflow, e.run_id, e.task_id, e.task_name, e.source, e.at
+           FROM dataset_events e
+           LEFT JOIN workflow_runs er ON er.id = e.run_id
+          WHERE (CAST($1 AS TEXT) IS NULL OR e.uri = $1) AND {}
+            -- An event outlives its run (no cascade): one whose run is gone
+            -- is told by the intent that names it, as the read scope tells it.
+            AND NOT EXISTS (SELECT 1 FROM action_intents xi
+                             WHERE (xi.plan_run_id = e.run_id OR xi.apply_run_id = e.run_id
+                                    OR xi.recover_run_id = e.run_id)
+                               AND NOT {})
+          ORDER BY e.id DESC LIMIT $2",
+        crate::readscope::ActionScope::sql("er.action_intent_id", 3),
+        dagron_core::db::readable_sql("xi", 3)
+    );
+    let read = sqlx::query_as::<_, DatasetEventRow>(&sql)
+        .bind(q.uri)
+        .bind(limit);
+    let rows = crate::readscope::bind_scope!(read, scope)
+        .fetch_all(&state.read_pool)
+        .await
+        .map_err(internal)?;
 
     Ok(Json(rows))
 }

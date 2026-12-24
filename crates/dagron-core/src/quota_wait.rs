@@ -131,6 +131,86 @@ pub fn clip_detail(detail: &str) -> String {
     detail.trim().chars().take(DETAIL_MAX_CHARS).collect()
 }
 
+/// What the Kubernetes executor begins a refusal with where what the task
+/// waits for is its namespace's network sentinel, not room in the quota (a
+/// task held to an allowlist whose sentinel has no pod up, or moved while
+/// its gate asked): what [`waiting_on`] knows it by.
+pub const SENTINEL_WAIT: &str = "waiting on the namespace's network sentinel";
+
+/// What an executor begins a refusal with where the task waits on the API
+/// that runs its pod or container, not on room in a quota: a read or write
+/// of the task's pod (or of the policies and sentinel it is checked
+/// against) that failed or had no answer, a pod that kept changing while it
+/// was cleared, or an earlier attempt's pod or container not yet gone.
+pub const API_WAIT: &str = "waiting on the executor's API";
+
+/// What a handed-back task waits for, as its refusal says: what the engine
+/// says of the wait, and what to do about it, follow from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitingOn {
+    /// Room in the namespace's quota.
+    Quota,
+    /// The namespace's network sentinel ([`SENTINEL_WAIT`]).
+    Sentinel,
+    /// The executor's API: the Kubernetes API server, or the Docker daemon
+    /// ([`API_WAIT`]).
+    Api,
+}
+
+impl WaitingOn {
+    /// What the task waits on, as a log line says it.
+    pub fn what(self) -> &'static str {
+        match self {
+            Self::Quota => "namespace quota",
+            Self::Sentinel => "the namespace's network sentinel",
+            Self::Api => {
+                "the executor's API (the engine's reads or writes of the task's pod, on the \
+                 Kubernetes API server or the Docker daemon)"
+            }
+        }
+    }
+
+    /// What an operator does about a wait that has gone on too long.
+    pub fn remedy(self) -> &'static str {
+        match self {
+            Self::Quota => {
+                "Raise the quota, lower this task's resources, or raise DAGRON_QUOTA_WAIT_MAX_SECS."
+            }
+            Self::Sentinel => {
+                "Bring the network sentinel's pods up (the Service \
+                 dagron-task-network-sentinel, which the chart makes with \
+                 engine.taskNetworkSentinel), or raise DAGRON_QUOTA_WAIT_MAX_SECS."
+            }
+            Self::Api => {
+                "Check the API server's health (or the Docker daemon's) and the engine's Role \
+                 in the task namespace (the refusal names the call that failed); delete by \
+                 hand a pod or container of an earlier attempt that will not go; or raise \
+                 DAGRON_QUOTA_WAIT_MAX_SECS."
+            }
+        }
+    }
+}
+
+/// What every refusal an executor hands back begins with, as it reaches the
+/// engine: the executor's `Backpressure` says itself so.
+pub const NOT_STARTED: &str = "not started: ";
+
+/// [`WaitingOn`] of a refusal, by how it begins: [`NOT_STARTED`], then
+/// [`SENTINEL_WAIT`] or [`API_WAIT`]. Only there: a quota refusal that names
+/// a sentinel further on is still quota's. A refusal begun with neither is
+/// quota's: a full quota's refusal is the API server's own words.
+pub fn waiting_on(detail: &str) -> WaitingOn {
+    let said = detail.trim_start();
+    let said = said.strip_prefix(NOT_STARTED).unwrap_or(said);
+    if said.starts_with(SENTINEL_WAIT) {
+        WaitingOn::Sentinel
+    } else if said.starts_with(API_WAIT) {
+        WaitingOn::Api
+    } else {
+        WaitingOn::Quota
+    }
+}
+
 /// What `db::requeue_quota_wait` did with a refused claim.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuotaRequeue {
@@ -224,6 +304,79 @@ mod tests {
             let delay = (retry_at - now).num_seconds();
             assert!((5..=60).contains(&delay), "prior_waits={prior_waits} gave {delay}s");
         }
+    }
+
+    /// A refusal that says it waits on the network sentinel is one; every
+    /// other is quota's, as every refusal was before there was a sentinel.
+    #[test]
+    fn a_refusal_says_what_it_waits_on() {
+        assert_eq!(
+            waiting_on(&format!(
+                "{SENTINEL_WAIT}: this task asked for the allowlist 'x'"
+            )),
+            WaitingOn::Sentinel
+        );
+        assert_eq!(
+            waiting_on(&format!("{NOT_STARTED}{SENTINEL_WAIT}: the sentinel moved")),
+            WaitingOn::Sentinel
+        );
+        assert_eq!(
+            waiting_on("pod \"p\" is forbidden: exceeded quota: tenant-quota"),
+            WaitingOn::Quota
+        );
+        // Named further on is not how it begins.
+        assert_eq!(
+            waiting_on(&format!(
+                "{NOT_STARTED}pod refused by namespace ResourceQuota ({SENTINEL_WAIT})"
+            )),
+            WaitingOn::Quota
+        );
+        assert_eq!(
+            waiting_on(&format!("{NOT_STARTED}{API_WAIT}: no answer")),
+            WaitingOn::Api
+        );
+        assert_eq!(
+            waiting_on(&format!("{NOT_STARTED}pod refused by quota ({API_WAIT})")),
+            WaitingOn::Quota
+        );
+        assert!(WaitingOn::Sentinel.remedy().contains("network sentinel"));
+        assert!(!WaitingOn::Sentinel.remedy().contains("Raise the quota"));
+        assert!(WaitingOn::Quota.remedy().starts_with("Raise the quota"));
+        assert!(WaitingOn::Api.remedy().contains("Role"));
+        assert!(!WaitingOn::Api.remedy().contains("Raise the quota"));
+        assert!(WaitingOn::Api.what().contains("API"));
+    }
+
+    /// The console reads a hand-back's cause by the same prefixes
+    /// (`queuedOn` in frontend/src/lib/adapter.ts). Its check
+    /// (`npm run check:queued`) holds its copy to this file, and this test
+    /// holds the file to these constants, so neither side drifts alone.
+    /// Where the crate is built without the console beside it (a packaged
+    /// crate, an image that copies only `crates/`), there is nothing to hold
+    /// and the test says so instead of failing.
+    #[test]
+    fn the_console_reads_the_same_prefixes() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../frontend/scripts/queued-prefixes.json"
+        );
+        if !std::path::Path::new(path).exists() {
+            eprintln!("{path} is not here (no console beside this crate): nothing to compare");
+            return;
+        }
+        let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let file: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(&text).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let ours = [
+            ("API_WAIT", API_WAIT),
+            ("NOT_STARTED", NOT_STARTED),
+            ("SENTINEL_WAIT", SENTINEL_WAIT),
+        ];
+        let ours: std::collections::BTreeMap<String, String> = ours
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        assert_eq!(file, ours, "{path}");
     }
 
     #[test]

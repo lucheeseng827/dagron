@@ -1,0 +1,11 @@
+{
+  "contract": "freshet-check/1",
+  "engine": "postgres",
+  "units": [],
+  "not_checked": [
+    {
+      "model": "v_sales",
+      "reason": "a view holds no rows of its own. Whether it has its new definition is not checked, and what reads it is computed through it as it is"
+    }
+  ]
+}

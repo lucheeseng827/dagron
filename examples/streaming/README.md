@@ -4,8 +4,10 @@ Five end-to-end, laptop-runnable streaming pipelines. Each is a real scenario
 (the kind teams run on Kafka + a stream processor) reproduced with nothing but
 the dagron binary, a shell producer, and an NDJSON stream — because the
 built-in `stream` source speaks the same contract as the managed broker
-connectors (at-least-once, ack-after-durable-run, dead-lettering). Semantics
-reference: [`docs/STREAMING.md`](../../docs/STREAMING.md).
+connectors: the position (or ack) is committed only with a durably made run,
+so each event's run is made once, and a poison event is dead-lettered. A
+task's effects are at least once. Semantics reference:
+[`docs/STREAMING.md`](../../docs/STREAMING.md).
 
 | # | Case study | What it demonstrates |
 |---|---|---|
@@ -13,7 +15,7 @@ reference: [`docs/STREAMING.md`](../../docs/STREAMING.md).
 | [`02`](#02--change-data-capture-replication) | CDC order replication | ordered upserts, replay from offset zero |
 | [`03`](#03--log-anomaly-alerting--dead-letters) | Log anomaly alerting | poison events → DLQ file + durable rows, redrive |
 | [`04`](#04--sensor-micro-batch-windows) | Sensor windows | schedule-driven micro-batches, `{{ scheduled_time }}`, catch-up |
-| [`05`](#05--exactly-once-payment-effects) | Payment processing | kill-safe at-least-once delivery + idempotent effects |
+| [`05`](#05--exactly-once-payment-effects) | Payment processing | kill-safe: a run made once per event, effects idempotent by key |
 
 ## One-time setup
 
@@ -131,10 +133,11 @@ catch-up** machinery drives at scale
 **Scenario.** The delivery-semantics test that matters: payment events where a
 crash must never double-charge. Run creation is **exactly-once** (the line's
 offset commits in the same transaction as its run), and the effect task is
-additionally **idempotent by key** — an already-applied payment id is a no-op.
-That second layer is deliberate defense in depth: it also protects retries
-*within* a run and redelivery on brokers whose acks live outside the
-datastore.
+**idempotent by key** — an already-applied payment id is a no-op. That second
+layer is what makes the charge happen once: a run made once still retries a
+task that died after charging and before its success, since a task's effects
+are at least once. It also covers redelivery on brokers whose acks live
+outside the datastore.
 
 ```bash
 # T1:
@@ -146,7 +149,8 @@ SOURCE=stream STREAM_PATH=data/payments.ndjson API_ADDR=127.0.0.1:8787 \
 ./05_payments_producer.sh 10 >> data/payments.ndjson
 
 # Chaos drill: Ctrl-C the engine WHILE runs are in flight, then restart it.
-# The un-acked line redelivers; the ledger still holds each payment exactly once:
+# No line's run is made twice, and a capture task killed mid-way is retried;
+# the ledger still holds each payment exactly once:
 cut -d, -f1 data/payments_ledger.csv | sort | uniq -d    # → empty (no double-charge)
 ```
 

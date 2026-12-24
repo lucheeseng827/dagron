@@ -40,13 +40,21 @@ pub async fn audit_mutations(
     req: Request<Body>,
     next: Next,
 ) -> Response {
-    if crate::auth::is_control_mutation(req.method(), req.uri().path()) {
-        if let Some(claims) = crate::auth::authenticate(req.headers(), &state).await {
+    // The path the caller sent, as the enterprise build gates it (a request
+    // the read scope asks of a stand-in is gated as it came).
+    let path = crate::auth::asked_path(&req);
+    if crate::auth::is_control_mutation(req.method(), &path) {
+        let who = match crate::auth::authenticated(req.extensions(), req.headers(), &state).await {
+            Ok(who) => who,
+            // Not let on to a route that could find it good, past the gates.
+            Err(crate::auth::LookupFailed) => return crate::auth::lookup_failed_refusal(),
+        };
+        if let Some(claims) = who {
             if crate::auth::is_viewer(&claims) {
-                return crate::auth::read_only_refusal();
+                return crate::auth::read_only_refusal_for(&path);
             }
             if let Some(refusal) =
-                crate::auth::agent_gate(&claims, req.method(), req.uri().path(), &state).await
+                crate::auth::agent_gate(&claims, req.method(), &path, &state).await
             {
                 return refusal;
             }

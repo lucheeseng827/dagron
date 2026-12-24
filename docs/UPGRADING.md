@@ -5,6 +5,7 @@ before you do. The general procedure is short; the per-release sections are the
 part to read every time.
 
 - [The procedure](#the-procedure) — back up, one engine first, then the rest
+- [Upgrading to 0.13.0](#upgrading-to-0130) — from 0.12.x
 - [Upgrading to 0.12.0](#upgrading-to-0120) — from 0.11.2
 - [Upgrading to 0.11.2](#upgrading-to-0112) — from 0.11.1
 - [Upgrading to 0.11.1](#upgrading-to-0111) — from 0.11.0
@@ -117,6 +118,365 @@ any you need.
 Stop the engine, replace the binary, start it. Same order as above when you run
 more than one.
 
+## Upgrading to 0.13.0
+
+From 0.12.x (from 0.11.x, read 0.12.0's section first). The full list of
+changes is the [changelog](../CHANGELOG.md)'s 0.13.0 section; this is what an
+upgrade has to act on. Most of it concerns dagron actions, which are off
+until you turn them on (`DAGRON_ACTIONS_PROPOSE`, default off): where no
+action is proposed, read the order of the engines (below), the migrations,
+the read scope and the table.
+
+```sh
+DAGRON_VERSION=0.13.0 docker compose -f compose.quickstart.yaml pull
+DAGRON_VERSION=0.13.0 docker compose -f compose.quickstart.yaml up -d
+# or, with dagron-ci: the same two lines against compose.ci.yaml
+# or, with Helm 3.14 or later, staged as "Helm" above shows:
+helm upgrade dagron oci://registry-1.docker.io/mancube/dagron --version 0.13.0 --reset-then-reuse-values
+```
+
+An image tag you once set yourself is kept by that upgrade, and Helm before
+3.14 has no `--reset-then-reuse-values`: for either, see
+[image tags, and Helm before 3.14](#image-tags-and-helm-before-314). The
+chart's own images (the engine, dagron-api, dagron-ci, gitops) named without
+a tag take `global.imageTag`, or else the chart's appVersion, 0.13.0.
+
+**Before you change any image:**
+
+1. On every dagron-api, set `DAGRON_ACTIONS_SWEEP_SECS=0` and
+   `DAGRON_ACTIONS_PROPOSE=off`, and keep them so until every dagron-api
+   replica runs this version (the rollout order below says why, and when to
+   set them back). A replica from before cannot read what the sweeper
+   writes, nor hold the new `Idempotency-Key` rule.
+2. **Resolve any target with more than one open action intent**
+   (recommended). This
+   release holds one open intent a target (`DAGRON_ACTIONS_OPEN_PER_TARGET`
+   takes `1` alone), and an install that ran with a cap above one, or `0`,
+   may have left more. Find them:
+
+   ```sql
+   SELECT target, array_agg(id ORDER BY created_at) AS intents
+     FROM action_intents
+    WHERE (state IN ('proposed', 'planned', 'awaiting_execute')
+           AND COALESCE(dagron_try_timestamptz(plan_expires_at) > now(), false))
+       OR state IN ('awaiting_approval', 'applying', 'verifying', 'recovering')
+    GROUP BY target HAVING COUNT(*) > 1;
+   ```
+
+   For each, withdraw all but one (`POST /api/actions/intents/{id}/withdraw`)
+   or let them finish, until the query finds none. Skipped, the upgraded
+   sweeper still settles every intent (an `applying`, `verifying` or
+   `recovering` one is not withdrawn, and only the sweeper ends it), but on
+   such a target it makes no recovery run and takes no execute
+   (`409 target_shared`) until one open intent is left: each pass says so
+   at error, a `recovering` one there counts in
+   `dagron_action_intents_unsettleable`, and `GET /api/metrics` reports
+   `dagron_action_targets_shared`.
+3. Take the backup, as always.
+
+**Where actions are proposed (`DAGRON_ACTIONS_PROPOSE=on`) or their accounts
+granted (the chart's `actions.rbac`), roll out in this order:**
+
+1. Set `DAGRON_ACTIONS_PROPOSE=off` on every dagron-api, so no proposal is
+   taken while the versions are mixed. A dagron-api from before this
+   release makes a plan run with no provenance mark, which an engine of
+   this release fails for good, migration `130`'s backfill having already
+   run. Intents already made are still settled while it is off, by the
+   action sweeper (`DAGRON_ACTIONS_SWEEP_SECS`) of an upgraded dagron-api.
+2. Upgrade every engine (and so run migration `130`), then every
+   dagron-api. The engines go first, with proposing off, so that no new
+   intent is made, and so no run newly held (below), until the new code
+   runs everywhere: an engine from before this release purges runs by
+   retention in batches, and a batch that holds the plan or apply run of an
+   intent not final yet fails whole (migration `131`'s trigger, below), so
+   that engine's retention stalls until the intent ends. Upgrade every
+   engine before any intent can be held; where an older engine must stay
+   up longer, turn its run retention off (`GC_RETENTION_SECS` unset), or
+   raise it past the window, until it is upgraded.
+   **Upgrade every dagron-api before the sweeper of any can make
+   `recovering` intents or a `verdict`:** a dagron-api from before this
+   release reads neither (a `GET` of such an intent answers `500` there).
+   During a rolling upgrade, keep the sweeper off on the upgraded replicas
+   (`DAGRON_ACTIONS_SWEEP_SECS=0`) until every replica is upgraded, then
+   set it back (its default is on), and keep proposing off
+   (`DAGRON_ACTIONS_PROPOSE=off`, step 1) as long. Migration `131` holds
+   an `Idempotency-Key` unique per caller (`idx_action_intents_key`); a
+   dagron-api from before it looks a key up through the plan run's
+   `run_idempotency` row alone, so for a key whose earlier intent's plan
+   run was purged it inserts a second intent, which the index refuses: the
+   proposal fails with a `500` on that replica, and so does every retry of
+   it there, writing nothing. With proposing off, no replica gets that far
+   (each refuses the proposal `403 actions_disabled` first).
+3. Only then turn `actions.rbac` on, or keep it on: the chart renders the
+   class accounts only for an engine image of this release or later
+   (0.13.0; a tag that is no version, only with
+   `actions.provenanceCapableImages=true`), since an engine from before
+   runs any `kube-action` task that names a class's account, with or
+   without an intent.
+4. Turn `DAGRON_ACTIONS_PROPOSE` back on once every dagron-api is
+   upgraded. An intent proposed through an old dagron-api during the
+   window, whose plan run then failed at dispatch for having no mark, is
+   cleared and proposed again: the sweeper settles it `refused` with
+   `plan_failed`, freeing its target; or withdraw it
+   (`POST /api/actions/intents/{id}/withdraw`). Then propose the action
+   again.
+
+**Going back to a dagron-api from before this release, on the same
+database, is not safe once the sweeper has written a `recovering` intent or
+a `verdict` (or a rollback intent, or a recovery run).** A dagron-api from before reads none of them (a `GET` of such an
+intent answers `500` there), and nothing it runs settles a `recovering`
+intent, so its target stays held; setting `DAGRON_ACTIONS_SWEEP_SECS=0` on
+the upgraded replicas frees nothing. First stop every sweeper: set
+`DAGRON_ACTIONS_SWEEP_SECS=0` on every dagron-api replica, and let the
+passes under way end (one ends within a few minutes; a replica's log says
+each pass it ends). A sweeper still running can write either while you
+look. Then check that no intent is in either, and check again right before
+traffic goes back to an older dagron-api:
+
+```sql
+SELECT id, state, target FROM action_intents
+ WHERE state = 'recovering' OR verdict IS NOT NULL
+    OR kind <> 'change' OR recover_run_id IS NOT NULL;
+```
+
+Where either check finds any, do not switch: keep upgraded dagron-api
+replicas serving the actions routes (`/api/actions/…`; a final intent keeps its `verdict` for good, so
+this does not clear by waiting), with one of them sweeping, or restore the
+pre-upgrade backup ([Rolling back](#rolling-back)), which discards
+everything written since.
+
+Migrations `131` and `132` also have the database keep the plan, apply and
+recovery runs of an intent not final yet: a `BEFORE DELETE` trigger on `workflow_runs` refuses
+to delete one (SQLSTATE `DG001`, "run … is the plan, apply or recovery run
+of an action intent not final yet"). This release's retention and archive skip
+such runs and never meet it; an older engine or dagron-api still running
+beside the upgraded database (or a hand `DELETE`) now fails instead of
+deleting one, and an older engine's retention batch that holds one fails
+whole, and is tried again at its next sweep, until the intent ends. A
+teardown on purpose (a hand `DELETE` of runs an open intent still holds)
+lets it through for one transaction with
+`SET LOCAL dagron.allow_open_intent_run_delete = 'on'`: an override any role
+that may delete runs can set for its own transaction, so the trigger is a
+guard against accidents, not against a role that may delete runs; dagron
+itself never sets it. (Dropping a tenant's database
+or schema deletes no row, and needs none.)
+
+On any fallback to an older dagron-api, keep proposing off on the older
+replicas (`DAGRON_ACTIONS_PROPOSE=off`): a build from before this one does
+not count a `recovering` intent as holding its target, so it would admit a
+second intent on a target a `recovering` one holds. 0.12 has no actions
+routes at all, so this concerns only unreleased builds of 0.13 that had
+them.
+
+**A `recovering` intent is ended by its recovery run.** The sweeper makes
+its `action-recover` run and settles the intent from the run's verdict
+(`rolled_back`, `succeeded`, or `rollback_failed` with its target
+quarantined): no hand edit is needed, and none is supported (one would
+free a target the recovery did not vouch for, and write no audit row).
+Until the intent is final it holds its target, and its plan, apply and
+recovery runs are kept from retention and an archive's purge. A
+quarantined target is cleared by an admin
+(`POST /api/actions/quarantine/{target}/clear`), having looked at it.
+
+**Migrations: 12 on Postgres (`122` to `133`), 6 on SQLite (`093` to `098`),
+and dagron-ci's schema is unchanged.**
+Every one adds: columns with no default or a default, an index, a table
+(`126` and `127` each add a table; `129` adds the action intents' two,
+`action_intents` and `action_decisions`; `132` adds `action_quarantine`; SQLite's `096` adds the
+runners' tables), or a function (`129` adds `dagron_try_timestamptz`; `131`
+the trigger on `workflow_runs` below, which `132` replaces; `133`
+`dagron_try_jsonb`, which the read scope below asks, and changes no table).
+Nothing is dropped; two rewrites: `130` marks the plan runs of action intents
+made before it (`workflow_runs.action_intent_id`, one `UPDATE` of those runs
+alone), and `131`, where two intents of one caller share an
+`Idempotency-Key` (one made after the first's plan run was purged), clears
+the key of all but the newest, before it holds the key unique (it names the
+intents it cleared in a `NOTICE`, in the migrator's log); `131` also
+puts back `action_intents`' state `CHECK` with `recovering` in it, and
+leaves `settle_tried_at` unread. `131`'s `CHECK` and its indexes take table
+locks on `action_intents` while they are made (the `CHECK` re-added reads
+every intent under an exclusive lock; the unique key index, and the new
+`idx_action_intents_state` and `idx_action_intents_final_updated`, block
+writes to it as they build): brief at the volumes actions have, but
+proposals, executes and the sweeper wait for them; `132` puts a `CHECK` on the new `action_intents.kind` (default `change`), with the same brief lock. On Postgres `125` builds an index
+`CONCURRENTLY`, on `task_runs`: writes go on while it builds, and the first
+engine's start waits for it. Take the backup first, as always.
+
+**Upgrade the engines that set `DAGRON_UNTRUSTED_ISOLATION_FLOOR` first**,
+then the other engines, then dagron-api. An engine of 0.13 says it is up in
+the `engine_presence` table, and dagron-api refuses a run that is not trusted
+where engines are up and none of them has such a floor (below). An engine of
+0.12 writes no row and is not seen: while 0.13 engines without a floor are up
+and the engine that has one is still 0.12, such runs are refused, though that
+engine would have run them. Once an engine of 0.13 with the floor is up, a
+restart of it does not refuse them: it lapses its row as it stops, and a row
+with the floor seen within the hour keeps such runs taken.
+
+In a mixed fleet an agent task's deadline can be an earlier park's. Where an
+engine of 0.13 parked a task, a dagron-api of 0.12 took its answer and an
+operator retried it there, the old deadline stays on the row, and an engine
+of 0.12 that parks it again writes none of its own. If that deadline is
+already past, the sweep sees that the task's message to the agent is newer
+and leaves the task waiting. If it is not yet past, the task fails when it
+comes, sooner than a fresh 15 minutes would. Retry such tasks from a
+dagron-api of 0.13, which clears the deadline, or once the roll is done.
+
+**Network allowlists on Kubernetes need the network sentinel, and an exec
+image of 0.13, before the engine.** An engine of 0.13 told of allowlists
+(`DAGRON_TASK_NETWORK_ALLOWLISTS`) does not start without the Service
+`dagron-task-network-sentinel` in the task namespace (of one TCP port, with a
+selector and a cluster address) and get on `services` there; and it does not
+start where a list's rules may take the sentinel in (a rule of
+`podSelector: {}` with no ports, `0.0.0.0/0`, a block of the pod or service
+ranges). Where the sentinel's pods are not up yet, it starts, warning, and
+hands each task held to a list back to wait, without spending an attempt,
+until one is; but once it has read the sentinel with no pod up for
+`DAGRON_KUBE_SENTINEL_WAIT_SECS` (600 s), such a task is refused, not
+handed back. To recover from that, bring the sentinel's pods up (with the
+chart, a sentinel image the cluster can pull: `engine.taskNetworkSentinel.image`),
+see them ready (`kubectl get pods -n <ns> -l
+app.kubernetes.io/component=task-network-sentinel`), then retry the refused
+tasks. The chart makes the sentinel with
+`engine.taskNetworkSentinel` (`create: false` leaves it to you), and the
+engine's Role gains the verbs with `engine.taskNetworkAllowlists`, whether
+the chart makes the sentinel or not: get on `services`, and patch on `pods`,
+with which the engine clears a task's pod once the sentinel stood still
+through its gate (see `docs/HARDENING.md` on who else may patch pods there).
+Apply the release's chart before the engine rolls, with
+`DAGRON_CI_EXEC_IMAGE` on 0.13, whose `dagron-ci-exec` has `sentinel` and
+`wait-cleared` and takes `wait-allowlist SECS PROBE`. An exec image of 0.12
+runs no sentinel, and its gate fails each such task "older than this
+engine". A list may now allow the API server.
+
+**From here on, the exec image must be the engine's own version or newer,
+and must roll before the engine or with it.** The engine writes each task's
+gate and clearance as the release's `dagron-ci-exec` reads them (a
+clearance always carries its pod's word: `wait-cleared SECS FILE WORD`); an
+exec image older than the engine may not read what it writes, and its init
+containers then fail the task. That is `DAGRON_CI_EXEC_IMAGE`, the image of
+the tasks' init containers. Roll it first, or in the same apply as the
+engine, never after it. Such a skew shows as the task's init container
+`wait-cleared` printing `dagron-ci-exec: unknown arguments` and its usage, and
+the task failing there. The sentinel's pods only run `dagron-ci-exec sentinel
+PORT`, which this release did not change: `engine.taskNetworkSentinel.image`
+needs an exec image that has `sentinel` (0.13 or newer), not the engine's own
+version.
+
+The engine's log lines for a task waiting to start changed wording. A task
+on a full quota still logs "task waiting on namespace quota", but "pod
+refused for namespace quota and this task does not wait" is now "task
+handed back for namespace quota and this task does not wait", and the
+summary "tasks are waiting on namespace quota" is now "tasks are waiting to
+start, on namespace quota, a network sentinel with no pod up, or the
+executor's API". A wait on the sentinel logs the same lines with "the
+namespace's network sentinel" in place of "namespace quota"; a wait on the
+executor's API (a read or write of the task's pod that failed, a pod that
+kept changing, or an earlier attempt still stopping, which 0.12 logged as a
+wait on namespace quota) with "the executor's API (...)", and its refusal
+now begins "not started: waiting on the executor's API: ". A grep or alert
+on the old wording needs the new. The metrics keep their names
+(`scheduler_quota_refusals_total`, `scheduler_tasks_waiting_on_quota`) and
+count all three waits, as 0.12's counted the earlier attempt's. While
+engines roll, a 0.12 replica reads a sentinel or API refusal as a quota
+wait until it is replaced, and logs it, or fails it at the bound, with the
+quota's remedy; the wait itself is the same, so this is harmless.
+
+The chart's sentinel image is `DAGRON_CI_EXEC_IMAGE`'s `value` in
+`engine.extraEnv`. Where that variable is set with `valueFrom`, the chart
+cannot read it at render and refuses: set `engine.taskNetworkSentinel.image`
+to the 0.13 exec image before you apply the chart.
+
+A NetworkPolicy of yours in the task namespace that selects the sentinel's
+pods (a default-deny ingress over every pod, say) must let every pod in on
+the sentinel's port, 8080 by default: an ingress rule on that port (by
+number, or by the name `sentinel`) whose `from` is absent, or has a peer
+that selects every pod of the namespace or of every namespace:
+`{podSelector: {}}`, `{namespaceSelector: {}}`, or both empty together. A
+`from` of some pods, or of an `ipBlock` (even `0.0.0.0/0`, since whether a
+block matches a pod's own address is the CNI's to decide), is taken to
+keep some task out. The chart adds no such rule
+for you, and the engine refuses every task held to an allowlist until there
+is one. Only `networking.k8s.io/v1` policies are read: one of your CNI's own
+kinds (Cilium's, Calico's) must not hold the sentinel's pods.
+
+**Who reads an action intent, and its runs, changes.** An intent, and the
+plan, apply and recovery runs it made, are read by an admin, its proposer and
+an approver its decision names alone. Anyone else, a viewer and an agent's
+token included, is answered `404` for them (the intent routes, and every
+route under `/api/runs/{id}` and `/api/archive/runs/{id}` for one of those
+runs), and no longer sees them in `GET /api/runs`, search, the archive, the
+pending approvals or the live feed. `GET /api/actions/quarantine` is an
+admin's (`403 admin_only` for anyone else). A dashboard or a script that
+read these with a viewer's or a service user's token reads them now with an
+admin's, or not at all. Nothing is to be set: every other run is read as
+before.
+
+The scope holds once no old dagron-api serves. During a rolling upgrade, an
+instance of the old version still answers every authenticated caller for
+these runs (their details, logs and artifacts), and a live feed opened on one
+stays unfiltered until it closes; migration 133 changes nothing the old
+version asks. The cutover is the moment the last old instance, and every
+stream open on it, is gone. Drain the old API instances (wait out or close
+their streams) before you expose the console to anyone other than admins
+and an intent's proposers and approvers. Do not fall back to the old API
+afterwards: it reads these runs unscoped again. Then check one allowed read
+and one denied read: a run an intent made reads `200` for its proposer and
+`404` for another user who is not one of its approvers.
+
+The scope has a cost: every request by a caller who is not an admin under
+`/api/runs/{id}` and `/api/archive/runs/{id}` (log polling and artifact
+uploads included) now asks the primary one indexed query before the route
+runs, and two more for a run an intent made (its intent and latest
+decision). It is the primary's, not the read replica's, so a run just made is
+seen. Allow for it in the primary's capacity and in `DAGRON_DB_MAX_CONNECTIONS`
+where such reads are heavy.
+
+**Days backfilled with `POST /api/schedules/{id}/backfill`.** Up to 0.12.1
+that route gave its runs no `{{ ds }}`, `{{ ds_nodash }}` or
+`{{ scheduled_time }}`, so a task that uses one may have succeeded without
+doing its day. This lists the schedules it was used on, and the days:
+
+```sql
+SELECT b.schedule_id, b.logical_date, b.run_id
+FROM schedule_backfills b JOIN run_triggers t ON t.run_id = b.run_id
+WHERE t.kind = 'backfill' AND t.source = 'schedule:' || b.schedule_id
+ORDER BY 1, 2;
+```
+
+Those days stay claimed, so the same schedule skips them. To run them again,
+make a second schedule for the workflow with the same `cron_expr` and
+`timezone` and `"enabled": false`, and backfill that one.
+
+### Before you start
+
+| If you… | What changed | Do this first |
+|---|---|---|
+| make changes through dagron-api with the session cookie (`dagron_session`) rather than a token: a script that signs in with `POST /api/login` and keeps the cookie (`curl -c`/`-b`, a client's cookie jar), or a client behind a proxy that rewrites `Host` | Every write (any method but `GET`, `HEAD`, `OPTIONS`) that the cookie authenticates, with no `Authorization: Bearer`, is refused `403 csrf_refused` unless the browser says it came from dagron-api's own origin (`Sec-Fetch-Site: same-origin` or `none`), or, without `Sec-Fetch-Site`, its `Origin` (else `Referer`) is dagron-api's own host and port or listed in the new `DAGRON_CSRF_TRUSTED_ORIGINS`. A write that sends none of those headers, as curl does, is refused. Requests with a bearer token are not affected, nor is the console dagron-api serves | For a script: send a token instead (`Authorization: Bearer`, from `POST /api/tokens` or the `token` the sign-in returns), or send `-H 'Origin: <the API's base URL>'` (scheme, host and port, no path) with the cookie. Behind a proxy that rewrites `Host` (so the `Origin` a client sends is not the host dagron-api sees), or for a non-browser client that sends an `Origin` of its own: list that origin in `DAGRON_CSRF_TRUSTED_ORIGINS` (`https://dagron.example.com`; comma-separated, no `*`). The setting lets a request past this check and does nothing else: **a console served from another origin and signed in with the cookie is not supported**, with or without it (dagron-api's CORS grants no credentials, the console appliance's edge strips every `Access-Control-*` header, and the cookie is `SameSite=Lax`), so give such a tool a token. **The action routes keep their stricter check**: proposing, executing, withdrawing, rolling back, confirming a stop or clearing a quarantine (`/api/actions/*`), cancelling an action's run, and answering an action's apply gate take a cookie session only with `Sec-Fetch-Site: same-origin` or `none`; neither `Origin` nor this setting is enough there (a request the CSRF check lets through is then refused by the route: `403 cross_site`, or a plain-text `403` beginning `action_run:` from run cancel and a gate answer). A script that does any of them uses a token. A value that is not a list of origins stops dagron-api at the start |
+| forward audit records to a central sink (`DAGRON_AUDIT_SINK_URL`, enterprise) over plain `http://` to another host, with `DAGRON_AUDIT_SINK_TOKEN` set | dagron-api refuses that sink at the start (an error log; the API starts, and only the local `audit_log` records), as the bearer and every record would cross the network in the clear. Its forwarder also follows no redirect now: a sink that answers `3xx` (an http-to-https upgrade, a moved endpoint) gets nothing delivered, each a warning | Point `DAGRON_AUDIT_SINK_URL` at the sink's `https://` endpoint, and at its final one, not one that redirects. Or, where the network between is trusted, set `DAGRON_AUDIT_SINK_ALLOW_PLAINTEXT=true`. A sink on this machine (`localhost`, `127.0.0.1`, `::1`) is taken over http as before |
+| run `type: agent` tasks | They used to wait for their answer without limit. Now each waits until its `timeout_secs`, or 15 minutes where it names none (under `DAGRON_MAX_TASK_TIMEOUT_SECS`), and past it fails `walltime-exceeded`, not retried by itself; an answer that comes later changes nothing | Give the task of an agent that thinks for longer a `timeout_secs`. A task parked before the upgrade has no deadline and keeps waiting: cancel or rerun it if it should not |
+| run `dagron-step-mcp` tasks with no `timeout_secs` | Where the task's `command[0]` is `dagron-step-mcp` it is given 15 minutes, not 25 s, under `DAGRON_MAX_TASK_TIMEOUT_SECS`. One that runs it through a shell (`sh -c`) is not seen, and keeps 25 s | Nothing, unless you relied on 25 s to end a hung call: then set `timeout_secs`. Give a task that runs the step through a shell its `timeout_secs`. With `DAGRON_MCP_STEP_TIMEOUT_SECS` unset the step now takes the task's clock as its deadline where that is 300 s or more (it ended its call at 300 s, as an ordinary failure); where you set it, it still ends the call there, so raise it with `timeout_secs` for a call that needs longer |
+| submit runs that are not trusted (`CI_FORK_PRS=untrusted`, a conversation's `ctx.task`) | dagron-api refuses one with a `422` naming `DAGRON_UNTRUSTED_ISOLATION_FLOOR` where engines are up and none of them has the floor; it used to be taken, and each of its tasks failed at dispatch. Where no engine is seen up, it is taken as before | Upgrade the engines with a floor first (above). dagron-ci of 0.13 posts the refusal on the commit as the pipeline's reason; one of 0.12 retries the event until its attempts run out |
+| run segmented engine pools (`RUNNER_CLASSES`) or remote runners | A new setting, `DAGRON_UNSERVED_SECS`, fails a ready task whose runner class no engine or runner has served for that long, naming the class. It is off by default: nothing changes until you set it. An engine of 0.12 writes no presence row, so with it on, a class served only by 0.12 engines would look unserved | Once every engine and dagron-api is 0.13, set it on the engines, to 900 or more: well above a rolling restart of a class's only pool or a dagron-api failover ([CONFIG.md](CONFIG.md), [HA.md](HA.md)) |
+| run an engine with no `RUNNER_CLASSES`, on Postgres, beside remote runners | It warns once at start, naming the runners' classes it will claim too (`agent-*` labels left out). Nothing else changes | Set `RUNNER_CLASSES` to the classes the engine serves, so a runner's class is left to the runners |
+| run remote runners (`dagron-runner`) | A task's result now waits for the end of its log. Where a segment gets no answer, or a 5xx, 429 or 408, it is tried again, backing off to a minute between tries, for up to 15 minutes shared with the result, where the runner gave up after about four seconds and said the result without it. So while dagron-api cannot be reached a finished task keeps its place in `DAGRON_RUNNER_CAPACITY`, and a drain, even one past `DAGRON_RUNNER_DRAIN_TIMEOUT_SECS` or after a second signal, can wait that long before the runner exits; a line in the runner's log says so once a hold passes 4 s. A log dagron-api will not take (any 4xx) no longer holds the result: 409, 410 and 401 dropped it before, and now so does any other 4xx, which was tried again. dagron-api takes a log segment from a session whose lease has lapsed while its task is still held under its claim, as it takes the result, and answers `422` for a segment Postgres will not store (a NUL byte), where it answered `500`. Nothing changes in the protocol or the schema | Upgrade dagron-api before the runners, as before: a 0.12 dagron-api refuses a lapsed session's segment (410), and the runner then says the result without the rest of the log. Give a runner's supervisor a grace period with room for the wait (a pod's `terminationGracePeriodSeconds`), or accept that a kill at its end loses the result, which the session's sweep then hands on as a lost worker. A 0.12 runner keeps its four seconds |
+| have an **action** workflow (`action:`) named `intents`, in any case: find it with `SELECT name, spec FROM workflows WHERE lower(trim(name)) = 'intents'` and look for `action:` in its spec | An action is proposed at `/api/actions/{name}/propose`, beside `/api/actions/intents/{id}`, where its intents are read: an action workflow so named could never be proposed, and saving it again is refused (`400`). A workflow of tasks so named is not affected | Rename it before the upgrade |
+| have an **action** workflow (`action:`) named `quarantine`, in any case: find it with `SELECT name, spec FROM workflows WHERE lower(trim(name)) = 'quarantine'` and look for `action:` in its spec | The quarantine is listed at `/api/actions/quarantine`, beside an action's `/api/actions/{name}/propose`: an action workflow so named could never be proposed, and saving it again is refused (`400`). A workflow of tasks so named is not affected | Rename it before the upgrade |
+| have an **action** workflow (`action:`) with an input named `apply_run`, `rolls_back_run` or `rolls_back_digest`: find one with `SELECT name FROM workflows WHERE spec ~ 'action:' AND spec ~ '(^\|[^a-z_])(apply_run\|rolls_back_run\|rolls_back_digest)["'']?\s*:'` and look for the name under its `action:`'s `inputs:` | Those names are now parameters of the runs dagron compiles from an action (a recovery run's apply run, a rollback's plan run and plan digest), as `intent_id`, `plan_run` and `plan_digest` are: a proposal of such an action is refused `400 input_reserved`, and saving it again is refused | Rename the input, and its uses in the action's target and steps, before the upgrade |
+| have a workflow named `action-plan`, `action-apply` or `action-recover`, in any case (`Action-Apply` too) | Those names are the runs dagron compiles from an action workflow (`action:`), whose keys hold an action's target, and the drain lock. A workflow so named is refused on save (`400`), its YAML as a graph, and a run of it where every run is made; a resubmit of one of its runs is a `409`. Its runs already made can still be read, and cancelled by an admin (a compiled run with no intent is an admin's alone to cancel); a rerun, retry, clear or redrive of one is `409 action_run`, as for a compiled action run | Rename it (and its schedules, its `type: workflow` callers) before the upgrade: once upgraded it can no longer be run or saved under that name. Find its runs first: `SELECT r.id, r.status FROM workflow_runs r JOIN workflow_definitions d ON d.id = r.definition_id WHERE lower(trim(d.name)) IN ('action-plan', 'action-apply', 'action-recover')` (and its dead letters: `SELECT id FROM dead_letters WHERE payload ~* '(^\|\n)name:\s*["'']?action-(plan\|apply\|recover)["'']?\s*(\n\|$)'`, which also finds a quoted name, `name: "action-plan"` or `name: 'action-plan'`). Let them finish, their artifact uploads drained, or discard them, before upgrading; one to be run again is run again under the renamed workflow, not in place. Once upgraded, a person's or a token's write of such a run's artifacts (`PUT`, `DELETE`, `…/upload`, `…/complete`) is `403`, and its rerun, retry, clear or redrive `409`, as for a compiled action run |
+| run dagron-api on Postgres with an artifact store, the action sweeper on (`DAGRON_ACTIONS_SWEEP_SECS` above 0, its default 10), behind a server or pooler with an `idle_in_transaction_session_timeout` | The sweeper holds a lock transaction for each pass, idle for one unit at a time: its reads (60 s at most) and its write (170 s at most, 310 s for a recovery run's). Its start reads the server's `idle_in_transaction_session_timeout` and warns where it is set under 400 s, that worst case with 30 s of margin (builds of 0.13 before A4.3b warned under 120 s, then 260 s). A timeout that fires ends the pass, logged as failed, and the next pass tries again | Set it above 400 s for dagron-api's role (`ALTER ROLE … SET idle_in_transaction_session_timeout = '420s'`), or 0, on the server and on PgBouncer, whose own the start cannot see ([CONFIG.md](CONFIG.md), `DAGRON_ACTIONS_SWEEP_SECS`) |
+| set `DAGRON_ACTIONS_OPEN_PER_TARGET` to anything but `1` (`0`, no cap, or more) | dagron-api stops at the start, naming the setting: one open action intent a target is now an invariant, not a default, as an apply, a recovery or a second apply on one target could otherwise write it at once, and nothing fences their writes yet | Unset it, or set it to `1`, before the upgrade |
+| pin the action step's image (`DAGRON_STEP_KUBE_IMAGE`) to a release before this one | The sweeper's recovery runs and a rollback intent's plan run run the step's new operations (`recover`, `plan-rollback`), which a step from before does not know: it refuses the task at its start (its `with.op` is no operation it reads), and the task fails, not tried again. A recovery run that fails so ends its intent `rollback_failed` with the target quarantined (fails closed, never a write); a rollback's plan run that fails refuses the rollback intent | Move the pin (`DAGRON_STEP_KUBE_IMAGE`, the same on every engine and every dagron-api) to this release's step image, or unset it for the published one, before the sweeper runs (`DAGRON_ACTIONS_SWEEP_SECS` above 0) on any dagron-api, and before a rollback is proposed |
+| mean to turn on action proposals (`DAGRON_ACTIONS_PROPOSE=on`; off by default) | A proposal starts a plan run under the action's ServiceAccount, which reads its target and dry-runs the change, and proposals are not yet granted action by action. On with `DAGRON_ACTIONS_PROPOSERS` unset or blank stops dagron-api's start | **Set `DAGRON_ACTIONS_PROPOSERS` to the group that may propose before turning it on.** `*` opens it to any session but a viewer's, on purpose (not recommended; the start logs a warning) |
+| run, retry or clear runs of action workflows (`action-plan`, `action-apply`, `action-recover`) by hand, from a runbook or from automation, or redrive a dead letter holding one | `POST /api/runs/{id}/rerun`, a task's `…/retry` and `…/clear`, and `POST /api/dead-letters/{id}/redrive` of such a run answer `409` with a plain-text body starting `action_run:`, and change nothing: an action run is driven by its intent | Propose the action again (`POST /api/actions/{name}/propose`); update runbooks and automation that reran these runs |
+| run a `kube-action` task you wrote by hand that names an action class's ServiceAccount (`service_account: dagron-action-*`), or set the chart's `actions.acknowledgeUnboundServiceAccounts` | Such an account now runs only the tasks of a run an action intent made (its plan run, or its apply run from `POST /api/actions/intents/{id}/execute`), as the run's provenance mark says (`workflow_runs.action_intent_id`, Postgres migration 130, SQLite 098). Any other task that names one fails at dispatch, not retried, saying so; the Kubernetes executor refuses such a pod too. On SQLite no run is an intent's, so no such task runs. The migration marks the plan runs of intents made before it, so they run on. The chart's `actions.acknowledgeUnboundServiceAccounts` is gone (a value still set is ignored) | Propose the action instead of running its step by hand. Drop the chart key from your values |
+| answer the gate of an action's apply run | Through its intent alone: `POST /api/runs/{id}/tasks/{tid}/approve` (or `…/reject`) by a person among the approvers its decision named, never its proposer or who executed it, from this origin or with a token; the engine's management API refuses it (`409 action_run:`) | Answer it at dagron-api, as one of its approvers |
+| have an action workflow (`action:`) whose `approval.approvers` is empty, or that has no `approval:` | An action's gate is answered by the approvers its decision names alone, and an empty list would let no one answer it (to a plain gate, empty is "anyone"). Such a workflow is refused on save (`400`), and a proposal of one already saved is `409 action_invalid`; a decision already made with none is answered by no one (`403`), and its gate times out | Before the upgrade, give each action workflow `approval: { approvers: [...] }` (an email, or `group:<name>`). Find them in the console or the API by their `action:` block |
+| have a workflow whose task's `service_account:` is a template (`"{{ sa }}"`) | Saving it now expands it, with its parameters' defaults, as a run would (to judge the account a default fills in); what that expansion reports (a step task's `with:` the step refuses, in the workflow or a template it calls, or an action account a default fills in) is now a `400` on save, where it surfaced only when a run was made; other expansion errors are left to the run, as before | Save it once against a 0.13 dagron-api (or `dagron validate` it) and fix what it says |
+| call dagron-api with a personal access token, from a client that treats every non-`401` failure as final | A token whose lookup the database does not answer is a `503` (`the credential could not be checked: try again`) on every route, where it was a `401`; nothing is let through on it. A `401` still means the credential is missing, bad, revoked or expired | Retry a `503` with a backoff; do not drop or rotate a token on it |
+| write artifacts under `/api/runs/{run_id}/artifacts` (`PUT`, a direct upload begun, `…/complete`) for runs that may not be there (a guessed or pre-made id, a run already purged) | dagron-api answers `404` (`run not found`) for a run that is not there, before reading the body; it wrote under any id before. A completion of an artifact already recorded is still `200`, even once its run is purged; one not yet recorded whose run is gone is `404`, nothing written | Write artifacts only to a run that exists (make the run first); treat a `404` on an upload as the run being gone, not as a transient error |
+| keep the checksums of a `dagron-step-sql parity` check (`parity.json`) and compare them with a later run's | The Postgres checksum changes over a float column with more digits than it used to keep, a `numeric` with no declared scale (against a scale above `PARITY_FLOAT_DIGITS`) or with a negative one, and text in a database that is not UTF-8. A check computes both sides afresh, so its verdict needs nothing kept; one that passed can now fail on a difference it did not see before | Run the check again with this release and keep the new `parity.json` |
+| run a pipeline copied from `examples/state` | The example now checks a rebuild (`verify`) before it commits the state, and `apply` reads the digest of the check beside the envelope's | Nothing, to keep the copy as it is. To take the change, take `plan`, `review`, `apply`, `verify` and `commit` together, with this release's `dagron-step-sql` |
+
 ## Upgrading to 0.12.0
 
 From 0.11.2 (from 0.11.0 or 0.11.1, read 0.11.1's and 0.11.2's sections too).
@@ -181,7 +541,7 @@ Terraform or OpenTofu plan at its approval gate.
 | read a step's progress lines in its task's output (a log alert, a `when:` on a `scalar`) | `dagron-step-sql`, `-spark` and `-mcp` log to stderr, and only warnings and errors unless `LOG_LEVEL` or `RUST_LOG` asks for more, so a `scalar`'s value is its output alone. The Docker and Kubernetes executors still keep stderr in a task's output | Set `LOG_LEVEL=info` on the task where you read those lines; on the local executor they are in its log, not its output. Where a `when:` reads a `scalar` on Docker or Kubernetes, `LOG_LEVEL=error` keeps a warning out of it |
 | use `step: connector` | It asks the connector's `check` before `discover`, and a `FAILED` check fails the run with the connector's own reason. A line the connector prints on stdout that is no message is counted, not logged | A connector whose `check` needs more than its `read` (a scope, an endpoint) fails now: give it what `check` needs. To see the stray lines while debugging, `log_stray: true` in `with:` |
 | run the Terraform examples (`plan_review_apply.yaml`, `iac-library`'s `tf_stage`, the destroy, lifecycle and promotion flows) | No plan text in the log or the artifacts; the saved plan stays beside the stack and only its digest is an artifact, which `apply` checks; the gate shows the plan as a graph | Put `dagron-step-tf` on the worker's PATH (or run its image); `drift_check` and `pr_check` need `jq`. A library or workflow saved from the old files keeps working as before until it is saved again |
-| stop or roll engines while work runs | On SIGTERM or SIGINT an engine claims nothing more, stops every execution it has out as a cancel does, and exits once they are stopped; a second signal exits at once. The tasks' rows are left for another engine, which dispatches them again. A cancel, a stop or a timeout also reads `stopping` until the work is seen gone (at most the task's grace and 15 s past it, `STOP_CONFIRM_SECS`) | Drain before you roll, as the procedure says, or accept that running tasks are stopped and run again: tasks must be safe to run twice, as they always had to be |
+| stop or roll engines while work runs | On SIGTERM or SIGINT an engine claims nothing more, stops every execution it has out as a cancel does, and exits once they are stopped; a second signal stops that wait at once, and what waits of the engine's logs is still written, for 5 s at most. The tasks' rows are left for another engine, which dispatches them again. A cancel, a stop or a timeout also reads `stopping` until the work is seen gone (at most the task's grace and 15 s past it, `STOP_CONFIRM_SECS`) | Drain before you roll, as the procedure says, or accept that running tasks are stopped and run again: tasks must be safe to run twice, as they always had to be |
 | implement dagron-core's `Meter` trait (an embedder) | `on_task_completed` takes a `TaskEnd { key, task_id, success }`, `key` naming one end however often it is told | Take the new argument; count an end once by its `key` |
 | submit at the in-flight caps | A submit at `MAX_INFLIGHT_RUNS`, or with no room under `MAX_INFLIGHT_TASKS`, is a `429` before its spec is read, where a body that did not parse used to be a `400` first; the ingest actor dead-letters a run with more tasks than `MAX_INFLIGHT_TASKS` | Treat a `429` as "come back later" and retry it with a backoff (the engine's says `Retry-After`; dagron-api's does not); redrive such a dead letter once the cap allows it |
 

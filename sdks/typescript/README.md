@@ -183,6 +183,10 @@ try {
 · `discardDeadLetter` · `listGitRepos` · `connectGitRepo` · `setGitRepoAuth`
 · `clearGitRepoAuth` · `syncGitRepo` · `disconnectGitRepo`
 
+**Remote runners** — `listRunners` · `runnerQueue` · `drainRunner` · `revokeRunner`
+· `createJoinToken` · `listJoinTokens` · `revokeJoinToken` (Postgres build; a
+one-node SQLite gateway answers `501`)
+
 **Observability** — `metrics` · `metricsTimeseries` · `search` · `health`
 · `healthz` · `readyz`
 

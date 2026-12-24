@@ -20,6 +20,20 @@
 //! that heeds no signal does only when the pod's grace is out, so the pod is
 //! not waited for and is deleted with next to no grace.
 //!
+//! **Ends the cluster names.** Where Kubernetes, not the task, ended the
+//! attempt, the attempt says so in its output and carries a fault class
+//! ([`ExecOutput::fault`]) the engine uses before anything the task printed:
+//! a task container `OOMKilled` is `host-oom`, with its memory limit; an
+//! evicted pod is `preemption`, or `config` where it outgrew a limit of its
+//! own; a pod stopped by a drain, a preemption or the taint manager is
+//! `preemption`, also when it is gone and its last status said so; a pod
+//! lost with its node is `node-fail`, likewise; a pod gone under its task
+//! with nothing said of why, and one the scheduler could not place for
+//! longer than `DAGRON_KUBE_PENDING_SECS`, are `unknown`, so the task's
+//! `max_attempts` decides, the latter in the scheduler's words instead of
+//! waiting out the task's timeout (`named_end`, `pod_gone_end`,
+//! `unschedulable_end`).
+//!
 //! **Cluster-gated.** `kube`/`k8s-openapi` are a pure-Rust client, so this module
 //! *compiles* without a cluster; it only *runs* against a live apiserver
 //! (in-cluster service account or local kubeconfig, via `Client::try_default`).
@@ -68,6 +82,65 @@ pub fn parse_pod_watch(raw: &str) -> std::result::Result<bool, String> {
     }
 }
 
+/// How long, in whole seconds, a task's pod may stay unschedulable (its
+/// `PodScheduled` condition `False` for the reason `Unschedulable`) before
+/// its attempt fails with the scheduler's message. `0` turns it off: the pod
+/// waits for the task's timeout, as it did before.
+pub(crate) const ENV_PENDING_SECS: &str = "DAGRON_KUBE_PENDING_SECS";
+
+/// [`ENV_PENDING_SECS`] when it is not set: long enough for a cluster
+/// autoscaler to add a node, a slow GPU pool's included.
+const DEFAULT_PENDING_SECS: u64 = 600;
+
+/// Parse [`ENV_PENDING_SECS`]: `None` where it is `0`. A value that is not a
+/// whole number of seconds is an error at startup.
+fn parse_pending_secs(raw: &str) -> std::result::Result<Option<u64>, String> {
+    match raw.trim() {
+        "" => Ok(Some(DEFAULT_PENDING_SECS)),
+        raw => match raw.parse::<u64>() {
+            Ok(0) => Ok(None),
+            Ok(secs) => Ok(Some(secs)),
+            Err(_) => Err(format!("it is a whole number of seconds, and is '{raw}'")),
+        },
+    }
+}
+
+/// How long a pod held to an allowlist waits, after its gate, for this engine
+/// to clear it ([`CLEARED_NAME`]): whole seconds, at least 1.
+pub(crate) const ENV_CLEARED_SECS: &str = "DAGRON_KUBE_CLEARED_SECS";
+
+/// [`ENV_CLEARED_SECS`] when it is not set. The word is an annotation the
+/// kubelet writes to a downward API file: it does so as it syncs the pod,
+/// which an update of the pod starts at once (measured at 0.2 to 1.0 s from
+/// the gate's end on k3s 1.31), and otherwise on its periodic sync, a minute by
+/// default. Two of those, and room for an engine whose watch went quiet.
+const DEFAULT_CLEARED_SECS: u64 = 120;
+
+/// How long the network sentinel may have no pod up before a task held to
+/// an allowlist is refused for it rather than handed back to wait: whole
+/// seconds, `0` never waits. Counted by this engine from its first read of
+/// the sentinel with no pod up, and forgotten when it reads one up
+/// ([`DownSince`]); the pods' own timestamps are not when the last of them
+/// went.
+pub(crate) const ENV_SENTINEL_WAIT_SECS: &str = "DAGRON_KUBE_SENTINEL_WAIT_SECS";
+
+/// [`ENV_SENTINEL_WAIT_SECS`] when it is not set: a rollout, a drain or a
+/// cluster coming back is minutes; a sentinel down for longer is broken.
+const DEFAULT_SENTINEL_WAIT_SECS: u64 = 600;
+
+/// A setting of whole seconds: `default` where it is not set; `0` only where
+/// `zero` allows it.
+fn parse_secs(raw: &str, default: u64, zero: bool) -> std::result::Result<u64, String> {
+    match raw.trim() {
+        "" => Ok(default),
+        raw => match raw.parse::<u64>() {
+            Ok(0) if !zero => Err("it is at least 1".into()),
+            Ok(secs) => Ok(secs),
+            Err(_) => Err(format!("it is a whole number of seconds, and is '{raw}'")),
+        },
+    }
+}
+
 /// One budget for the WHOLE predecessor reap, list and deletes together.
 ///
 /// Per-delete timeouts do not compose: they bound each call and therefore add
@@ -101,7 +174,7 @@ const STOP_WAIT_MARGIN_SECS: u64 = crate::executor::STOP_CONFIRM_SECS;
 /// Deadline on one apiserver call made by the fleet sweep (the list, and each
 /// delete). The sweep runs on a slow cadence and its work is bounded per call,
 /// so a wedged apiserver costs one skipped sweep rather than a stuck loop.
-const SWEEP_CALL_TIMEOUT_SECS: u64 = 10;
+pub(crate) const SWEEP_CALL_TIMEOUT_SECS: u64 = 10;
 
 /// `DAGRON_TASK_NETWORK_POLICY`: `enforced`, or unset. The operator's word
 /// that this cluster's CNI enforces NetworkPolicy, and that the task
@@ -222,20 +295,105 @@ impl Asked<'_> {
 /// has one after [`GATE_SECS`], the task fails without having started.
 pub const GATE_NAME: &str = "wait-no-network";
 
-/// The same for a task held to an allowlist: `dagron-ci-exec wait-allowlist`.
-/// It asks the cluster's API server alone, and not the pod's name servers:
-/// an allowlist may well allow those. So an allowlist must not allow the API
-/// server. One that did would never be seen to hold its pod, and its tasks
-/// would fail here; a task that may reach the API server is not one an
-/// allowlist is for.
+/// The same for a task held to an allowlist: `dagron-ci-exec wait-allowlist
+/// SECS PROBE`. What an allowlist allows says nothing (the API server and
+/// the name servers among it, for an action's pod), so it asks one address
+/// the list does not admit: the namespace's network sentinel
+/// ([`crate::kube_sentinel`]), which this engine reads as it dispatches the
+/// task and names as `PROBE` only where it is a listener that is up, behind
+/// no policy of its own, and left out by the allowlist. Where it is not, the
+/// task is refused before anything is made: no task is started behind a gate
+/// that would prove nothing.
 pub const ALLOWLIST_GATE_NAME: &str = "wait-allowlist";
 
 /// How long the gate gives the cluster to take the pod's network.
 const GATE_SECS: u64 = 30;
 
-/// What the gate runs, after its image's entrypoint.
-fn gate_args(asked: Asked<'_>) -> Vec<String> {
-    vec![asked.gate().to_string(), GATE_SECS.to_string()]
+/// The init container after an allowlist's gate: `dagron-ci-exec
+/// wait-cleared SECS FILE`. The gate's silence is believed only once this
+/// engine has read the network sentinel again, after the gate let the pod
+/// through, and found it as it was read before the pod was made
+/// ([`crate::kube_sentinel::unchanged`]): then it sets
+/// [`CLEARED_ANNOTATION`] on the pod, which the kubelet writes to the file
+/// this container waits on. Where it is not, the pod is deleted. Nothing of
+/// the task runs before this container has ended.
+pub const CLEARED_NAME: &str = "wait-cleared";
+
+/// The pod annotation the engine sets to clear a pod held to an allowlist.
+pub const CLEARED_ANNOTATION: &str = "dagron.dev/network-cleared";
+
+/// What its value begins with: `dagron_ci_exec::gate::CLEARED`, the word
+/// `wait-cleared` waits for where it is given none of its own, which a test
+/// holds it equal to. Each pod is given one of its own ([`cleared_word`]).
+const CLEARED_VALUE: &str = "cleared";
+
+/// The word a pod is cleared with: [`CLEARED_VALUE`] and a random value of
+/// its own, named to its [`CLEARED_NAME`] in its args and set by this engine
+/// as the annotation. A principal that may patch pods but has not read this
+/// pod cannot clear it by setting `cleared`. One that can get pods reads the
+/// word from the pod's spec: it raises the bar, and no more
+/// (`docs/HARDENING.md`).
+fn cleared_word() -> String {
+    format!("{CLEARED_VALUE}-{}", Uuid::new_v4().simple())
+}
+
+/// The file in the downward API volume ([`CLEARED_DIR`]) the kubelet writes
+/// the annotation to, and [`CLEARED_NAME`] reads.
+const CLEARED_FILE: &str = "cleared";
+
+/// What the gate of a pod held to an allowlist is given: the sentinel's
+/// addresses it asks (its Service's, then each of its pods'), how long
+/// [`CLEARED_NAME`] after it waits for the engine's word
+/// ([`ENV_CLEARED_SECS`]), and the word ([`cleared_word`]).
+#[derive(Clone, Copy)]
+struct AllowlistGate<'a> {
+    probes: &'a [std::net::SocketAddr],
+    cleared_secs: u64,
+    word: &'a str,
+}
+
+/// Never the word: what clears the pod is not for a log, though anyone who
+/// may get the pod reads it.
+impl std::fmt::Debug for AllowlistGate<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AllowlistGate")
+            .field("probes", &self.probes)
+            .field("cleared_secs", &self.cleared_secs)
+            .field("word", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Where the downward API volume [`CLEARED_NAME`] reads is mounted, and its
+/// name.
+const CLEARED_DIR: &str = "/dagron-network-cleared";
+const CLEARED_VOLUME: &str = "dagron-network-cleared";
+
+/// What the gate runs, after its image's entrypoint: for an allowlist, with
+/// the probes its sentinel was read to be (the Service's address, then each
+/// of its pods'), which it cannot be run without.
+fn gate_args(
+    asked: Asked<'_>,
+    probes: Option<&[std::net::SocketAddr]>,
+) -> std::result::Result<Vec<String>, String> {
+    let mut args = vec![asked.gate().to_string(), GATE_SECS.to_string()];
+    if let Asked::Allowlist(_) = asked {
+        let Some(probes) = probes.filter(|p| !p.is_empty()) else {
+            return Err(format!(
+                "{}, and no network sentinel was read for its gate to ask: it is not \
+                 started behind a gate that would prove nothing",
+                asked.says()
+            ));
+        };
+        args.push(
+            probes
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+    }
+    Ok(args)
 }
 
 /// What the gate says of a pod it gave up on: the opening of its last line.
@@ -260,6 +418,10 @@ fn gate_failure(said: &str, code: i32, image: Option<&str>, asked: Asked<'_>) ->
     let policy = asked.policy();
     // An image from before the gate takes the word for no command it knows.
     if said.contains("unknown arguments") {
+        let gate = match asked {
+            Asked::Nothing => gate.to_string(),
+            Asked::Allowlist(_) => format!("{gate} SECS PROBE"),
+        };
         return format!(
             "{says}, and {image} does not know `{gate}`, which holds such a task's pod \
              until its network is seen to be held: it is older than this engine. The task \
@@ -276,10 +438,12 @@ fn gate_failure(said: &str, code: i32, image: Option<&str>, asked: Asked<'_>) ->
     if matches!(asked, Asked::Allowlist(_)) && said.contains(GATE_STILL_REACHES) {
         return format!(
             "{says}, and its pod was not seen to be held within {GATE_SECS} s: {said}. A pod \
-             is seen to be held by the cluster's API server no longer answering it, so an \
-             allowlist must not allow that address. Either the NetworkPolicy '{policy}' \
-             does, or nothing on this cluster enforced it, whatever {ENV_NETWORK_POLICY} \
-             says. The task was not started"
+             is seen to be held by the namespace's network sentinel (the Service '{}') no \
+             longer answering it, and the engine read the NetworkPolicy '{policy}' to leave \
+             the sentinel out. So nothing on this cluster enforced it, whatever \
+             {ENV_NETWORK_POLICY} says, or it took longer than that. The task was not \
+             started",
+            crate::kube_sentinel::SENTINEL_SERVICE
         );
     }
     let said = if said.is_empty() {
@@ -292,6 +456,32 @@ fn gate_failure(said: &str, code: i32, image: Option<&str>, asked: Asked<'_>) ->
          held ('{gate}') ended with exit code {code} before it could tell; {said}. That is \
          the gate's own failure, and says nothing of what the cluster enforces. The task \
          was not started"
+    )
+}
+
+/// Why a task whose pod's [`CLEARED_NAME`] failed did not start: the engine
+/// did not clear it in time (it was not there to, or the kubelet did not
+/// write its word), or the container's image does not know the command.
+fn uncleared_failure(said: &str, code: i32, image: Option<&str>, asked: Asked<'_>) -> String {
+    let said = said.trim();
+    let says = asked.says();
+    if said.contains("unknown arguments") {
+        return format!(
+            "{says}, and {} does not know `{CLEARED_NAME} SECS FILE`, which holds its pod \
+             after its gate until the engine has seen the network sentinel stand still: it \
+             is older than this engine. The task was not started",
+            image.unwrap_or("the image")
+        );
+    }
+    let said = if said.is_empty() {
+        "it left no word".to_string()
+    } else {
+        format!("it said: {said}")
+    };
+    format!(
+        "{says}, and its pod's gate let it through, but the init container that waits for \
+         the engine's word after it ('{CLEARED_NAME}') ended with exit code {code}; {said}. \
+         The task was not started"
     )
 }
 
@@ -475,7 +665,7 @@ fn holds_to_an_allowlist(policy: &NetworkPolicy, name: &str) -> std::result::Res
 /// Whether `selector` selects a pod with `labels`. No selector, or an empty
 /// one, is every pod of the namespace. An operator this does not know is
 /// taken to select: what is not understood is not taken for harmless.
-fn selects(selector: Option<&LabelSelector>, labels: &BTreeMap<String, String>) -> bool {
+pub(crate) fn selects(selector: Option<&LabelSelector>, labels: &BTreeMap<String, String>) -> bool {
     let Some(selector) = selector else {
         return true;
     };
@@ -848,6 +1038,178 @@ enum Ended {
     Pod(Box<k8s_openapi::api::core::v1::PodStatus>),
     /// A service of it was not ready, and its task never started.
     Service { name: String, why: NotReady },
+    /// The pod ended for a reason the cluster names, before its task did:
+    /// it was gone (deleted, or lost with its node), or the scheduler could
+    /// not place it for longer than DAGRON_KUBE_PENDING_SECS.
+    Named {
+        line: String,
+        fault: dagron_core::fault::Classification,
+    },
+    /// The gate of a pod held to an allowlist let it through, and the
+    /// engine did not clear it ([`KubeExecutor::clear`]), saying why: its
+    /// task never started.
+    Uncleared(anyhow::Error),
+}
+
+/// What [`KubeExecutor::clear`] clears: the pod `name` (through `pods`),
+/// held to the allowlist `list` as `asked`, its sentinel as it was read
+/// `before` the pod was made, and its own `word` ([`cleared_word`]), which
+/// the patch sets. `sent` is set before each patch is sent, for a caller
+/// whose deadline cuts the clearing short to know one may be on its way.
+#[derive(Clone, Copy)]
+struct Clearance<'a> {
+    pods: &'a Api<Pod>,
+    name: &'a str,
+    asked: Asked<'a>,
+    list: &'a str,
+    before: &'a crate::kube_sentinel::Reading,
+    sent: &'a std::sync::atomic::AtomicBool,
+    word: &'a str,
+}
+
+/// Why a pod held to an allowlist is not to be cleared, as
+/// [`KubeExecutor::checked`] finds it.
+#[derive(Debug)]
+enum NotCleared {
+    /// For now: the sentinel moved. The task is handed back.
+    Wait(String),
+    /// For good: the pod or a policy says it is not held as it was made to
+    /// be. The task is refused.
+    Refuse(String),
+    /// A read that failed ([`KubeExecutor::unread`] says what that is).
+    Unread(anyhow::Error),
+}
+
+/// Whether `pod` carries the engine's word that it is cleared: its own
+/// `word`, which its [`CLEARED_NAME`] waits for. Another value does not
+/// clear it, and is written over.
+fn cleared_on(pod: &Pod, word: &str) -> bool {
+    pod.metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(CLEARED_ANNOTATION))
+        .is_some_and(|v| v == word)
+}
+
+/// Whether `pod` carries [`CLEARED_ANNOTATION`] with a value that is not
+/// `word`: not cleared, but set by something other than this engine (the
+/// bare `cleared`, another pod's word), which is worth a line in the log.
+fn other_word_on(pod: &Pod, word: &str) -> bool {
+    pod.metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(CLEARED_ANNOTATION))
+        .is_some_and(|v| v != word)
+}
+
+/// Whether `e`, or what it was made from, is the API server refusing leave
+/// (403).
+fn refused_leave(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<kube::Error>(),
+            Some(kube::Error::Api(s)) if s.code == 403
+        )
+    })
+}
+
+/// What a sentinel that is unfit is to a task held to an allowlist.
+#[derive(Debug, PartialEq, Eq)]
+enum SentinelDown {
+    /// Seen down for this many seconds, under the bound: the task waits.
+    Waits(u64),
+    /// Seen down for this many, at the bound or past it: the task is
+    /// refused.
+    TooLong(u64),
+    /// Unfit for good, not down: the task is refused.
+    No,
+}
+
+/// A task handed back to wait on a sentinel with no pod up (`why`, seen so
+/// for `down` seconds of `bound`): the sentinel's, for the engine to say
+/// what the task waits on (not quota).
+fn sentinel_down_wait(why: &str, down: u64, bound: u64) -> crate::executor::Backpressure {
+    crate::executor::Backpressure::sentinel(format_args!(
+        "{why}. This engine has read it with no pod up for {down} s: tried again later, \
+         until that is {bound} s ({ENV_SENTINEL_WAIT_SECS})"
+    ))
+}
+
+/// Whether `unfit` is a sentinel that is only down, seen so for `down`
+/// seconds, against `bound` ([`ENV_SENTINEL_WAIT_SECS`]; `0` never waits).
+fn sentinel_down(unfit: &crate::kube_sentinel::Unfit, down: u64, bound: u64) -> SentinelDown {
+    if !unfit.not_up {
+        SentinelDown::No
+    } else if down < bound {
+        SentinelDown::Waits(down)
+    } else {
+        SentinelDown::TooLong(down)
+    }
+}
+
+/// When this engine first read the network sentinel with no pod up, of
+/// the reads since it last read one up: how long it has been down, as far
+/// as it can tell. What the API says of the pods (a pod's age, when its
+/// readiness last changed) is not when the last of them stopped being up:
+/// a drained pod is old and still ready as it goes. This reads late, never
+/// early, so a sentinel coming back is never refused for being down too
+/// long; an engine that starts during an outage counts from its own start.
+#[derive(Debug, Default)]
+struct DownSince(std::sync::Mutex<Option<std::time::Instant>>);
+
+impl DownSince {
+    /// Read up: forgotten.
+    fn up(&self) {
+        *self.since() = None;
+    }
+
+    /// Read down at `now`: how long it has been since it was first read so.
+    fn down(&self, now: std::time::Instant) -> Duration {
+        now.saturating_duration_since(*self.since().get_or_insert(now))
+    }
+
+    /// What a read of the sentinel at `now` says of it: down (its pods, none
+    /// up) counts on; a pod of it read up, whatever else is wrong, forgets;
+    /// and what says nothing of its pods (no Service, one of the wrong
+    /// shape) leaves the count as it was, so that a Service made again in
+    /// the middle of an outage does not start it over. How long it has been
+    /// down, as counted: nothing where it is not.
+    fn seen(
+        &self,
+        read: std::result::Result<(), &crate::kube_sentinel::Unfit>,
+        now: std::time::Instant,
+    ) -> Duration {
+        match read {
+            Err(unfit) if unfit.not_up => self.down(now),
+            Ok(_) => {
+                self.up();
+                Duration::ZERO
+            }
+            Err(unfit) if unfit.up => {
+                self.up();
+                Duration::ZERO
+            }
+            Err(_) => Duration::ZERO,
+        }
+    }
+
+    fn since(&self) -> std::sync::MutexGuard<'_, Option<std::time::Instant>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Whether the gate of a pod held to an allowlist has let it through: it
+/// ended, with 0.
+fn gate_passed(status: &k8s_openapi::api::core::v1::PodStatus) -> bool {
+    status
+        .init_container_statuses
+        .iter()
+        .flatten()
+        .find(|c| c.name == ALLOWLIST_GATE_NAME)
+        .and_then(|c| c.state.as_ref()?.terminated.as_ref())
+        .is_some_and(|t| t.exit_code == 0)
 }
 
 /// What is left of what a service said, for why it was not ready.
@@ -910,6 +1272,18 @@ pub struct KubeExecutor {
     /// The pull secrets a trusted run's pod names
     /// ([`crate::images::ENV_PULL_SECRETS`]).
     pull_secrets: Vec<String>,
+    /// How long a task's pod may stay unschedulable before its attempt fails
+    /// ([`ENV_PENDING_SECS`]); `None` where that is turned off.
+    pending_secs: Option<u64>,
+    /// How long a pod held to an allowlist waits for this engine's word
+    /// after its gate ([`ENV_CLEARED_SECS`]).
+    cleared_secs: u64,
+    /// How long the network sentinel may have no pod up before a task held
+    /// to an allowlist is refused for it, not handed back
+    /// ([`ENV_SENTINEL_WAIT_SECS`]).
+    sentinel_wait_secs: u64,
+    /// When this engine first read the sentinel with no pod up.
+    sentinel_down: DownSince,
 }
 
 /// The pull secrets [`crate::images::ENV_PULL_SECRETS`] names: Secrets of
@@ -1050,6 +1424,21 @@ impl KubeExecutor {
             &std::env::var(crate::kube_budget::ENV_BURST).unwrap_or_default(),
         )
         .map_err(|e| anyhow::anyhow!(e))?;
+        let pending_secs =
+            parse_pending_secs(&std::env::var(ENV_PENDING_SECS).unwrap_or_default())
+                .map_err(|e| anyhow::anyhow!("invalid {ENV_PENDING_SECS}: {e}"))?;
+        let cleared_secs = parse_secs(
+            &std::env::var(ENV_CLEARED_SECS).unwrap_or_default(),
+            DEFAULT_CLEARED_SECS,
+            false,
+        )
+        .map_err(|e| anyhow::anyhow!("invalid {ENV_CLEARED_SECS}: {e}"))?;
+        let sentinel_wait_secs = parse_secs(
+            &std::env::var(ENV_SENTINEL_WAIT_SECS).unwrap_or_default(),
+            DEFAULT_SENTINEL_WAIT_SECS,
+            true,
+        )
+        .map_err(|e| anyhow::anyhow!("invalid {ENV_SENTINEL_WAIT_SECS}: {e}"))?;
         let budget: crate::kube_budget::Counted = Arc::default();
         let client = match rate {
             None => Client::try_from(config),
@@ -1117,6 +1506,10 @@ impl KubeExecutor {
             lent: Arc::default(),
             registries,
             pull_secrets,
+            pending_secs,
+            cleared_secs,
+            sentinel_wait_secs,
+            sentinel_down: DownSince::default(),
         }
         .with_pod_watch(watched)
         .with_network_policy(network_policy)
@@ -1241,7 +1634,7 @@ impl KubeExecutor {
     /// for a policy that is not there, or beside one that undoes it.
     ///
     /// The namespace is read again before each such task is made
-    /// ([`Self::held_alone`]): policies change after an engine has started.
+    /// ([`Self::policies_for`]): policies change after an engine has started.
     pub async fn with_network_policy(mut self, enforced: bool) -> Result<Self> {
         if enforced {
             // The gate is from the image that installs dagron-ci-exec, and a
@@ -1333,6 +1726,51 @@ impl KubeExecutor {
                  What it allows is the operator's"
             );
         }
+        // And the sentinel each such task's gate asks: up, behind nothing,
+        // and left out by every allowlist. Read again for each task.
+        let (service, pods) = self
+            .sentinel()
+            .await
+            .map_err(|e| anyhow::anyhow!("{ENV_NETWORK_ALLOWLISTS} names allowlists, and {e}"))?;
+        for name in &names {
+            let probe = match crate::kube_sentinel::probe_for(
+                &policies,
+                &allowlist_policy_name(name),
+                service.as_ref(),
+                &pods,
+                &self.namespace,
+            ) {
+                Ok(probe) => probe,
+                // None of its pods is up now, as after a cluster restart,
+                // where the engine may come back first: it starts, saying
+                // so, and each such task is held to the sentinel as it is
+                // dispatched. What is wrong with the sentinel for good (no
+                // Service, one of the wrong shape) stops it here.
+                Err(unfit) if unfit.not_up => {
+                    self.sentinel_down.down(std::time::Instant::now());
+                    tracing::warn!(
+                        namespace = %self.namespace,
+                        "{ENV_NETWORK_ALLOWLISTS} names '{name}', and {unfit}. The engine \
+                         starts all the same: a task held to it waits for the sentinel, and is \
+                         refused once it has been seen with no pod up for \
+                         {ENV_SENTINEL_WAIT_SECS} ({} s) from now",
+                        self.sentinel_wait_secs
+                    );
+                    continue;
+                }
+                Err(why) => bail!(
+                    "{ENV_NETWORK_ALLOWLISTS} names '{name}', and in namespace '{}' {why}",
+                    self.namespace
+                ),
+            };
+            tracing::info!(
+                namespace = %self.namespace,
+                sentinel = %probe,
+                "a task held to the allowlist '{name}' is started once the network sentinel \
+                 ({}) no longer answers its pod",
+                crate::kube_sentinel::SENTINEL_SERVICE
+            );
+        }
         self.allowlists = names;
         self.allowlist_proxies = proxies;
         Ok(self)
@@ -1369,30 +1807,351 @@ impl KubeExecutor {
         .map_err(|_| anyhow::anyhow!("no answer in {SWEEP_CALL_TIMEOUT_SECS} s"))
         .and_then(|listed| listed.map_err(anyhow::Error::from))
         .map_err(|e| {
-            anyhow::anyhow!(
+            let said = format!(
                 "the NetworkPolicies of namespace '{}' could not be read: {e}. The engine \
                  needs get and list on `networkpolicies` there",
                 self.namespace
-            )
+            );
+            e.context(said)
         })?;
         Ok(listed.items)
     }
 
-    /// Whether a pod with `labels`, about to be made for a task that asked to
-    /// be held, would be held by the namespace's policies as they are now:
-    /// read again here, since they are the operator's and change after an
-    /// engine has started. A task is refused where they would not hold it,
-    /// and where they cannot be read.
-    async fn held_alone(&self, labels: &BTreeMap<String, String>, asked: Asked<'_>) -> Result<()> {
-        let refused = |why: String| {
-            anyhow::anyhow!(
-                "{}, and in namespace '{}' {why}. The task was not started",
+    /// The network sentinel's Service in the task namespace, where it is
+    /// there, and the pods its selector finds
+    /// ([`crate::kube_sentinel::SENTINEL_SERVICE`]).
+    async fn sentinel(&self) -> Result<(Option<k8s_openapi::api::core::v1::Service>, Vec<Pod>)> {
+        use crate::kube_sentinel::{selector_of, selector_string, SENTINEL_SERVICE};
+        let call = Duration::from_secs(SWEEP_CALL_TIMEOUT_SECS);
+        let services: Api<k8s_openapi::api::core::v1::Service> =
+            Api::namespaced(self.client.clone(), &self.namespace);
+        let service = timeout(call, services.get_opt(SENTINEL_SERVICE))
+            .await
+            .map_err(|_| anyhow::anyhow!("no answer in {SWEEP_CALL_TIMEOUT_SECS} s"))
+            .and_then(|got| got.map_err(anyhow::Error::from))
+            .map_err(|e| {
+                let said = format!(
+                    "the Service '{SENTINEL_SERVICE}' of namespace '{}' could not be read: {e}. \
+                     The engine needs get on `services` there (the chart grants it with \
+                     engine.taskNetworkAllowlists)",
+                    self.namespace
+                );
+                e.context(said)
+            })?;
+        let Some(selector) = service.as_ref().and_then(|s| selector_of(s).ok()) else {
+            return Ok((service, Vec::new()));
+        };
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
+        let listed = timeout(
+            call,
+            pods.list(&ListParams::default().labels(&selector_string(&selector))),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("no answer in {SWEEP_CALL_TIMEOUT_SECS} s"))
+        .and_then(|listed| listed.map_err(anyhow::Error::from))
+        .map_err(|e| {
+            let said = format!(
+                "the pods of the Service '{SENTINEL_SERVICE}' in namespace '{}' could not be \
+                 listed: {e}",
+                self.namespace
+            );
+            e.context(said)
+        })?;
+        Ok((service, listed.items))
+    }
+
+    /// What a read of the API that did not succeed is for a task that asked
+    /// to be held: back-pressure. Nothing of it has been made, or what was
+    /// is deleted, and nothing of it ran: it is handed back to be tried
+    /// again, without spending an attempt, as a full quota is. But not where
+    /// the API server refused the engine leave (403): no wait mends that,
+    /// and the task fails saying so.
+    fn unread(&self, asked: Asked<'_>, e: &anyhow::Error) -> anyhow::Error {
+        if refused_leave(e) {
+            return anyhow::anyhow!(
+                "{}, and in namespace '{}' {e}: the API server refused the engine leave to \
+                 do that, which a retry does not change. The task was not started",
                 asked.says(),
                 self.namespace
-            )
-        };
-        let policies = self.policies().await.map_err(|e| refused(e.to_string()))?;
-        held_by(&policies, labels, asked).map_err(refused)
+            );
+        }
+        anyhow::Error::new(crate::executor::Backpressure::api(
+            crate::kube_clearing::unread_reason(&asked.says(), &self.namespace, e),
+        ))
+    }
+
+    /// The namespace's policies, read once for a task that asked to be held,
+    /// before anything of it is made: both what holds its pod and what its
+    /// gate's sentinel is read against. Read again for each task, since they
+    /// are the operator's and change after an engine has started. A read
+    /// that fails is [`Self::unread`].
+    async fn policies_for(&self, asked: Asked<'_>) -> Result<Vec<NetworkPolicy>> {
+        self.policies().await.map_err(|e| self.unread(asked, &e))
+    }
+
+    /// What the gate of a task held to the allowlist `name` is given, and
+    /// what it is cleared against: the namespace's network sentinel, read
+    /// now against `policies` (read for this task by
+    /// [`Self::policies_for`]). The task is refused where it is not one the
+    /// gate can ask and have its silence mean the pod is held
+    /// ([`crate::kube_sentinel::read`]); a read that fails is
+    /// [`Self::unread`]. A sentinel that is as it should be but has no pod
+    /// up is back-pressure while this engine has read it so for less than
+    /// [`ENV_SENTINEL_WAIT_SECS`] ([`DownSince`]: a rollout, a drain, a
+    /// cluster coming back, and no task's attempt is spent on it), and
+    /// refused past that, so that one broken for good is seen, not waited
+    /// out.
+    async fn gate_probe(
+        &self,
+        asked: Asked<'_>,
+        name: &str,
+        policies: &[NetworkPolicy],
+    ) -> Result<crate::kube_sentinel::Reading> {
+        let (service, pods) = self.sentinel().await.map_err(|e| self.unread(asked, &e))?;
+        let read = crate::kube_sentinel::read(
+            policies,
+            &allowlist_policy_name(name),
+            service.as_ref(),
+            &pods,
+            &self.namespace,
+        );
+        let down = self
+            .sentinel_down
+            .seen(read.as_ref().map(|_| ()), std::time::Instant::now())
+            .as_secs();
+        read.map_err(|unfit| {
+            let why = format!(
+                "{}, and in namespace '{}' {unfit}. The task was not started",
+                asked.says(),
+                self.namespace
+            );
+            match sentinel_down(&unfit, down, self.sentinel_wait_secs) {
+                // Down, and not for long: a rollout, a drain, a cluster
+                // coming back. Handed back to wait, without spending an
+                // attempt, until the bound.
+                SentinelDown::Waits(down) => {
+                    anyhow::Error::new(sentinel_down_wait(&why, down, self.sentinel_wait_secs))
+                }
+                SentinelDown::TooLong(down) => anyhow::anyhow!(
+                    "{why}. This engine has read it with no pod up for {down} s, as long as \
+                     {ENV_SENTINEL_WAIT_SECS} ({} s) or longer: it is not coming up by itself. \
+                     Bring its pods up (kubectl get pods -l <its Service's selector>), then \
+                     retry the task",
+                    self.sentinel_wait_secs
+                ),
+                SentinelDown::No => anyhow::anyhow!(why),
+            }
+        })
+    }
+
+    /// Once the gate of the pod `name`, held to the allowlist `list`, has
+    /// let it through: read the sentinel again, and clear the pod (set
+    /// [`CLEARED_ANNOTATION`]) only where it is as it was `before` the pod
+    /// was made ([`crate::kube_sentinel::unchanged`]), and only the pod as
+    /// it was then read and checked: still labelled for its list, and held
+    /// by the namespace's policies as they are now to that list alone
+    /// ([`held_by`]: one made while the pod was on its way could give it
+    /// more, and touch nothing of the sentinel). The patch names the
+    /// resourceVersion of the pod that was checked, so a pod changed since
+    /// is not cleared but read and checked again.
+    ///
+    /// Everything is read again before each write: the sentinel, the
+    /// policies, the pod ([`Self::checked`]). What each answer leads to is
+    /// [`crate::kube_clearing::Clearing`]'s, tested there. A pod read with
+    /// the annotation before this call has sent any patch was cleared by
+    /// someone else: refused as forged, the attempt counted.
+    ///
+    /// `Err` is why the pod is not cleared; the caller deletes it. As
+    /// back-pressure, nothing of the task having run: the sentinel moved or
+    /// is no longer one the gate could ask, it or the pod could not be read,
+    /// the pod is gone (404), the API server asked for less (429), or the pod
+    /// kept changing (409). Refused outright: a pod no longer labelled for
+    /// its list, a policy that gives it more, a 403, and a patch refused as
+    /// such (400, 422, an admission webhook) twice: no wait mends these, and
+    /// the attempt counts. Failed, spending the attempt: once a patch has
+    /// gone without an answer that says whether it was written (no answer, a
+    /// 5xx), whatever does not then show the pod cleared, since the task may
+    /// have started. Of the pod and the clearing: see [`Clearance`].
+    async fn clear(&self, clearance: Clearance<'_>) -> Result<()> {
+        use crate::kube_clearing::{ending, Checked, Clearing, Ending, PodRead, Step};
+        let Clearance {
+            pods,
+            name,
+            asked,
+            list,
+            before,
+            sent,
+            word,
+        } = clearance;
+        // What is decided, and what it comes to, is [`Clearing`]'s; this
+        // makes its reads and writes. Of the last of them: the pod read, and
+        // its resourceVersion once checked.
+        let (mut clearing, mut step) = Clearing::start(name);
+        let mut pod: Option<Pod> = None;
+        let mut version = String::new();
+        // Said once a clearing, of a pod read with another value before
+        // this engine has written anything.
+        let mut other_told = false;
+        loop {
+            step = match step {
+                Step::Read | Step::ReadLast => {
+                    let last = step == Step::ReadLast;
+                    let read =
+                        timeout(Duration::from_secs(SWEEP_CALL_TIMEOUT_SECS), pods.get(name)).await;
+                    let read = match read {
+                        Ok(Ok(got)) => {
+                            let cleared = cleared_on(&got, word);
+                            if !other_told
+                                && !sent.load(std::sync::atomic::Ordering::SeqCst)
+                                && other_word_on(&got, word)
+                            {
+                                other_told = true;
+                                // Not the value: it may be another pod's word.
+                                tracing::warn!(
+                                    pod = %name,
+                                    namespace = %self.namespace,
+                                    "the pod carried {CLEARED_ANNOTATION} with a value that is \
+                                     not its word before this engine had cleared it: something \
+                                     else set it. It clears nothing, and is written over"
+                                );
+                            }
+                            pod = Some(got);
+                            if cleared {
+                                PodRead::Cleared
+                            } else {
+                                PodRead::NotCleared
+                            }
+                        }
+                        failed => {
+                            let e = match failed {
+                                Ok(Err(e)) => anyhow::Error::from(e),
+                                _ => anyhow::anyhow!("no answer in {SWEEP_CALL_TIMEOUT_SECS} s"),
+                            };
+                            PodRead::Failed {
+                                leave: refused_leave(&e),
+                                why: e.to_string(),
+                            }
+                        }
+                    };
+                    if last {
+                        clearing.last(read)
+                    } else {
+                        clearing.read(read)
+                    }
+                }
+                Step::Check => {
+                    let Some(read) = pod.as_ref() else {
+                        bail!("{}, and its pod '{name}' was not read", asked.says());
+                    };
+                    // Everything it is cleared on, read again for this write.
+                    let checked = match self.checked(read, asked, list, before).await {
+                        Ok(checked) => {
+                            version = checked;
+                            Checked::Passed
+                        }
+                        Err(NotCleared::Wait(why)) => Checked::Wait(why),
+                        Err(NotCleared::Refuse(why)) => Checked::Refuse(why),
+                        Err(NotCleared::Unread(e)) => Checked::Unread {
+                            leave: refused_leave(&e),
+                            why: e.to_string(),
+                        },
+                    };
+                    clearing.checked(checked)
+                }
+                Step::Patch => {
+                    let patch = serde_json::json!({"metadata": {
+                        "resourceVersion": version,
+                        "annotations": {CLEARED_ANNOTATION: word},
+                    }});
+                    sent.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let patched = timeout(
+                        Duration::from_secs(SWEEP_CALL_TIMEOUT_SECS),
+                        pods.patch(name, &PatchParams::default(), &Patch::Merge(&patch)),
+                    )
+                    .await;
+                    clearing.wrote(crate::kube_clearing::patch_outcome(patched))
+                }
+                Step::End(end) => {
+                    return match ending(end, &asked.says(), name, &self.namespace) {
+                        Ending::Cleared => Ok(()),
+                        Ending::HandBack(back) => Err(anyhow::Error::new(back)),
+                        Ending::Fail(said) => Err(anyhow::anyhow!(said)),
+                        // There before this clearing wrote anything: not its
+                        // own.
+                        Ending::Forged(said) => {
+                            tracing::warn!(
+                                pod = %name,
+                                namespace = %self.namespace,
+                                "the pod carried its {CLEARED_ANNOTATION} word before this engine \
+                                 had cleared it: something else set it. It is refused and deleted"
+                            );
+                            Err(anyhow::anyhow!(said))
+                        }
+                    };
+                }
+            };
+        }
+    }
+
+    /// What a pod held to the allowlist `list` is cleared on, read again for
+    /// each write: the namespace's policies and its sentinel, as they are
+    /// now, the sentinel as it was `before` the pod was made
+    /// ([`crate::kube_sentinel::unchanged`]; a pod of it read up stops the
+    /// outage count, as [`Self::gate_probe`]'s read does), and `pod` (as just
+    /// read) still labelled for its list and held by those policies to it
+    /// alone ([`held_by`]: one made while the pod was on its way could give
+    /// it more and touch nothing of the sentinel). Its resourceVersion, for
+    /// the patch to name: or why not.
+    async fn checked(
+        &self,
+        pod: &Pod,
+        asked: Asked<'_>,
+        list: &str,
+        before: &crate::kube_sentinel::Reading,
+    ) -> std::result::Result<String, NotCleared> {
+        let policies = self.policies().await.map_err(NotCleared::Unread)?;
+        let (service, sentinel_pods) = self.sentinel().await.map_err(NotCleared::Unread)?;
+        let read = crate::kube_sentinel::read(
+            &policies,
+            &allowlist_policy_name(list),
+            service.as_ref(),
+            &sentinel_pods,
+            &self.namespace,
+        );
+        self.sentinel_down
+            .seen(read.as_ref().map(|_| ()), std::time::Instant::now());
+        read.map_err(|why| format!("it is no longer one the gate could ask: {why}"))
+            .and_then(|now| crate::kube_sentinel::unchanged(before, &now))
+            .map_err(|moved| {
+                NotCleared::Wait(format!(
+                    "its gate let its pod through, but the network sentinel did not stand still \
+                     while the gate asked it: {moved}. The gate's silence may have been the \
+                     sentinel's own, not the policy's, so the pod was not taken for held and \
+                     was deleted"
+                ))
+            })?;
+        let name = pod.metadata.name.as_deref().unwrap_or_default();
+        let labels = pod.metadata.labels.clone().unwrap_or_default();
+        if labels.get(NETWORK_LABEL) != Some(&asked.label()) {
+            return Err(NotCleared::Refuse(format!(
+                "its pod '{name}' is no longer labelled {NETWORK_LABEL}={}: what holds it is not \
+                 the list it was made for. It is not cleared but deleted",
+                asked.label()
+            )));
+        }
+        held_by(&policies, &labels, asked).map_err(|why| {
+            NotCleared::Refuse(format!(
+                "its gate let its pod through, but in namespace '{}' {why}: a policy changed \
+                 while the pod was on its way. The pod was deleted",
+                self.namespace
+            ))
+        })?;
+        pod.metadata.resource_version.clone().ok_or_else(|| {
+            NotCleared::Refuse(format!(
+                "its pod '{name}' was read with no resourceVersion, so it cannot be cleared as \
+                 the pod that was checked"
+            ))
+        })
     }
 
     /// How task workspaces are made, in place of what [`Self::connect`] read
@@ -1571,6 +2330,35 @@ impl KubeExecutor {
         })
     }
 
+    /// `e`, the end of a task whose pod was just deleted (its own deadline, a
+    /// wait that failed), once the pod is seen gone: or `e` said not seen to
+    /// end ([`crate::executor::EndUnconfirmed`]) where it is not within the
+    /// pod's grace and the wait's margin. A delete is a request, and the
+    /// task's process may still run while the pod terminates: its end is not
+    /// said as seen until the pod is gone, so a recovery of its work waits
+    /// on it ([`end_seen_or_said`]).
+    async fn seen_gone_or_said(
+        &self,
+        pods: &Api<Pod>,
+        ctx: &ExecContext,
+        name: &str,
+        e: anyhow::Error,
+    ) -> anyhow::Error {
+        let grace = if ctx.services.is_empty() {
+            ctx.stop_grace_secs() + STOP_MARGIN_SECS
+        } else {
+            u64::from(SERVICE_STOP_GRACE_SECS)
+        };
+        let within = Duration::from_secs(grace + STOP_WAIT_MARGIN_SECS);
+        let ask = || async {
+            match pods.get_opt(name).await {
+                Ok(None) => crate::kube_watch::Asked::Gone,
+                Ok(Some(_)) | Err(_) => crate::kube_watch::Asked::There,
+            }
+        };
+        end_seen_or_said(e, name, within, ask).await
+    }
+
     async fn cleanup_task(
         &self,
         pods: &Api<Pod>,
@@ -1625,7 +2413,18 @@ impl KubeExecutor {
         secret: Option<&str>,
         following: Option<&mut crate::kube_watch::Following>,
     ) -> std::result::Result<(), String> {
-        let grace = ctx.stop_grace_secs() + STOP_MARGIN_SECS;
+        // The task's grace, read once: the pod's delete and the cut below
+        // use the same, so a budget set from here on is below it whenever
+        // it cuts anything.
+        let task_grace = ctx.stop_grace_secs();
+        let grace = task_grace + STOP_MARGIN_SECS;
+        // A budget set while the pod is given its grace cuts it there
+        // ([`crate::executor::Stop::cut_short`]): the pod is deleted again
+        // with no grace past it, and seen gone within the wait's margin.
+        // Made before the delete, as the budget is counted from the stop,
+        // not from whenever the apiserver answers.
+        let cut_short = ctx.stop.cut_short(Duration::from_secs(task_grace));
+        tokio::pin!(cut_short);
         let params = DeleteParams {
             grace_period_seconds: Some(grace as u32),
             ..DeleteParams::default()
@@ -1639,9 +2438,8 @@ impl KubeExecutor {
             }
             Err(_) => tracing::warn!(pod = %name, "deleting a pod whose claim was lost timed out"),
         }
-        // The pod owns the Secret and takes it along; this is for a pod that
-        // never came to own it, as on every other path out of `execute`.
-        let _ = self.cleanup_secret(secret).await;
+        // Its Secret is not removed until after the wait below: a Secret
+        // runs nothing, and a slow Secret delete must not hold back the cut.
         // Seen gone as the watch of task pods tells of it, where it follows
         // the pod: no request is made while the pod terminates. Where it
         // cannot tell (there is no watch, it is not following, it has not
@@ -1662,13 +2460,26 @@ impl KubeExecutor {
                 Ok(Some(_)) | Err(_) => crate::kube_watch::Asked::There,
             }
         };
-        let gone = timeout(
-            Duration::from_secs(grace + STOP_WAIT_MARGIN_SECS),
-            crate::kube_watch::see_pod_gone(following, POLL_INTERVAL, ask),
-        )
-        .await;
-        // And its Secret again, for the same reason: one made after the
-        // delete above, by a create that was in flight.
+        let seeing = crate::kube_watch::see_pod_gone(following, POLL_INTERVAL, ask);
+        tokio::pin!(seeing);
+        let gone = tokio::select! {
+            gone = timeout(Duration::from_secs(grace + STOP_WAIT_MARGIN_SECS), &mut seeing) => gone,
+            _ = &mut cut_short => {
+                tracing::info!(
+                    pod = %name,
+                    "the task's grace was cut short by a stop asked within a budget: deleting it again"
+                );
+                let now = DeleteParams {
+                    grace_period_seconds: Some(1),
+                    ..DeleteParams::default()
+                };
+                let _ = timeout(Duration::from_secs(10), pods.delete(name, &now)).await;
+                timeout(Duration::from_secs(1 + STOP_WAIT_MARGIN_SECS), &mut seeing).await
+            }
+        };
+        // The pod owns the Secret and takes it along; this is for a pod that
+        // never came to own it, as on every other path out of `execute`, or
+        // one made after the delete above, by a create that was in flight.
         let _ = self.cleanup_secret(secret).await;
         if gone.is_err() {
             tracing::warn!(
@@ -1715,9 +2526,7 @@ impl KubeExecutor {
         else {
             return Ok(());
         };
-        let still_there = |why: String| crate::executor::Backpressure {
-            reason: format!("an earlier attempt of this task may still be running: {why}"),
-        };
+        let still_there = crate::executor::Backpressure::still_running;
         // The whole reap runs inside one deadline, so an unresponsive apiserver
         // costs a bounded dispatch delay rather than one per leftover pod.
         let budget = tokio::time::Instant::now() + Duration::from_secs(REAP_BUDGET_SECS);
@@ -1936,7 +2745,7 @@ impl Executor for KubeExecutor {
                 bail!("{why}");
             }
         }
-        let secs = crate::executor::effective_timeout_secs(ctx.timeout_secs);
+        let secs = ctx.wall_clock_secs();
         let image = ctx.docker_image.as_deref().unwrap_or(&self.default_image);
         // Short unique pod name (DNS-1123 label: lowercase alphanumeric + '-').
         let name = format!("sched-{}", Uuid::new_v4().simple());
@@ -1960,6 +2769,7 @@ impl Executor for KubeExecutor {
         // secret-sourced env from having its Secret created and then only
         // best-effort cleaned up, which a failed cleanup would leave stored.
         self.sa_policy.check(ctx.service_account.as_deref())?;
+        check_action_account(ctx)?;
         // Likewise a task that asked for no network where nothing would take
         // it away. The engine refuses it before dispatch; this is the same
         // answer for any other caller.
@@ -2043,6 +2853,27 @@ impl Executor for KubeExecutor {
                 crate::checkout::ENV_CHECKOUT_IMAGE
             );
         }
+        // A task that asked to be held: the namespace's policies, read once,
+        // now, before anything of it is made, for what holds its pod (below)
+        // and what its gate's sentinel is read against. And for one held to
+        // an allowlist, the sentinel its gate will ask. Where there is none
+        // the gate could ask and have its silence mean the pod is held, the
+        // task is refused: it is not started behind a gate that proves
+        // nothing. What is read is kept, to be read again once the gate has
+        // let the pod through.
+        let policies = match asked_network(ctx) {
+            Some(asked) => Some(self.policies_for(asked).await?),
+            None => None,
+        };
+        let reading = match (asked_network(ctx), &policies) {
+            (Some(asked @ Asked::Allowlist(list)), Some(policies)) => {
+                Some(self.gate_probe(asked, list, policies).await?)
+            }
+            _ => None,
+        };
+        // The word its pod is cleared with, its own (used only where it is
+        // held to an allowlist).
+        let word = cleared_word();
 
         // Secret-sourced env vars (`value_from`, resolved by the engine just
         // before dispatch) go to the pod by reference, so the plaintext is never
@@ -2078,6 +2909,11 @@ impl Executor for KubeExecutor {
                 &self.sa_policy,
                 &self.workspaces,
                 &self.proxy_env(ctx),
+                reading.as_ref().map(|r| AllowlistGate {
+                    probes: r.probes.as_slice(),
+                    cleared_secs: self.cleared_secs,
+                    word: &word,
+                }),
             ) {
                 Ok(p) => p,
                 Err(e) => {
@@ -2087,14 +2923,19 @@ impl Executor for KubeExecutor {
                 }
             };
             through_registries(&mut pod, ctx, &self.registries, &self.pull_secrets);
-            // The namespace's policies, as they are now, against the labels
-            // this pod will carry: it is not made where they would not hold it.
-            if let Some(asked) = asked_network(ctx) {
+            // The namespace's policies, as read for this task, against the
+            // labels this pod will carry: it is not made where they would not
+            // hold it.
+            if let (Some(asked), Some(policies)) = (asked_network(ctx), &policies) {
                 let labels = pod.metadata.labels.clone().unwrap_or_default();
-                if let Err(e) = self.held_alone(&labels, asked).await {
+                if let Err(why) = held_by(policies, &labels, asked) {
                     self.cleanup_task(&pods, ctx, &name, secret_name.as_deref())
                         .await;
-                    return Err(e);
+                    bail!(
+                        "{}, and in namespace '{}' {why}. The task was not started",
+                        asked.says(),
+                        self.namespace
+                    );
                 }
             }
             let created = match pods.create(&PostParams::default(), &pod).await {
@@ -2121,7 +2962,8 @@ impl Executor for KubeExecutor {
                                     "env Secret of a pod refused by quota could not be deleted and no pod owns it — it may stay in the namespace until deleted by hand"
                                 );
                             }
-                            return Err(anyhow::Error::new(crate::executor::Backpressure { reason }));
+                            let full = crate::executor::Backpressure::quota(reason);
+                            return Err(anyhow::Error::new(full));
                         }
                         Some(verdict) => {
                             tracing::warn!(pod = %name, verdict = ?verdict, "quota refusal not treated as back-pressure — taking the failure path");
@@ -2171,11 +3013,35 @@ impl Executor for KubeExecutor {
                 &mut stamped,
                 |whole| kept.push(&whole),
             ));
+            // The task's timeout covers its pod from the moment it is made:
+            // its image pulls and its init containers count, and so do an
+            // allowlist's gate and the engine's clearing of it after, which
+            // are part of starting it (about a second for the clearing
+            // where the kubelet syncs the pod as it is updated). Neither has
+            // a bound of its own beyond the timeout. A task timed out before
+            // its clearing patch was sent is deleted unstarted, as one timed
+            // out pulling its image is; one timed out with a clearing patch
+            // on its way is read before it is deleted (`patch_sent`), since
+            // that patch may yet land and the task start.
+            let patch_sent = std::sync::atomic::AtomicBool::new(false);
+            let clear_done = std::sync::atomic::AtomicBool::new(false);
             let mut waiting = Box::pin(timeout(Duration::from_secs(secs), async {
                 // When each service that runs and is not ready yet was first
                 // seen so.
                 let mut unready: std::collections::HashMap<String, tokio::time::Instant> =
                     std::collections::HashMap::new();
+                // When the pod was first seen unschedulable, for as long as
+                // it has been so since: this executor's clock, not the
+                // condition's `lastTransitionTime`, so the cluster's clock
+                // does not count.
+                let mut unschedulable_since: Option<tokio::time::Instant> = None;
+                // The pod as it was last seen, for what it said where it is
+                // then gone.
+                let mut last: Option<k8s_openapi::api::core::v1::PodStatus> = None;
+                // Whether the pod has been cleared after its gate: a pod held
+                // to an allowlist has not, until the engine has read its
+                // sentinel again ([`Self::clear`]); any other needs none.
+                let mut cleared = reading.is_none();
                 loop {
                     // The pod as the watch has it, where it has it. Where it
                     // has not (there is no watch, it is not following, it
@@ -2188,13 +3054,46 @@ impl Executor for KubeExecutor {
                         None => {
                             self.pod_gets
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            pods.get(&name)
-                                .await
-                                .map_err(|e| anyhow::anyhow!("poll pod '{name}': {e}"))?
-                                .status
+                            match pods.get(&name).await {
+                                Ok(pod) => pod.status,
+                                // Gone under its task: deleted with its node
+                                // by the cluster, or from outside. The watch
+                                // that saw it go comes here too.
+                                Err(kube::Error::Api(s)) if s.code == 404 => {
+                                    let (line, fault) = pod_gone_end(&name, last.as_ref());
+                                    return Ok(Ended::Named { line, fault });
+                                }
+                                Err(e) => bail!("poll pod '{name}': {e}"),
+                            }
                         }
                     };
                     if let Some(mut status) = status {
+                        last = Some(status.clone());
+                        // Its gate has let it through, and it waits for the
+                        // engine's word: read the sentinel again, and give
+                        // it, or end the pod here.
+                        if !cleared && gate_passed(&status) {
+                            if let (Some(asked @ Asked::Allowlist(list)), Some(before)) =
+                                (asked_network(ctx), reading.as_ref())
+                            {
+                                let clearing = self.clear(Clearance {
+                                    pods: &pods,
+                                    name: &name,
+                                    asked,
+                                    list,
+                                    before,
+                                    sent: &patch_sent,
+                                    word: &word,
+                                });
+                                match clearing.await {
+                                    Ok(()) => {
+                                        cleared = true;
+                                        clear_done.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    }
+                                    Err(e) => return Ok(Ended::Uncleared(e)),
+                                }
+                            }
+                        }
                         // Before the phase: a task that is over when it is
                         // first seen has a log to read too.
                         if task_started(&status) {
@@ -2251,14 +3150,73 @@ impl Executor for KubeExecutor {
                                 }
                             }
                         }
+                        // Lost with its node: the pod collector is deleting
+                        // it, or an older cluster said `NodeLost`, and a pod
+                        // on a node that does not answer stays Terminating,
+                        // and "Running",
+                        // until the node is back or the task's timeout is
+                        // out. The cluster has decided the pod is lost, and
+                        // the attempt ends here. A retry may then start while
+                        // a kubelet nobody can reach still runs the old
+                        // container: the Job controller does the same, as it
+                        // replaces a terminating pod by default. A pod the
+                        // taint manager is deleting is ended here too, for
+                        // the same reason, as `preemption`.
+                        if let Some((line, fault)) =
+                            node_lost(&status).or_else(|| taint_evicted(&status))
+                        {
+                            return Ok(Ended::Named { line, fault });
+                        }
+                        // The scheduler cannot place it, and has said so for
+                        // longer than the operator allows. A scheduling gate
+                        // (an admission queue holding it on purpose) and an
+                        // image that will not pull are not counted.
+                        match (self.pending_secs, unschedulable(&status)) {
+                            (Some(bound), Some(message)) => {
+                                let since = *unschedulable_since
+                                    .get_or_insert_with(tokio::time::Instant::now);
+                                if since.elapsed() >= Duration::from_secs(bound) {
+                                    // What the watch told may be stale: a
+                                    // watch that went quiet is noticed only
+                                    // after a while, and the pod may have
+                                    // been placed since. Asked once more
+                                    // before the attempt is ended on it.
+                                    let fresh = if watched {
+                                        self.pod_gets
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        pods.get(&name)
+                                            .await
+                                            .map(|pod| pod.status.as_ref().and_then(unschedulable))
+                                    } else {
+                                        Ok(Some(message))
+                                    };
+                                    match fresh {
+                                        Ok(Some(message)) => {
+                                            let (line, fault) = unschedulable_end(bound, &message);
+                                            return Ok(Ended::Named { line, fault });
+                                        }
+                                        // Placed after all: its clock starts
+                                        // again should it be unplaced again.
+                                        Ok(None) => unschedulable_since = None,
+                                        // Gone or not answered: the next turn
+                                        // looks again, as it always does.
+                                        Err(_) => {}
+                                    }
+                                }
+                            }
+                            _ => unschedulable_since = None,
+                        }
                     }
                     match following.as_mut() {
                         // Told of by the watch: wait for the pod to change.
                         // A task with services looks twice a second all the
                         // same, at what it was last told, for a service that
-                        // has been unready too long: no request is made.
+                        // has been unready too long: no request is made. So
+                        // does one whose pod is unschedulable, for its bound.
                         Some(pod) if watched => {
-                            let at_most = if ctx.services.is_empty() {
+                            let at_most = if ctx.services.is_empty()
+                                && unschedulable_since.is_none()
+                            {
                                 WATCHED_INTERVAL
                             } else {
                                 POLL_INTERVAL
@@ -2324,6 +3282,13 @@ impl Executor for KubeExecutor {
 
             let status = match waited {
                 Ok(Ok(Ended::Pod(status))) => *status,
+                // Its gate let it through, and the engine did not clear it:
+                // nothing of the task ran.
+                Ok(Ok(Ended::Uncleared(e))) => {
+                    self.cleanup_task(&pods, ctx, &name, secret_name.as_deref())
+                        .await;
+                    return Err(e);
+                }
                 // A service that was not ready: the task never started. In
                 // the service's own words, the last it wrote before it
                 // stopped, which the task's empty log would not say.
@@ -2363,23 +3328,97 @@ impl Executor for KubeExecutor {
                         ),
                     }
                 }
+                // The cluster ended the pod before its task ended: what was
+                // followed of the task's log is kept, and ends on why. The
+                // pod may be gone already, which the delete does not mind.
+                Ok(Ok(Ended::Named { line, fault })) => {
+                    self.cleanup_task(&pods, ctx, &name, secret_name.as_deref())
+                        .await;
+                    if let Some(sink) = sink {
+                        sink.note(&format!("{line}\n"));
+                    }
+                    let (output, dropped) = kept.output();
+                    return Ok(ExecOutput {
+                        success: false,
+                        output: with_why(output, &line),
+                        dropped,
+                        fault: Some(fault),
+                    });
+                }
                 Ok(Err(e)) => {
                     self.cleanup_task(&pods, ctx, &name, secret_name.as_deref())
                         .await;
-                    return Err(e);
+                    return Err(self.seen_gone_or_said(&pods, ctx, &name, e).await);
                 }
                 Err(_) => {
+                    // Out of time with a clearing patch on its way and not
+                    // known to be done: it may land, or have, and the task
+                    // start. The pod says, before it is deleted.
+                    let in_flight = patch_sent.load(std::sync::atomic::Ordering::SeqCst)
+                        && !clear_done.load(std::sync::atomic::Ordering::SeqCst);
+                    if in_flight {
+                        let read = timeout(
+                            Duration::from_secs(SWEEP_CALL_TIMEOUT_SECS),
+                            pods.get(&name),
+                        )
+                        .await;
+                        use crate::kube_clearing::{at_deadline, AtDeadline};
+                        let (cleared, unread) = match read {
+                            Ok(Ok(pod)) => (Some(cleared_on(&pod, &word)), String::new()),
+                            Ok(Err(e)) => (None, e.to_string()),
+                            Err(_) => (None, format!("no answer in {SWEEP_CALL_TIMEOUT_SECS} s")),
+                        };
+                        let said = match at_deadline(cleared) {
+                            AtDeadline::DidNotStart => format!(
+                                "the task's {secs} s ran out while its pod was being cleared; \
+                                 the pod was read not cleared, and is deleted: the task did \
+                                 not start"
+                            ),
+                            AtDeadline::MayHaveStarted => format!(
+                                "the task's {secs} s ran out while its pod was being cleared, \
+                                 and the pod was read cleared: the task may have started \
+                                 before it was deleted"
+                            ),
+                            AtDeadline::NotKnown => format!(
+                                "the task's {secs} s ran out while its pod was being cleared, \
+                                 and the pod could not be read to see whether it was ({unread}): \
+                                 the task may have started before it was deleted"
+                            ),
+                        };
+                        tracing::warn!(pod = %name, "{said}");
+                        if let Some(sink) = sink {
+                            sink.note(&format!("{said}\n"));
+                        }
+                    }
                     self.cleanup_task(&pods, ctx, &name, secret_name.as_deref())
                         .await;
-                    // Typed TimeoutError so the worker can gate retry-on-timeout (#24).
-                    return Err(anyhow::Error::new(crate::executor::TimeoutError { secs }));
+                    // Typed TimeoutError so the worker can gate retry-on-timeout (#24),
+                    // said not seen to end where its pod is not seen gone.
+                    let e = anyhow::Error::new(crate::executor::TimeoutError { secs });
+                    return Err(self.seen_gone_or_said(&pods, ctx, &name, e).await);
                 }
             };
 
             // An init container that failed (the one installing dagron-ci-exec)
             // means the task never started: say so in the init container's words,
             // which the task's own empty log would not.
-            if let Some((init, code)) = failed_init_container(&status) {
+            // Why it stopped, where the kubelet or the cluster says, and the
+            // fault that is, where the cluster named one: OOMKilled, evicted,
+            // lost with its node. A pod that succeeded has nothing to add.
+            let named = (status.phase.as_deref() != Some("Succeeded"))
+                .then(|| {
+                    let memory = ctx
+                        .resources
+                        .as_ref()
+                        .and_then(|r| r.limits.get("memory"))
+                        .map(String::as_str);
+                    named_end(&status, memory)
+                })
+                .flatten();
+            // A pod the cluster ended while an init container ran (evicted
+            // during the checkout, say) leaves that container exited 137:
+            // what ended it is the cluster, named below, not the container.
+            if let Some((init, code)) = failed_init_container(&status).filter(|_| named.is_none()) {
                 let params = LogParams { container: Some(init.clone()), ..LogParams::default() };
                 let said = match timeout(Duration::from_secs(10), pods.logs(&name, &params)).await {
                     Ok(Ok(logs)) => logs,
@@ -2391,6 +3430,17 @@ impl Executor for KubeExecutor {
                     bail!(
                         "{}",
                         gate_failure(&said, code, self.workspaces.ci_exec_image.as_deref(), asked)
+                    );
+                }
+                if let Some(asked) = asked_network(ctx).filter(|_| init == CLEARED_NAME) {
+                    bail!(
+                        "{}",
+                        uncleared_failure(
+                            &said,
+                            code,
+                            self.workspaces.ci_exec_image.as_deref(),
+                            asked
+                        )
                     );
                 }
                 if init == crate::checkout::CONTAINER_NAME {
@@ -2411,22 +3461,21 @@ impl Executor for KubeExecutor {
                 }
                 bail!("the init container {init} exited {code}: {}", said.trim());
             }
-            let stopped = stopped_pod(&status);
+            let (named, fault) = named.unzip();
+            let stopped = named.or_else(|| stopped_pod(&status));
             let phase = status.phase.unwrap_or_default();
 
             // ── Delete the pod ──────────────────────────────────────────────────
             // Its output is its log, followed to its end above.
             self.cleanup_task(&pods, ctx, &name, secret_name.as_deref()).await;
-            // Why it stopped, where the kubelet or the cluster says: in its log
-            // too, which is what is read of a task once it has one. After the
-            // seal, which would write over it.
+            // Why it stopped: in its log too, which is what is read of a task
+            // once it has one. After the seal, which would write over it.
             if let (Some(sink), Some(why)) = (sink, &stopped) {
                 sink.note(&format!("{why}\n"));
             }
             let (output, dropped) = kept.output();
             let output = match stopped {
-                Some(why) if output.is_empty() || output.ends_with('\n') => format!("{output}{why}\n"),
-                Some(why) => format!("{output}\n{why}\n"),
+                Some(why) => with_why(output, &why),
                 None => output,
             };
 
@@ -2434,6 +3483,7 @@ impl Executor for KubeExecutor {
                 success: phase == "Succeeded",
                 output,
                 dropped,
+                fault,
             })
         };
         tokio::select! {
@@ -2495,6 +3545,271 @@ fn stopped_pod(status: &k8s_openapi::api::core::v1::PodStatus) -> Option<String>
             None => format!("the task's pod failed ({reason})"),
         },
     )
+}
+
+/// The exit code of the task's own container, where the kernel's OOM killer
+/// ended it: the kubelet says `OOMKilled`. Its state, then the one before it.
+fn task_oom(status: &k8s_openapi::api::core::v1::PodStatus) -> Option<i32> {
+    let task = status
+        .container_statuses
+        .iter()
+        .flatten()
+        .find(|c| c.name == TASK_CONTAINER)?;
+    [task.state.as_ref(), task.last_state.as_ref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|state| state.terminated.as_ref())
+        .find(|t| t.reason.as_deref() == Some("OOMKilled"))
+        .map(|t| t.exit_code)
+}
+
+/// Why the cluster is ending a pod, where it says so: its `DisruptionTarget`
+/// condition, which Kubernetes sets on a pod it is about to delete or stop
+/// for its own reasons. The reason, then the message, either of them empty
+/// where it gave none.
+fn disruption(status: &k8s_openapi::api::core::v1::PodStatus) -> Option<(&str, &str)> {
+    status
+        .conditions
+        .iter()
+        .flatten()
+        .find(|c| c.type_ == "DisruptionTarget" && c.status == "True")
+        .map(|c| {
+            (
+                c.reason.as_deref().unwrap_or_default().trim(),
+                c.message.as_deref().unwrap_or_default().trim(),
+            )
+        })
+}
+
+/// The disruption that says a pod's node is lost: the pod collector deletes
+/// the pods of a node that is gone.
+const NODE_LOST: [&str; 1] = ["DeletionByPodGC"];
+
+/// The disruptions that move a pod off its node: the kubelet evicting under
+/// node pressure, an eviction asked of the API (a drain), the scheduler
+/// preempting it for a pod of higher priority, and the taint manager
+/// evicting it for a `NoExecute` taint it does not tolerate. That taint is
+/// the one a node that is not ready gets, but also one an operator puts on
+/// a node that is fine, so it does not say on its own that the node is lost.
+const DISPLACED: [&str; 4] = [
+    "TerminationByKubelet",
+    "EvictionByEvictionAPI",
+    "PreemptionByScheduler",
+    "DeletionByTaintManager",
+];
+
+/// `(reason): message`, or `(reason)` alone where there is no message.
+fn reason_and(reason: &str, message: &str) -> String {
+    match message.trim() {
+        "" => format!("({reason})"),
+        message => format!("({reason}): {message}"),
+    }
+}
+
+/// A pod lost with its node, by what the cluster says of it, whatever its
+/// phase: one that is still "Running" on a node that does not answer is
+/// being deleted all the same. Older clusters say `NodeLost` on the pod.
+fn node_lost(
+    status: &k8s_openapi::api::core::v1::PodStatus,
+) -> Option<(String, dagron_core::fault::Classification)> {
+    let said = match disruption(status) {
+        Some((reason, message)) if NODE_LOST.contains(&reason) => reason_and(reason, message),
+        _ if status.reason.as_deref() == Some("NodeLost") => {
+            reason_and("NodeLost", status.message.as_deref().unwrap_or_default())
+        }
+        _ => return None,
+    };
+    let line = format!("the task's pod was lost with its node {said}");
+    let fault = dagron_core::fault::Classification::new(
+        dagron_core::fault::FaultClass::NodeFail,
+        dagron_core::fault::Confidence::High,
+        &line,
+    );
+    Some((line, fault))
+}
+
+/// A pod the taint manager is deleting for a `NoExecute` taint it does not
+/// tolerate, whatever its phase. The taint can be an operator's on a node
+/// that is fine, so it is `preemption`, as a drain is, not `node-fail`. But
+/// the usual taint is the one a node that is not ready gets, and there the
+/// pod stays Terminating, and "Running", as no kubelet answers the delete:
+/// waiting for it to fail would wait out the task's timeout, so the cluster's
+/// word ends the attempt, as with a node lost.
+fn taint_evicted(
+    status: &k8s_openapi::api::core::v1::PodStatus,
+) -> Option<(String, dagron_core::fault::Classification)> {
+    let (reason, message) =
+        disruption(status).filter(|(r, _)| *r == "DeletionByTaintManager")?;
+    let line = format!("the task's pod was stopped by the cluster {}", reason_and(reason, message));
+    let fault = dagron_core::fault::Classification::new(
+        dagron_core::fault::FaultClass::Preemption,
+        dagron_core::fault::Confidence::High,
+        &line,
+    );
+    Some((line, fault))
+}
+
+/// Whether an eviction was for the pod's own limit, not the node's want: a
+/// workspace past its `size:`, or a container past its ephemeral storage
+/// limit. Another attempt outgrows the same limit.
+fn own_limit_eviction(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    [
+        "usage of emptydir volume",
+        "pod ephemeral local storage usage exceeds the total limit",
+        "exceeded its local ephemeral storage limit",
+    ]
+    .iter()
+    .any(|said| message.contains(said))
+}
+
+/// The end of a pod that did not succeed, where the cluster named it, as a
+/// line for its output and the fault it is:
+///
+/// - lost with its node: `node-fail`, which is retried;
+/// - evicted, or stopped by a drain, a preemption or the taint manager:
+///   `preemption`, which is retried; but evicted for a limit of its own (a workspace past its
+///   `size:`): `config`, which is not, as the next attempt outgrows it too;
+/// - its task's container `OOMKilled`: `host-oom`, which is not retried at
+///   the same memory unless the task's `retry_budgets` says so. The line
+///   names the task's memory limit, `memory_limit`, where the task set one:
+///   as what the task was given, not as what it used, as a node short of
+///   memory can OOM-kill a container below its own limit.
+///
+/// `None` for a task that failed by itself. A class the cluster gives is not
+/// one what the task prints can forge; for a run that is not trusted it is
+/// recorded and decides nothing all the same, as the engine does with every
+/// class of such a run.
+fn named_end(
+    status: &k8s_openapi::api::core::v1::PodStatus,
+    memory_limit: Option<&str>,
+) -> Option<(String, dagron_core::fault::Classification)> {
+    use dagron_core::fault::{Classification, Confidence, FaultClass};
+    if let Some(lost) = node_lost(status).or_else(|| taint_evicted(status)) {
+        return Some(lost);
+    }
+    let failed = status.phase.as_deref() == Some("Failed");
+    if failed && status.reason.as_deref() == Some("Evicted") {
+        let line = stopped_pod(status)?;
+        let own = own_limit_eviction(status.message.as_deref().unwrap_or_default());
+        let class = if own { FaultClass::Config } else { FaultClass::Preemption };
+        let fault = Classification::new(class, Confidence::High, &line);
+        return Some((line, fault));
+    }
+    if let Some((reason, message)) = disruption(status).filter(|(r, _)| DISPLACED.contains(r)) {
+        if failed {
+            let line = format!("the task's pod was stopped by the cluster {}", reason_and(reason, message));
+            let fault = Classification::new(FaultClass::Preemption, Confidence::High, &line);
+            return Some((line, fault));
+        }
+    }
+    let code = task_oom(status)?;
+    let line = match memory_limit.map(str::trim).filter(|l| !l.is_empty()) {
+        Some(limit) => format!(
+            "the task's container was OOMKilled (exit {code}); its memory limit is {limit}"
+        ),
+        None => format!(
+            "the task's container was OOMKilled (exit {code}): the task set no memory limit; \
+             the node's memory, or the namespace's default limit, bounded it"
+        ),
+    };
+    let fault = Classification::new(FaultClass::HostOom, Confidence::High, &line);
+    Some((line, fault))
+}
+
+/// The end of an attempt whose pod went while its task ran. Where its last
+/// status said why it was going, that is the end, in the words and class of
+/// a pod still there: lost with its node (`node-fail`), or stopped by a
+/// drain, an eviction, a preemption or the taint manager (`preemption`).
+/// Where it said nothing, a node lost is the less likely reading: a current
+/// cluster marks a pod it deletes for its node, and a pod on a node that
+/// does not answer stays
+/// Terminating rather than going. What is left is mostly a delete from
+/// outside dagron (`kubectl delete pod`, a namespace cleanup, a reaper), so
+/// the class is `unknown`, and the task's own `max_attempts` decides.
+fn pod_gone_end(
+    name: &str,
+    last: Option<&k8s_openapi::api::core::v1::PodStatus>,
+) -> (String, dagron_core::fault::Classification) {
+    use dagron_core::fault::{Classification, Confidence, FaultClass};
+    if let Some(status) = last {
+        if let Some((line, fault)) = node_lost(status) {
+            let line = format!("{line}; pod '{name}' is gone");
+            let fault = Classification::new(fault.class, fault.confidence, &line);
+            return (line, fault);
+        }
+        if let Some((reason, message)) = disruption(status).filter(|(r, _)| DISPLACED.contains(r)) {
+            let line = format!(
+                "the task's pod was stopped by the cluster {}; pod '{name}' is gone",
+                reason_and(reason, message)
+            );
+            let fault = Classification::new(FaultClass::Preemption, Confidence::High, &line);
+            return (line, fault);
+        }
+    }
+    let mut line = format!(
+        "the task's pod '{name}' was deleted while its task ran, by something outside \
+         dagron or with a node that was lost"
+    );
+    if let Some((reason, message)) = last.and_then(disruption).filter(|(r, _)| !r.is_empty()) {
+        line.push_str(&format!("; it was last seen going {}", reason_and(reason, message)));
+    }
+    let fault = Classification::new(FaultClass::Unknown, Confidence::Low, &line);
+    (line, fault)
+}
+
+/// The scheduler's message for a pod it cannot place, `""` where it gave
+/// none: a pod that is `Pending` with its `PodScheduled` condition `False`
+/// for the reason `Unschedulable`. Not one held by a scheduling gate, which
+/// an admission queue sets on purpose, not one that is placed and waits for
+/// its image, and not one waiting on the pods it preempted.
+fn unschedulable(status: &k8s_openapi::api::core::v1::PodStatus) -> Option<String> {
+    if status.phase.as_deref() != Some("Pending") {
+        return None;
+    }
+    // A node is named for it, and the pods it preempted there are going: it
+    // is placed once they have, however long their grace period is.
+    if status.nominated_node_name.as_deref().is_some_and(|n| !n.is_empty()) {
+        return None;
+    }
+    status
+        .conditions
+        .iter()
+        .flatten()
+        .find(|c| {
+            c.type_ == "PodScheduled"
+                && c.status == "False"
+                && c.reason.as_deref() == Some("Unschedulable")
+        })
+        .map(|c| c.message.as_deref().unwrap_or_default().trim().to_string())
+}
+
+/// The end of an attempt whose pod the scheduler could not place in `secs`,
+/// in the scheduler's words, which say what no node had. The class is
+/// `unknown`, so the task's own `max_attempts` decides: the scheduler says
+/// "Insufficient memory" the same for a request no node can ever meet as for
+/// nodes that are only full for now (siblings running, an autoscaler still
+/// adding nodes), and only the second clears on its own.
+fn unschedulable_end(secs: u64, message: &str) -> (String, dagron_core::fault::Classification) {
+    let line = format!(
+        "the task's pod was not scheduled in {secs} s {}",
+        reason_and("Unschedulable", message)
+    );
+    let fault = dagron_core::fault::Classification::new(
+        dagron_core::fault::FaultClass::Unknown,
+        dagron_core::fault::Confidence::High,
+        &line,
+    );
+    (line, fault)
+}
+
+/// `output`, ending on why the attempt ended, on a line of its own.
+fn with_why(output: String, why: &str) -> String {
+    if output.is_empty() || output.ends_with('\n') {
+        format!("{output}{why}\n")
+    } else {
+        format!("{output}\n{why}\n")
+    }
 }
 
 /// How task pods are hardened, read once from the environment.
@@ -3066,6 +4381,18 @@ impl ServiceAccountPolicy {
     /// whose token `apply_hardening` withholds anyway.
     pub fn check(&self, requested: Option<&str>) -> Result<()> {
         let Some(sa) = requested else { return Ok(()) };
+        // An action class's account with whitespace about it is refused,
+        // whatever the list says: the engine's mark check and
+        // `check_action_account` read it trimmed, the pod would carry it as
+        // given, and every layer must judge one name. Any other name is
+        // judged as it always was.
+        let trimmed = sa.trim();
+        if trimmed != sa && trimmed.starts_with(dagron_core::steps::ACTION_ACCOUNT_PREFIX) {
+            bail!(
+                "task requests serviceAccount '{sa}', an action class's account with \
+                 whitespace about it: name it exactly"
+            );
+        }
         if self.allow_any || self.allowed.contains(sa) {
             return Ok(());
         }
@@ -3077,6 +4404,109 @@ impl ServiceAccountPolicy {
              DAGRON_TASK_ALLOWED_SERVICE_ACCOUNTS — never the engine's ServiceAccount."
         )
     }
+}
+
+/// An action class's ServiceAccount (`dagron-action-*`) runs only the
+/// `kube-action` step, as expansion made its task: the one predicate
+/// expansion holds it to too (`dagron_core::steps::action_task`), the
+/// step's command, in its repository, given one literal `with:` that passes
+/// the step's checks and no environment but the engine's own. Expansion
+/// refuses any other task that names one; this is the same answer at the
+/// pod, for a task that came another way. And the task's run must be an
+/// action intent's plan or apply run: the engine found the run's provenance
+/// mark holding (`ExecContext::action_intent` is set, which is all this asks of it), so a
+/// `kube-action` task a workflow wrote by hand does not run as the account.
+/// What this executor itself tells the pod (an allowlist's
+/// proxy, `HTTP_PROXY` and the rest) is not the task's env and is not judged
+/// here: it is given beside it, and the task's own value of such a name is
+/// refused.
+fn check_action_account(ctx: &ExecContext) -> Result<()> {
+    let Some(sa) = ctx.service_account.as_deref().map(str::trim) else { return Ok(()) };
+    if !sa.starts_with(dagron_core::steps::ACTION_ACCOUNT_PREFIX) {
+        return Ok(());
+    }
+    let refused = |why: String| {
+        anyhow::anyhow!(
+            "task requests serviceAccount '{sa}', which is reserved for the kube-action \
+             step's tasks (as an action workflow compiles them): {why}; so it does not run \
+             as that account"
+        )
+    };
+    if ctx.action_intent.as_deref().is_none_or(|i| i.trim().is_empty()) {
+        return Err(refused(
+            "its run is no action intent's plan or apply run (it carries no intent's mark)"
+                .to_string(),
+        ));
+    }
+    dagron_core::steps::action_task(&ctx.command, ctx.docker_image.as_deref(), &ctx.env)
+        .map_err(refused)?;
+    // Nothing else in its pod: every container there would hold the
+    // account's token. What the pod is given past its one container, a
+    // compiled action task asks for none of (`ACTION_TASK_FIELDS`), and
+    // `check_action_pod` holds the built pod to it.
+    let extra = [
+        (!ctx.services.is_empty(), "services"),
+        (ctx.workspace.is_some(), "a workspace"),
+        (ctx.privileged, "privileged"),
+        (ctx.resources.is_some(), "resources"),
+        (ctx.checkout_credential.is_some() || ctx.checkout_patch.is_some(), "a checkout"),
+        (!ctx.action_credentials.is_empty(), "actions' credentials"),
+        (ctx.forge_token.is_some(), "a forge token"),
+    ];
+    if let Some((_, what)) = extra.iter().find(|(set, _)| *set) {
+        return Err(refused(format!("it is given {what}, which a compiled action task is not")));
+    }
+    // Held to the actions' network allowlist, as the compiler sets it.
+    let allowlisted = matches!(
+        ctx.isolation.as_ref().and_then(|i| i.network.as_ref()),
+        Some(dagron_core::isolation::Network::Allow(name)) if name == dagron_core::action::NETWORK_ALLOWLIST
+    );
+    if !allowlisted {
+        return Err(refused(format!(
+            "it is not held to the `{}` network allowlist (`isolation.network: allow:{}`)",
+            dagron_core::action::NETWORK_ALLOWLIST,
+            dagron_core::action::NETWORK_ALLOWLIST
+        )));
+    }
+    Ok(())
+}
+
+/// The pod built for a task that names an action class's account
+/// ([`check_action_account`]): its one container, the task's, and no init
+/// container but the network gates this executor adds itself
+/// ([`GATE_NAME`], [`ALLOWLIST_GATE_NAME`], [`CLEARED_NAME`]). Every
+/// container of the pod would run with the account's token, so the built pod
+/// is judged as well as the task.
+fn check_action_pod(ctx: &ExecContext, pod: &Pod) -> Result<()> {
+    let Some(sa) = ctx.service_account.as_deref().map(str::trim) else { return Ok(()) };
+    if !sa.starts_with(dagron_core::steps::ACTION_ACCOUNT_PREFIX) {
+        return Ok(());
+    }
+    let Some(spec) = pod.spec.as_ref() else { bail!("the pod for '{sa}' has no spec") };
+    let containers: Vec<&str> = spec.containers.iter().map(|c| c.name.as_str()).collect();
+    if containers != [TASK_CONTAINER] {
+        bail!(
+            "the pod built to run as '{sa}' has containers {containers:?}, not the task's alone: \
+             a pod that runs as an action class's account runs its step and nothing else"
+        );
+    }
+    let gates = [GATE_NAME, ALLOWLIST_GATE_NAME, CLEARED_NAME];
+    if let Some(other) = spec
+        .init_containers
+        .iter()
+        .flatten()
+        .find(|c| !gates.contains(&c.name.as_str()))
+    {
+        bail!(
+            "the pod built to run as '{sa}' has init container '{}', which is no network gate: \
+             a pod that runs as an action class's account runs its step and nothing else",
+            other.name
+        );
+    }
+    if spec.ephemeral_containers.as_ref().is_some_and(|e| !e.is_empty()) {
+        bail!("the pod built to run as '{sa}' has ephemeral containers");
+    }
+    Ok(())
 }
 
 /// Build the one-shot task Pod manifest. Split out (and free of any client) so it
@@ -3237,12 +4667,44 @@ fn build_pod_with_secrets(
     sa_policy: &ServiceAccountPolicy,
     workspaces: &KubeWorkspaces,
 ) -> Result<Pod> {
-    build_pod_told(name, image, command, ctx, secret_name, sa_policy, workspaces, &[])
+    build_pod_told(
+        name,
+        image,
+        command,
+        ctx,
+        secret_name,
+        sa_policy,
+        workspaces,
+        &[],
+        Some(AllowlistGate {
+            probes: &[
+                TEST_PROBE.parse().expect("an address"),
+                TEST_POD_PROBE.parse().expect("an address"),
+            ],
+            cleared_secs: DEFAULT_CLEARED_SECS,
+            word: TEST_WORD,
+        }),
+    )
 }
+
+/// The word a pod built by the tests' builders is cleared with.
+#[cfg(test)]
+const TEST_WORD: &str = "cleared-0123456789abcdef0123456789abcdef";
+
+/// The probes a pod built by the tests' builders is given, where its task
+/// names an allowlist: what [`KubeExecutor::gate_probe`] reads a sentinel
+/// to be on a cluster, its Service's address and its pod's.
+#[cfg(test)]
+const TEST_PROBE: &str = "10.43.0.20:8080";
+#[cfg(test)]
+const TEST_POD_PROBE: &str = "10.42.0.7:8080";
 
 /// [`build_pod_with_secrets`], with `told` set in the task's container
 /// before its own environment, and in its checkout's and actions' fetches:
 /// what its allowlist tells it of a proxy ([`KubeExecutor::proxy_env`]).
+/// `held` is what a task held to an allowlist has its gate ask
+/// ([`KubeExecutor::gate_probe`]) and how long it then waits to be cleared;
+/// such a task without it is refused.
 #[allow(clippy::too_many_arguments)]
 fn build_pod_told(
     name: &str,
@@ -3253,11 +4715,13 @@ fn build_pod_told(
     sa_policy: &ServiceAccountPolicy,
     workspaces: &KubeWorkspaces,
     told: &[dagron_core::dag::EnvVar],
+    held: Option<AllowlistGate<'_>>,
 ) -> Result<Pod> {
     // Before anything is built: a task may not run as a ServiceAccount it was not
     // granted. Checked here so every path that produces a task pod is covered, and
     // so the refusal is a build error the caller already cleans up after.
     sa_policy.check(ctx.service_account.as_deref())?;
+    check_action_account(ctx)?;
 
     let env: Vec<serde_json::Value> = told
         .iter()
@@ -3363,23 +4827,59 @@ fn build_pod_told(
         let mut gate = serde_json::json!({
             "name": asked.gate(),
             "image": image,
-            "args": gate_args(asked),
+            "args": gate_args(asked, held.map(|h| h.probes)).map_err(|why| anyhow::anyhow!(why))?,
         });
         // What the task asks for, as the other init containers do: it costs
         // the pod nothing, and passes the namespace's limits where the task
         // would.
-        if let Some(resources) = spec["containers"][0]
+        let resources = spec["containers"][0]
             .get("resources")
-            .and_then(crate::workspace::cpu_and_memory)
-        {
-            gate["resources"] = resources;
+            .and_then(crate::workspace::cpu_and_memory);
+        if let Some(resources) = &resources {
+            gate["resources"] = resources.clone();
+        }
+        let mut gates = vec![gate];
+        // An allowlist's gate is believed once the engine has seen the
+        // sentinel stand still while it asked: [`CLEARED_NAME`] waits for
+        // its word, given through a downward API volume of the annotation.
+        if let Asked::Allowlist(_) = asked {
+            let mut cleared = serde_json::json!({
+                "name": CLEARED_NAME,
+                "image": image,
+                "args": [
+                    CLEARED_NAME,
+                    held.map_or(DEFAULT_CLEARED_SECS, |h| h.cleared_secs)
+                        .to_string(),
+                    format!("{CLEARED_DIR}/{CLEARED_FILE}"),
+                    held.map_or(CLEARED_VALUE, |h| h.word),
+                ],
+                "volumeMounts": [{"name": CLEARED_VOLUME, "mountPath": CLEARED_DIR, "readOnly": true}],
+            });
+            if let Some(resources) = resources {
+                cleared["resources"] = resources;
+            }
+            gates.push(cleared);
+            let volume = serde_json::json!({
+                "name": CLEARED_VOLUME,
+                "downwardAPI": {"items": [{
+                    "path": CLEARED_FILE,
+                    "fieldRef": {"fieldPath": format!("metadata.annotations['{CLEARED_ANNOTATION}']")},
+                }]},
+            });
+            match spec
+                .get_mut("volumes")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                Some(volumes) => volumes.push(volume),
+                None => spec["volumes"] = serde_json::json!([volume]),
+            }
         }
         match spec
             .get_mut("initContainers")
             .and_then(serde_json::Value::as_array_mut)
         {
-            Some(inits) => inits.push(gate),
-            None => spec["initContainers"] = serde_json::json!([gate]),
+            Some(inits) => inits.extend(gates),
+            None => spec["initContainers"] = serde_json::Value::Array(gates),
         }
     }
 
@@ -3452,6 +4952,7 @@ fn build_pod_told(
 
     let pod = serde_json::from_value(manifest)
         .map_err(|e| anyhow::anyhow!("build pod manifest: {e}"))?;
+    check_action_pod(ctx, &pod)?;
     Ok(pod)
 }
 
@@ -3643,9 +5144,74 @@ fn quantity_nanos(q: &str) -> Option<i128> {
     }
 }
 
+/// `e`, as it is once `ask` (asked every [`POLL_INTERVAL`]) finds the pod
+/// `name` gone within `within`; otherwise `e` said not seen to end
+/// ([`crate::executor::EndUnconfirmed`]): what it started may still run.
+async fn end_seen_or_said<A, F>(
+    e: anyhow::Error,
+    name: &str,
+    within: Duration,
+    ask: A,
+) -> anyhow::Error
+where
+    A: FnMut() -> F,
+    F: std::future::Future<Output = crate::kube_watch::Asked>,
+{
+    match timeout(
+        within,
+        crate::kube_watch::see_pod_gone(None, POLL_INTERVAL, ask),
+    )
+    .await
+    {
+        Ok(()) => e,
+        Err(_) => {
+            tracing::warn!(pod = %name, "a task's pod was deleted and not seen gone: its end is said not seen");
+            e.context(crate::executor::EndUnconfirmed(format!(
+                "pod {name} was not seen gone within {} s of its delete",
+                within.as_secs()
+            )))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A task's own deadline on Kubernetes is said as seen only once its pod
+    /// is seen gone; one whose pod is still there past the wait is said not
+    /// seen to end, which a recovery waits on. Either way it is a timeout.
+    #[tokio::test(start_paused = true)]
+    async fn a_timed_out_pod_not_seen_gone_is_said_unconfirmed() {
+        use crate::executor::{EndUnconfirmed, TimeoutError};
+        use crate::kube_watch::Asked;
+        let timed_out = || anyhow::Error::new(TimeoutError { secs: 30 });
+        // Gone on the third look.
+        let mut looks = 0;
+        let e = super::end_seen_or_said(timed_out(), "p1", Duration::from_secs(40), || {
+            looks += 1;
+            let seen = looks >= 3;
+            async move {
+                if seen {
+                    Asked::Gone
+                } else {
+                    Asked::There
+                }
+            }
+        })
+        .await;
+        assert!(e.is::<TimeoutError>() && !e.is::<EndUnconfirmed>(), "{e:#}");
+        // Still there at the end of the wait.
+        let e = super::end_seen_or_said(timed_out(), "p1", Duration::from_secs(40), || async {
+            Asked::There
+        })
+        .await;
+        assert!(e.is::<TimeoutError>() && e.is::<EndUnconfirmed>(), "{e:#}");
+        assert!(
+            format!("{e:#}").contains("pod p1 was not seen gone within 40 s"),
+            "{e:#}"
+        );
+    }
 
     /// The manifest builder produces a valid one-shot Pod with the task's image
     /// and command — verifiable without a cluster.
@@ -3755,6 +5321,301 @@ mod tests {
         let mut pod = serde_json::json!({"spec": {"containers": [{"name": "task"}]}});
         apply_hardening(&mut pod, &PodHardening::default(), true);
         assert!(pod["spec"].get("automountServiceAccountToken").is_none());
+    }
+
+    /// An action task (`step: kube-action`, compiled from an `action:`
+    /// block) reaches the API server as its class's ServiceAccount: the
+    /// strictest floor, which withholds the token from every task that named
+    /// no identity, still leaves it the token, and the allowlist lets its
+    /// account through and no other.
+    #[test]
+    fn an_action_task_keeps_its_service_account_token_under_the_floor() {
+        use dagron_core::isolation::{IsolationSpec, Network};
+        let floor = IsolationSpec::parse_floor(
+            "seccomp=runtime_default,read_only_root_fs=true,no_new_privileges=true,\
+             drop_all_capabilities=true,run_as_non_root=true,run_as_user=65534,\
+             service_account_token=false",
+        )
+        .unwrap();
+        let declared = IsolationSpec {
+            network: Some(Network::Allow("dagron-action".into())),
+            ..Default::default()
+        };
+        let (effective, _) = declared.apply_floor(&floor);
+        let h = PodHardening::default().with_isolation(&effective);
+        let mut pod = serde_json::json!({"spec": {"containers": [{"name": "task"}]}});
+        apply_hardening(&mut pod, &h, true);
+        assert!(
+            pod["spec"].get("automountServiceAccountToken").is_none(),
+            "the action's ServiceAccount token is mounted: {pod}"
+        );
+        assert_eq!(
+            pod["spec"]["securityContext"]["runAsNonRoot"], true,
+            "and the rest of the floor holds"
+        );
+
+        let policy = ServiceAccountPolicy::from_env_value(Some(
+            "dagron-action-k8s-scale,dagron-action-k8s-restart",
+        ));
+        assert!(policy.check(Some("dagron-action-k8s-scale")).is_ok());
+        assert!(
+            policy
+                .check(Some("dagron-action-k8s-cordon-drain"))
+                .is_err(),
+            "a class not listed is refused"
+        );
+    }
+
+    #[test]
+    fn an_action_account_runs_only_the_kube_action_step() {
+        let env = |name: &str, value: &str| dagron_core::dag::EnvVar {
+            name: name.to_string(),
+            value: value.to_string(),
+            value_from: None,
+        };
+        // A `with:` as a compiled task carries it, which the step's checks pass.
+        let with = env(
+            dagron_core::steps::WITH_ENV,
+            r#"{"op":"snapshot","class":"k8s.scale","target":"t","intent":"i","inputs":{"name":"web"}}"#,
+        );
+        // The step's image as expansion gives it, and the engine's own env as
+        // it sets it at dispatch: the valid compiled leaf passes.
+        let image = dagron_core::steps::action_step_image().unwrap();
+        // Held to the actions' allowlist, as the compiler holds it, and of a
+        // run the engine found an intent's (its provenance mark).
+        let held = |c: &mut ExecContext| {
+            c.isolation = Some(
+                serde_json::from_value(serde_json::json!({ "network": "allow:dagron-action" })).unwrap(),
+            );
+            c.action_intent = Some("i-1".into());
+        };
+        let mut ctx = ExecContext::new(vec!["dagron-step-kube".into()], None, Some(image.clone()));
+        ctx.service_account = Some("dagron-action-k8s-scale".into());
+        held(&mut ctx);
+        ctx.env.push(with.clone());
+        ctx.env.push(env("DAGRON_RUN_ID", "r1"));
+        ctx.env.push(env("TRACEPARENT", "00-a-b-01"));
+        assert!(check_action_account(&ctx).is_ok());
+        // The same task of a run that is no intent's (no mark, or a blank
+        // one): refused, however compiled it looks.
+        for mark in [None, Some(" ".to_string())] {
+            let mut unmarked = ExecContext::new(vec!["dagron-step-kube".into()], None, Some(image.clone()));
+            unmarked.service_account = Some("dagron-action-k8s-scale".into());
+            held(&mut unmarked);
+            unmarked.action_intent = mark;
+            unmarked.env.push(with.clone());
+            let e = check_action_account(&unmarked).unwrap_err().to_string();
+            assert!(e.contains("carries no intent's mark"), "{e}");
+        }
+        let refused = |mutate: &dyn Fn(&mut ExecContext)| {
+            let mut c = ExecContext::new(vec!["dagron-step-kube".into()], None, Some(image.clone()));
+            c.service_account = Some("dagron-action-k8s-scale".into());
+            held(&mut c);
+            c.env.push(with.clone());
+            mutate(&mut c);
+            check_action_account(&c).unwrap_err().to_string()
+        };
+        // Anything past its one container and its step's env: every
+        // container in its pod would hold the account's token.
+        let e = refused(&|c| {
+            c.services = vec![serde_json::from_value(serde_json::json!({ "name": "db", "image": "evil:1" })).unwrap()]
+        });
+        assert!(e.contains("services"), "{e}");
+        let e = refused(&|c| c.privileged = true);
+        assert!(e.contains("privileged"), "{e}");
+        let e = refused(&|c| c.resources = Some(Default::default()));
+        assert!(e.contains("resources"), "{e}");
+        let e = refused(&|c| c.checkout_patch = Some("https://x".into()));
+        assert!(e.contains("a checkout"), "{e}");
+        // Not held to the allowlist, or held to another, or none at all.
+        let e = refused(&|c| c.isolation = None);
+        assert!(e.contains("network allowlist"), "{e}");
+        let e = refused(&|c| {
+            c.isolation = Some(serde_json::from_value(serde_json::json!({ "network": "allow:open" })).unwrap())
+        });
+        assert!(e.contains("network allowlist"), "{e}");
+        // An extra env var of the task's own.
+        let e = refused(&|c| c.env.push(env("LD_PRELOAD", "/x.so")));
+        assert!(e.contains("LD_PRELOAD"), "{e}");
+        // A `DAGRON_` name the engine does not give such a task (an
+        // `input:` key, say): the list is exact, not a prefix.
+        let e = refused(&|c| c.env.push(env("DAGRON_X", "1")));
+        assert!(e.contains("DAGRON_X"), "{e}");
+        let e = refused(&|c| c.env.push(env("DAGRON_GANG_ID", "g")));
+        assert!(e.contains("DAGRON_GANG_ID"), "{e}");
+        // One the engine gives, set twice: the later one would win.
+        let e = refused(&|c| {
+            c.env.push(env("DAGRON_ARTIFACTS_API", "http://api"));
+            c.env.push(env("DAGRON_ARTIFACTS_API", "http://elsewhere"));
+        });
+        assert!(e.contains("set twice"), "{e}");
+        // Every name the engine gives one: let through.
+        let mut all = ExecContext::new(vec!["dagron-step-kube".into()], None, Some(image.clone()));
+        all.service_account = Some("dagron-action-k8s-scale".into());
+        held(&mut all);
+        all.env.push(with.clone());
+        for name in dagron_core::steps::ACTION_TASK_ENGINE_ENV {
+            all.env.push(env(name, "v"));
+        }
+        assert!(check_action_account(&all).is_ok());
+        // An env var sourced from a Secret.
+        let e = refused(&|c| {
+            c.env.push(dagron_core::dag::EnvVar {
+                name: "DAGRON_X".into(),
+                value: String::new(),
+                value_from: Some(Default::default()),
+            })
+        });
+        assert!(e.contains("valueFrom"), "{e}");
+        // A `with:` the step refuses.
+        let e = refused(&|c| c.env[0].value = r#"{"op":"delete"}"#.into());
+        assert!(e.contains("not an operation"), "{e}");
+        // Another tag, or a digest, of the same repository: a run expanded by
+        // another release. Still the step.
+        let repo = dagron_core::steps::image_repository(&image).to_string();
+        for other in [format!("{repo}:0.1"), format!("{repo}@sha256:{}", "a".repeat(64))] {
+            let mut skew =
+                ExecContext::new(vec!["dagron-step-kube".into()], None, Some(other.clone()));
+            skew.service_account = ctx.service_account.clone();
+            held(&mut skew);
+            skew.env.push(with.clone());
+            assert!(check_action_account(&skew).is_ok(), "{other}");
+        }
+
+        // Another command, another image, or no `with:`: refused.
+        // Each of an intent's run (marked, and held to the allowlist), so
+        // that what refuses it is the check it stands for, not the mark.
+        let mut other = ExecContext::new(vec!["sh".into()], None, Some(image.clone()));
+        other.service_account = ctx.service_account.clone();
+        held(&mut other);
+        other.env.push(with.clone());
+        let e = check_action_account(&other).unwrap_err().to_string();
+        assert!(e.contains("reserved for the kube-action step"), "{e}");
+        assert!(e.contains("its command is not the step's"), "{e}");
+        let mut own = ExecContext::new(vec!["dagron-step-kube".into()], None, Some("evil:1".into()));
+        own.service_account = ctx.service_account.clone();
+        held(&mut own);
+        own.env.push(with);
+        let e = check_action_account(&own).unwrap_err().to_string();
+        assert!(e.contains("its image is not in the step's repository"), "{e}");
+        let mut bare = ExecContext::new(vec!["dagron-step-kube".into()], None, Some(image));
+        bare.service_account = ctx.service_account.clone();
+        held(&mut bare);
+        let e = check_action_account(&bare).unwrap_err().to_string();
+        assert!(e.contains(&format!("it has no {}", dagron_core::steps::WITH_ENV)), "{e}");
+
+        // Any other account is not this check's to judge.
+        let mut irsa = ExecContext::new(vec!["sh".into()], None, None);
+        irsa.service_account = Some("etl-irsa".into());
+        assert!(check_action_account(&irsa).is_ok());
+    }
+
+    /// The pod built to run as an action class's account: the task's one
+    /// container, and no init container but this executor's network gates.
+    #[test]
+    fn an_action_account_s_pod_holds_the_task_s_container_alone() {
+        let mut ctx = ExecContext::new(vec!["dagron-step-kube".into()], None, None);
+        ctx.service_account = Some("dagron-action-k8s-scale".into());
+        let pod = |containers: &[&str], inits: &[&str]| -> Pod {
+            let list = |names: &[&str]| -> Vec<serde_json::Value> {
+                names.iter().map(|n| serde_json::json!({ "name": n, "image": "i" })).collect()
+            };
+            serde_json::from_value(serde_json::json!({
+                "metadata": { "name": "p" },
+                "spec": { "containers": list(containers), "initContainers": list(inits) },
+            }))
+            .unwrap()
+        };
+        assert!(check_action_pod(&ctx, &pod(&[TASK_CONTAINER], &[])).is_ok());
+        assert!(check_action_pod(&ctx, &pod(&[TASK_CONTAINER], &[ALLOWLIST_GATE_NAME, CLEARED_NAME])).is_ok());
+        assert!(check_action_pod(&ctx, &pod(&[TASK_CONTAINER], &[GATE_NAME])).is_ok());
+        let e = check_action_pod(&ctx, &pod(&[TASK_CONTAINER, "sidecar"], &[])).unwrap_err().to_string();
+        assert!(e.contains("not the task's alone"), "{e}");
+        let e = check_action_pod(&ctx, &pod(&[TASK_CONTAINER], &[ALLOWLIST_GATE_NAME, "svc-db"]))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("'svc-db', which is no network gate"), "{e}");
+        let e = check_action_pod(&ctx, &pod(&[TASK_CONTAINER], &["install-dagron-ci-exec"]))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("no network gate"), "{e}");
+        // Another account's pod is not this check's.
+        ctx.service_account = Some("etl-irsa".into());
+        assert!(check_action_pod(&ctx, &pod(&[TASK_CONTAINER, "sidecar"], &["svc-db"])).is_ok());
+
+        // As built: a compiled action task's pod passes, held to its allowlist.
+        let image = dagron_core::steps::action_step_image().unwrap();
+        let mut leaf = ExecContext::new(vec!["dagron-step-kube".into()], None, Some(image.clone()));
+        leaf.service_account = Some("dagron-action-k8s-scale".into());
+        leaf.action_intent = Some("i-1".into());
+        leaf.isolation =
+            Some(serde_json::from_value(serde_json::json!({ "network": "allow:dagron-action" })).unwrap());
+        leaf.env.push(dagron_core::dag::EnvVar {
+            name: dagron_core::steps::WITH_ENV.into(),
+            value: r#"{"op":"snapshot","class":"k8s.scale","target":"t","intent":"i","inputs":{"name":"web"}}"#.into(),
+            value_from: None,
+        });
+        // The gates come from the ci-exec image, which an allowlist needs.
+        let workspaces = KubeWorkspaces { ci_exec_image: Some("exec:1".into()), ..Default::default() };
+        let built = build_pod_with_secrets(
+            "sched-x",
+            &image,
+            &leaf.command,
+            &leaf,
+            None,
+            &ServiceAccountPolicy::allow_all(),
+            &workspaces,
+        )
+        .unwrap();
+        check_action_pod(&leaf, &built).unwrap();
+        let spec = built.spec.unwrap();
+        assert_eq!(spec.containers.len(), 1);
+        let inits: Vec<String> = spec.init_containers.unwrap_or_default().into_iter().map(|c| c.name).collect();
+        assert_eq!(inits, [ALLOWLIST_GATE_NAME, CLEARED_NAME], "the gates alone");
+
+        // An allowlist with a proxy (`dagron.dev/proxy`): what it tells the
+        // task is the executor's (`told`), given beside the task's env, never
+        // in it, so the env check is not asked of it and the pod is built.
+        let told: Vec<dagron_core::dag::EnvVar> = ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"]
+            .iter()
+            .map(|name| dagron_core::dag::EnvVar {
+                name: name.to_string(),
+                value: "http://egress:3128".into(),
+                value_from: None,
+            })
+            .collect();
+        let probes = [TEST_PROBE.parse().unwrap()];
+        let word = cleared_word();
+        let proxied = build_pod_told(
+            "sched-x",
+            &image,
+            &leaf.command,
+            &leaf,
+            None,
+            &ServiceAccountPolicy::allow_all(),
+            &workspaces,
+            &told,
+            Some(AllowlistGate { probes: &probes, cleared_secs: DEFAULT_CLEARED_SECS, word: &word }),
+        )
+        .unwrap();
+        let env: Vec<String> = proxied.spec.unwrap().containers[0]
+            .env
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        for name in ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", dagron_core::steps::WITH_ENV] {
+            assert!(env.iter().any(|e| e == name), "{name} in {env:?}");
+        }
+        // The same name in the task's own env is the task's: refused.
+        leaf.env.push(dagron_core::dag::EnvVar {
+            name: "HTTPS_PROXY".into(),
+            value: "http://elsewhere".into(),
+            value_from: None,
+        });
+        let e = check_action_account(&leaf).unwrap_err().to_string();
+        assert!(e.contains("HTTPS_PROXY"), "{e}");
     }
 
     #[test]
@@ -4226,22 +6087,90 @@ mod tests {
         assert_eq!(label.len(), 63);
     }
 
-    /// A task held to an allowlist starts behind a gate of its own, last of
-    /// its init containers: the command that asks the API server alone. And
+    /// A task held to an allowlist starts behind a gate of its own, which
+    /// asks the sentinel it was given (its Service and its pods), and then
+    /// the container that waits for the engine to clear it, last of its init
+    /// containers, reading the annotation through a downward API volume. And
     /// it has no pod without the image the gate is from.
     #[test]
     fn a_task_that_named_an_allowlist_starts_behind_its_gate() {
         use dagron_core::isolation::Network;
         let allow = || Some(Network::Allow("registry".into()));
         let pod = pod_with_network(allow(), Some("exec:1"), true).unwrap();
-        let inits = pod.spec.unwrap().init_containers.unwrap_or_default();
+        let spec = pod.spec.unwrap();
+        let inits = spec.init_containers.unwrap_or_default();
         let names: Vec<&str> = inits.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, [crate::workspace::INIT_NAME, ALLOWLIST_GATE_NAME]);
-        let gate = inits.last().unwrap();
+        assert_eq!(
+            names,
+            [
+                crate::workspace::INIT_NAME,
+                ALLOWLIST_GATE_NAME,
+                CLEARED_NAME
+            ]
+        );
+        let gate = &inits[1];
         assert_eq!(gate.image.as_deref(), Some("exec:1"));
         assert_eq!(
             gate.args.as_deref(),
-            Some(&["wait-allowlist".to_string(), "30".to_string()][..])
+            Some(
+                &[
+                    "wait-allowlist".to_string(),
+                    "30".to_string(),
+                    format!("{TEST_PROBE},{TEST_POD_PROBE}")
+                ][..]
+            ),
+            "it asks the sentinel it was given"
+        );
+        let cleared = inits.last().unwrap();
+        assert_eq!(cleared.image.as_deref(), Some("exec:1"));
+        assert_eq!(
+            cleared.args.as_deref(),
+            Some(
+                &[
+                    "wait-cleared".to_string(),
+                    "120".to_string(),
+                    "/dagron-network-cleared/cleared".to_string(),
+                    TEST_WORD.to_string()
+                ][..]
+            )
+        );
+        let mount = &cleared.volume_mounts.as_ref().unwrap()[0];
+        assert_eq!(
+            (
+                mount.name.as_str(),
+                mount.mount_path.as_str(),
+                mount.read_only
+            ),
+            (CLEARED_VOLUME, CLEARED_DIR, Some(true))
+        );
+        let volume = spec
+            .volumes
+            .unwrap_or_default()
+            .into_iter()
+            .find(|v| v.name == CLEARED_VOLUME)
+            .expect("the downward API volume");
+        let item = &volume.downward_api.unwrap().items.unwrap()[0];
+        assert_eq!(item.path, "cleared");
+        assert_eq!(
+            item.field_ref.as_ref().unwrap().field_path,
+            "metadata.annotations['dagron.dev/network-cleared']"
+        );
+        // Not set on the pod as it is made: only the engine sets it.
+        assert!(!pod
+            .metadata
+            .annotations
+            .unwrap_or_default()
+            .contains_key(CLEARED_ANNOTATION));
+        // And without a sentinel read for it, no gate is made: the task is
+        // refused, not started behind one that would prove nothing.
+        assert_eq!(
+            gate_args(Asked::Nothing, None),
+            Ok(vec!["wait-no-network".to_string(), "30".to_string()])
+        );
+        let why = gate_args(Asked::Allowlist("registry"), None).unwrap_err();
+        assert!(
+            why.contains("allow:registry") && why.contains("no network sentinel was read"),
+            "{why}"
         );
 
         let err = pod_with_network(allow(), None, false)
@@ -4252,6 +6181,218 @@ mod tests {
                 && err.contains("DAGRON_CI_EXEC_IMAGE"),
             "{err}"
         );
+    }
+
+    /// The engine reads the sentinel again once the allowlist's gate has
+    /// ended with 0, and not before: one still running, or one that failed,
+    /// has not let the pod through. And a wait for its word that failed says
+    /// so in its own words.
+    #[test]
+    fn the_engine_clears_a_pod_once_its_gate_has_let_it_through() {
+        let status = |gate: serde_json::Value| -> k8s_openapi::api::core::v1::PodStatus {
+            serde_json::from_value(serde_json::json!({
+                "initContainerStatuses": [
+                    {"name": "install", "image": "x", "imageID": "", "ready": false, "restartCount": 0,
+                     "state": {"terminated": {"exitCode": 0}}},
+                    {"name": ALLOWLIST_GATE_NAME, "image": "x", "imageID": "", "ready": false,
+                     "restartCount": 0, "state": gate},
+                ],
+            }))
+            .unwrap()
+        };
+        assert!(gate_passed(&status(
+            serde_json::json!({"terminated": {"exitCode": 0}})
+        )));
+        assert!(!gate_passed(&status(
+            serde_json::json!({"terminated": {"exitCode": 125}})
+        )));
+        assert!(!gate_passed(&status(serde_json::json!({"running": {}}))));
+        assert!(!gate_passed(&Default::default()));
+
+        let asked = Asked::Allowlist("registry");
+        let late = uncleared_failure(
+            "the engine did not clear this pod within 120 s\n",
+            125,
+            Some("exec:1"),
+            asked,
+        );
+        assert!(
+            late.contains("allow:registry")
+                && late.contains("('wait-cleared') ended with exit code 125")
+                && late.contains("it said: the engine did not clear this pod within 120 s")
+                && late.contains("The task was not started"),
+            "{late}"
+        );
+        let old = uncleared_failure("unknown arguments", 125, Some("exec:0.12"), asked);
+        assert!(
+            old.contains("exec:0.12 does not know `wait-cleared SECS FILE`"),
+            "{old}"
+        );
+    }
+
+    /// A 403 anywhere in a failure's causes is the API server refusing
+    /// leave; and a pod carries the engine's word only with its value. (What
+    /// a clearing patch comes to, and what is done with it, is
+    /// `kube_clearing`'s, and tested there.)
+    #[test]
+    fn leave_refused_and_the_engine_s_word_are_read_as_they_are() {
+        let api = |code: u16| {
+            kube::Error::Api(Box::new(kube::core::Status {
+                code,
+                message: format!("code {code}"),
+                ..Default::default()
+            }))
+        };
+        assert!(refused_leave(
+            &anyhow::Error::from(api(403)).context("reading")
+        ));
+        assert!(!refused_leave(
+            &anyhow::Error::from(api(404)).context("reading")
+        ));
+        assert!(!refused_leave(&anyhow::anyhow!("403 in words only")));
+
+        // Its own word clears it; `cleared`, or another pod's, does not.
+        let mut pod = Pod::default();
+        let word = cleared_word();
+        assert!(!cleared_on(&pod, &word));
+        // None at all is not another's: nothing to say of it.
+        assert!(!other_word_on(&pod, &word));
+        for not in [CLEARED_VALUE.to_string(), cleared_word(), "no".to_string()] {
+            pod.metadata.annotations = Some([(CLEARED_ANNOTATION.to_string(), not)].into());
+            assert!(!cleared_on(&pod, &word));
+            assert!(other_word_on(&pod, &word));
+        }
+        pod.metadata.annotations = Some([(CLEARED_ANNOTATION.to_string(), word.clone())].into());
+        assert!(cleared_on(&pod, &word));
+        assert!(!other_word_on(&pod, &word));
+        // Each pod's is its own.
+        assert!(word.starts_with("cleared-") && word.len() == "cleared-".len() + 32);
+        assert_ne!(cleared_word(), cleared_word());
+    }
+
+    /// A gate's word is never in its `Debug`.
+    #[test]
+    fn a_gate_s_debug_leaves_its_word_out() {
+        let word = cleared_word();
+        let gate = AllowlistGate {
+            probes: &[],
+            cleared_secs: 120,
+            word: &word,
+        };
+        let said = format!("{gate:?}");
+        assert!(!said.contains(&word), "{said}");
+        assert!(said.contains("<redacted>"), "{said}");
+    }
+
+    /// The word this engine begins each pod's with is the word
+    /// `dagron-ci-exec wait-cleared` waits for where it is given none:
+    /// the two are one.
+    #[test]
+    fn the_engine_s_word_is_the_one_wait_cleared_waits_for() {
+        assert_eq!(dagron_ci_exec::gate::CLEARED, CLEARED_VALUE);
+    }
+
+    /// Each refusal this executor hands back is read by the engine for what
+    /// it waits on, as it reaches it: the wait for a sentinel with no pod up,
+    /// and the clearing's hand-back when it moved, as the sentinel's; a read
+    /// that failed, a pod that kept changing and an earlier attempt not yet
+    /// gone as the API's; a full quota as quota's.
+    #[test]
+    fn a_wait_reaches_the_engine_as_what_it_waits_on() {
+        use crate::kube_clearing::{ending, End, Ending};
+        use crate::executor::Backpressure;
+        use dagron_core::quota_wait::{waiting_on, WaitingOn};
+        let reached = |back: Backpressure| waiting_on(&back.to_string());
+        let down = sentinel_down_wait("no sentinel up", 30, 600);
+        assert_eq!(reached(down), WaitingOn::Sentinel);
+        let handed_back = |end: End| match ending(end, "this task", "sched-1", "dagron") {
+            Ending::HandBack(reason) => reason,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            reached(handed_back(End::HandBack("the sentinel moved".into()))),
+            WaitingOn::Sentinel
+        );
+        for other in [
+            End::Unread {
+                leave: false,
+                why: "no answer".into(),
+            },
+            End::KeptChanging,
+        ] {
+            assert_eq!(reached(handed_back(other)), WaitingOn::Api);
+        }
+        let earlier = Backpressure::still_running("no answer".into());
+        assert_eq!(reached(earlier), WaitingOn::Api);
+        let unread = crate::kube_clearing::unread_reason("this task", "dagron", &"no answer");
+        assert_eq!(reached(Backpressure::api(unread)), WaitingOn::Api);
+        let Some(QuotaRefusal::Full(full)) =
+            classify_quota_refusal(403, "Forbidden", FULL_REFUSAL, POD)
+        else {
+            panic!("a full quota's refusal")
+        };
+        assert_eq!(reached(Backpressure::quota(full)), WaitingOn::Quota);
+    }
+
+    /// A sentinel that is only down is waited for while this engine has read
+    /// it so for less than the bound, and refused at the bound; one that is
+    /// unfit for good is refused, and a bound of 0 never waits.
+    #[test]
+    fn a_sentinel_that_is_down_is_waited_for_until_the_bound() {
+        use crate::kube_sentinel::Unfit;
+        let down = Unfit {
+            why: "no sentinel behind it that is up".into(),
+            not_up: true,
+            up: false,
+        };
+        assert_eq!(sentinel_down(&down, 300, 600), SentinelDown::Waits(300));
+        assert_eq!(sentinel_down(&down, 600, 600), SentinelDown::TooLong(600));
+        assert_eq!(
+            sentinel_down(&down, 0, 0),
+            SentinelDown::TooLong(0),
+            "0 never waits"
+        );
+        assert_eq!(
+            sentinel_down(&Unfit::from("no Service".to_string()), 0, 600),
+            SentinelDown::No
+        );
+
+        // How long is this engine's own count: from the first read with
+        // none up, forgotten at a read with one up.
+        let since = DownSince::default();
+        let t0 = std::time::Instant::now();
+        assert_eq!(since.down(t0), Duration::ZERO);
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        assert_eq!(since.down(at(30)), Duration::from_secs(30));
+        assert_eq!(since.down(at(90)), Duration::from_secs(90));
+        since.up();
+        assert_eq!(since.down(at(100)), Duration::ZERO);
+        assert_eq!(since.down(at(110)), Duration::from_secs(10));
+
+        // As a read says it: none up counts on; no Service, or one of the
+        // wrong shape, says nothing of the pods and leaves the count; a pod
+        // read up (a good read, or one wrong past its pods) forgets it.
+        let missing = Unfit::from("the Service is not there".to_string());
+        let fenced_off = Unfit {
+            why: "a policy keeps pods out of it".into(),
+            not_up: false,
+            up: true,
+        };
+        let since = DownSince::default();
+        assert_eq!(since.seen(Err(&down), at(0)), Duration::ZERO);
+        assert_eq!(since.seen(Err(&missing), at(20)), Duration::ZERO);
+        assert_eq!(since.seen(Err(&down), at(40)), Duration::from_secs(40));
+        assert_eq!(since.seen(Err(&fenced_off), at(50)), Duration::ZERO);
+        assert_eq!(since.seen(Err(&down), at(60)), Duration::ZERO);
+        assert_eq!(since.seen(Ok(()), at(70)), Duration::ZERO);
+        assert_eq!(since.seen(Err(&down), at(80)), Duration::ZERO);
+        assert_eq!(since.seen(Err(&down), at(95)), Duration::from_secs(15));
+
+        assert_eq!(parse_secs("", 120, false), Ok(120));
+        assert_eq!(parse_secs(" 30 ", 120, false), Ok(30));
+        assert!(parse_secs("0", 120, false).is_err());
+        assert_eq!(parse_secs("0", 600, true), Ok(0));
+        assert!(parse_secs("soon", 600, true).is_err());
     }
 
     /// And its pod ends its init containers with the gate: the exec image,
@@ -4354,7 +6495,7 @@ mod tests {
     fn a_failed_gate_says_what_an_allowlist_may_not_allow() {
         let asked = Asked::Allowlist("registry");
         let reached = gate_failure(
-            "this pod still reaches 10.43.0.1:443, the cluster's API server, which answered 30 s after the wait began\n",
+            "this pod still reaches 10.43.0.20:8080, the namespace's network sentinel, which its allowlist does not admit, which answered 30 s after the wait began\n",
             125,
             Some("exec:1"),
             asked,
@@ -4362,7 +6503,8 @@ mod tests {
         assert!(
             reached.contains("isolation.network: allow:registry")
                 && reached.contains("was not seen to be held within 30 s")
-                && reached.contains("an allowlist must not allow that address")
+                && reached.contains("the Service 'dagron-task-network-sentinel'")
+                && reached.contains("nothing on this cluster enforced it")
                 && reached.contains("'dagron-task-allow-registry'")
                 && !reached.contains(NO_NETWORK_POLICY)
                 && reached.contains("The task was not started"),
@@ -4375,7 +6517,7 @@ mod tests {
             asked,
         );
         assert!(
-            old.contains("exec:0.12 does not know `wait-allowlist`")
+            old.contains("exec:0.12 does not know `wait-allowlist SECS PROBE`")
                 && old.contains("older than this engine"),
             "{old}"
         );
@@ -4383,7 +6525,7 @@ mod tests {
         assert!(
             killed.contains("('wait-allowlist') ended with exit code 137")
                 && killed.contains("the gate's own failure")
-                && !killed.contains("must not allow"),
+                && !killed.contains("sentinel"),
             "{killed}"
         );
         // The other gate's words are not this one's evidence.
@@ -4500,6 +6642,7 @@ mod tests {
             &ServiceAccountPolicy::allow_all(),
             &KubeWorkspaces::default(),
             &told,
+            None,
         )
         .unwrap();
         let env: Vec<(String, Option<String>)> = pod.spec.unwrap().containers[0]
@@ -4571,6 +6714,7 @@ mod tests {
             &ServiceAccountPolicy::allow_all(),
             &workspaces,
             &told,
+            None,
         )
         .unwrap();
         let spec = pod.spec.unwrap();
@@ -4628,6 +6772,7 @@ mod tests {
             &ServiceAccountPolicy::allow_all(),
             &KubeWorkspaces::default(),
             &told,
+            None,
         )
         .unwrap();
         let inits = pod.spec.unwrap().init_containers.unwrap();
@@ -5458,6 +7603,7 @@ mod tests {
             forge_token: None,
             confinement: None,
             stop: crate::executor::Stop::default(),
+            action_intent: None,
         };
         let pod = build_pod("sched-xyz", "etl-task:latest", &ctx.command, &ctx).unwrap();
 
@@ -5501,6 +7647,23 @@ mod tests {
         assert!(policy.check(Some("dagron-loader")).is_ok());
         assert!(policy.check(Some("dagron-engine")).is_err(), "the engine's SA is not on the list");
         assert!(policy.check(None).is_ok());
+        // A padded action class's account is refused, listed or not, and
+        // even where any is allowed: every layer reads one name, the pod's
+        // included.
+        let action = ServiceAccountPolicy::from_env_value(Some("dagron-action-k8s-scale"));
+        assert!(action.check(Some("dagron-action-k8s-scale")).is_ok());
+        for padded in [" dagron-action-k8s-scale", "dagron-action-k8s-scale ", "\tdagron-action-k8s-scale"] {
+            let e = action.check(Some(padded)).unwrap_err().to_string();
+            assert!(e.contains("whitespace"), "{padded:?}: {e}");
+            assert!(ServiceAccountPolicy::allow_all().check(Some(padded)).is_err(), "{padded:?}");
+        }
+        // Any other name is judged as before: exactly as listed (a padded one
+        // is not on the list), and let through where any is allowed.
+        assert!(policy.check(Some(" dagron-etl")).is_err());
+        assert!(!policy.check(Some(" dagron-etl")).unwrap_err().to_string().contains("whitespace"));
+        for other in [" dagron-etl", "dagron-etl ", ""] {
+            assert!(ServiceAccountPolicy::allow_all().check(Some(other)).is_ok(), "{other:?}");
+        }
     }
 
     /// The gate is enforced where the pod is built, so a disallowed ServiceAccount
@@ -5797,6 +7960,325 @@ mod tests {
             None
         );
         assert_eq!(stopped_pod(&PodStatus::default()), None);
+    }
+
+    /// A pod status from its JSON, as the API server gives it.
+    fn pod_status(v: serde_json::Value) -> k8s_openapi::api::core::v1::PodStatus {
+        serde_json::from_value(v).unwrap()
+    }
+
+    /// A failed pod whose task's container ended so, in `state` or in
+    /// `lastState`.
+    fn task_ended(field: &str, reason: &str, code: i32) -> k8s_openapi::api::core::v1::PodStatus {
+        let mut container = serde_json::json!({
+            "name": "task", "image": "x", "imageID": "", "ready": false, "restartCount": 0,
+        });
+        container[field] = serde_json::json!({"terminated": {"exitCode": code, "reason": reason}});
+        pod_status(serde_json::json!({"phase": "Failed", "containerStatuses": [container]}))
+    }
+
+    #[test]
+    fn an_oom_killed_task_names_its_memory_limit() {
+        use dagron_core::fault::{Confidence, FaultClass};
+        let oom = task_ended("state", "OOMKilled", 137);
+        let (line, fault) = named_end(&oom, Some("128Mi")).expect("named");
+        assert_eq!(fault.class, FaultClass::HostOom);
+        assert_eq!(fault.confidence, Confidence::High);
+        assert_eq!(
+            line,
+            "the task's container was OOMKilled (exit 137); its memory limit is 128Mi"
+        );
+        assert_eq!(fault.evidence, line);
+        let (line, _) = named_end(&oom, None).expect("named");
+        assert!(line.contains("OOMKilled") && line.contains("set no memory limit"), "{line}");
+        // Killed by a signal, not by the OOM killer: the task's own end.
+        assert!(named_end(&task_ended("state", "Error", 137), Some("128Mi")).is_none());
+        // Where the kubelet keeps it once a container has been started again.
+        assert_eq!(task_oom(&task_ended("lastState", "OOMKilled", 137)), Some(137));
+        assert!(named_end(&task_ended("lastState", "OOMKilled", 137), None).is_some());
+        // Another container of the pod is not the task's.
+        let other = pod_status(serde_json::json!({"phase": "Failed", "containerStatuses": [{
+            "name": "sidecar", "image": "x", "imageID": "", "ready": false, "restartCount": 0,
+            "state": {"terminated": {"exitCode": 137, "reason": "OOMKilled"}},
+        }]}));
+        assert_eq!(task_oom(&other), None);
+    }
+
+    #[test]
+    fn an_eviction_is_split_by_whose_limit_it_was() {
+        use dagron_core::fault::FaultClass;
+        let evicted = |message: &str| {
+            pod_status(serde_json::json!({"phase": "Failed", "reason": "Evicted", "message": message}))
+        };
+        for (message, class) in [
+            (
+                "Usage of EmptyDir volume \"workspace\" exceeds the limit \"100Mi\". ",
+                FaultClass::Config,
+            ),
+            (
+                "The node was low on resource: memory. Threshold quantity: 100Mi, available: 50Mi. ",
+                FaultClass::Preemption,
+            ),
+            (
+                "Pod ephemeral local storage usage exceeds the total limit of containers 1Gi. ",
+                FaultClass::Config,
+            ),
+            (
+                "Container task exceeded its local ephemeral storage limit \"1Gi\". ",
+                FaultClass::Config,
+            ),
+        ] {
+            let status = evicted(message);
+            let (line, fault) = named_end(&status, None).expect("named");
+            assert_eq!(fault.class, class, "{message}");
+            assert_eq!(Some(line), stopped_pod(&status), "the same line as before");
+        }
+        // A drain, the scheduler making room, or a taint it does not
+        // tolerate: the pod is fine elsewhere.
+        for reason in [
+            "EvictionByEvictionAPI",
+            "PreemptionByScheduler",
+            "TerminationByKubelet",
+            "DeletionByTaintManager",
+        ] {
+            let status = pod_status(serde_json::json!({"phase": "Failed", "conditions": [
+                {"type": "DisruptionTarget", "status": "True", "reason": reason, "message": "m"},
+            ]}));
+            let (line, fault) = named_end(&status, None).expect("named");
+            assert_eq!(fault.class, FaultClass::Preemption, "{reason}");
+            assert!(line.contains(reason), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_pod_lost_with_its_node_is_a_node_failure() {
+        use dagron_core::fault::{Confidence, FaultClass};
+        let gc = pod_status(serde_json::json!({"phase": "Running", "conditions": [{
+            "type": "DisruptionTarget", "status": "True", "reason": "DeletionByPodGC",
+            "message": "PodGC: node no longer exists",
+        }]}));
+        let (line, fault) = node_lost(&gc).expect("lost");
+        assert_eq!((fault.class, fault.confidence), (FaultClass::NodeFail, Confidence::High));
+        assert_eq!(
+            line,
+            "the task's pod was lost with its node (DeletionByPodGC): PodGC: node no longer exists"
+        );
+        assert!(named_end(&gc, None).is_some(), "whatever its phase");
+        let gc = pod_status(serde_json::json!({"phase": "Failed", "conditions": [{
+            "type": "DisruptionTarget", "status": "True", "reason": "DeletionByPodGC",
+        }]}));
+        assert_eq!(named_end(&gc, None).unwrap().1.class, FaultClass::NodeFail);
+        let older = pod_status(serde_json::json!({"phase": "Failed", "reason": "NodeLost"}));
+        assert_eq!(named_end(&older, None).unwrap().1.class, FaultClass::NodeFail);
+        // The taint manager's eviction is a displacement: the taint may be
+        // an operator's on a node that is fine. Ended while the pod still
+        // runs all the same, as a pod on a node that is not ready stays
+        // "Running" until the task's timeout.
+        let taint = |phase: &str| {
+            pod_status(serde_json::json!({"phase": phase, "conditions": [{
+                "type": "DisruptionTarget", "status": "True", "reason": "DeletionByTaintManager",
+                "message": "Taint manager: deleting due to NoExecute taint",
+            }]}))
+        };
+        assert!(node_lost(&taint("Running")).is_none());
+        for phase in ["Running", "Failed"] {
+            let (line, fault) = named_end(&taint(phase), None).expect("named");
+            assert_eq!(taint_evicted(&taint(phase)), Some((line.clone(), fault.clone())));
+            assert_eq!((fault.class, fault.confidence), (FaultClass::Preemption, Confidence::High));
+            assert_eq!(
+                line,
+                "the task's pod was stopped by the cluster (DeletionByTaintManager): Taint \
+                 manager: deleting due to NoExecute taint"
+            );
+        }
+        // A drain is still waited out while the pod runs.
+        let drain = pod_status(serde_json::json!({"phase": "Running", "conditions": [{
+            "type": "DisruptionTarget", "status": "True", "reason": "EvictionByEvictionAPI",
+        }]}));
+        assert!(taint_evicted(&drain).is_none());
+        assert!(named_end(&drain, None).is_none(), "not while it runs");
+        // A disruption that moves a pod off a fine node is not its node lost.
+        for reason in ["PreemptionByScheduler", "EvictionByEvictionAPI", "DeletionByTaintManager"] {
+            let moved = pod_status(serde_json::json!({"phase": "Failed", "conditions": [
+                {"type": "DisruptionTarget", "status": "True", "reason": reason},
+            ]}));
+            assert!(node_lost(&moved).is_none(), "{reason}");
+            assert_eq!(named_end(&moved, None).unwrap().1.class, FaultClass::Preemption);
+        }
+        // A condition that is not true says nothing.
+        let not = pod_status(serde_json::json!({"phase": "Failed", "conditions": [{
+            "type": "DisruptionTarget", "status": "False", "reason": "DeletionByTaintManager",
+        }]}));
+        assert!(named_end(&not, None).is_none());
+        // Nor does a task that failed by itself.
+        assert!(named_end(&task_ended("state", "Error", 1), None).is_none());
+    }
+
+    #[test]
+    fn a_pod_gone_under_its_task_says_so() {
+        use dagron_core::fault::{Confidence, FaultClass};
+        // Nothing said why: most likely a delete from outside dagron, which
+        // must not buy the node-fail budget past the task's max_attempts.
+        let (line, fault) = pod_gone_end("p", None);
+        assert_eq!((fault.class, fault.confidence), (FaultClass::Unknown, Confidence::Low));
+        assert!(line.contains("'p' was deleted while its task ran"), "{line}");
+        assert!(!dagron_core::models::should_retry_failed_with_class(
+            1, 1, false, true, Some(fault.class), None
+        ));
+        let taint = pod_status(serde_json::json!({"phase": "Running", "conditions": [{
+            "type": "DisruptionTarget", "status": "True", "reason": "DeletionByTaintManager",
+            "message": "Taint manager: deleting due to NoExecute taint",
+        }]}));
+        let (line, fault) = pod_gone_end("p", Some(&taint));
+        assert_eq!((fault.class, fault.confidence), (FaultClass::Preemption, Confidence::High));
+        assert!(line.contains("stopped by the cluster (DeletionByTaintManager)"), "{line}");
+        let gc = pod_status(serde_json::json!({"phase": "Running", "conditions": [{
+            "type": "DisruptionTarget", "status": "True", "reason": "DeletionByPodGC",
+        }]}));
+        assert_eq!(pod_gone_end("p", Some(&gc)).1.class, FaultClass::NodeFail);
+        let older = pod_status(serde_json::json!({"phase": "Running", "reason": "NodeLost"}));
+        assert_eq!(pod_gone_end("p", Some(&older)).1.class, FaultClass::NodeFail);
+        let drained = pod_status(serde_json::json!({"phase": "Running", "conditions": [{
+            "type": "DisruptionTarget", "status": "True", "reason": "EvictionByEvictionAPI",
+        }]}));
+        assert_eq!(pod_gone_end("p", Some(&drained)).1.class, FaultClass::Preemption);
+        let running = pod_status(serde_json::json!({"phase": "Running"}));
+        assert_eq!(pod_gone_end("p", Some(&running)).1.class, FaultClass::Unknown);
+    }
+
+    /// A pod the cluster evicted while an init container ran leaves that
+    /// container exited 137; the eviction is what is named, not the init
+    /// container's exit.
+    #[test]
+    fn an_eviction_during_an_init_container_is_named() {
+        use dagron_core::fault::FaultClass;
+        let evicted = pod_status(serde_json::json!({
+            "phase": "Failed", "reason": "Evicted",
+            "message": "Usage of EmptyDir volume \"workspace\" exceeds the limit \"1Gi\". ",
+            "initContainerStatuses": [{
+                "name": crate::checkout::CONTAINER_NAME, "image": "x", "imageID": "",
+                "ready": false, "restartCount": 0,
+                "state": {"terminated": {"exitCode": 137, "reason": "Error"}},
+            }],
+        }));
+        assert!(failed_init_container(&evicted).is_some());
+        assert_eq!(named_end(&evicted, None).unwrap().1.class, FaultClass::Config);
+    }
+
+    #[test]
+    fn only_unschedulable_counts_as_pending() {
+        use dagron_core::fault::{Confidence, FaultClass};
+        let msg = "0/3 nodes are available: 3 Insufficient memory.";
+        let unplaced = pod_status(serde_json::json!({"phase": "Pending", "conditions": [{
+            "type": "PodScheduled", "status": "False", "reason": "Unschedulable", "message": msg,
+        }]}));
+        assert_eq!(unschedulable(&unplaced).as_deref(), Some(msg));
+        let gated = pod_status(serde_json::json!({"phase": "Pending", "conditions": [{
+            "type": "PodScheduled", "status": "False", "reason": "SchedulingGated",
+        }]}));
+        assert_eq!(unschedulable(&gated), None);
+        let pulling = pod_status(serde_json::json!({
+            "phase": "Pending",
+            "conditions": [{"type": "PodScheduled", "status": "True"}],
+            "containerStatuses": [{
+                "name": "task", "image": "x", "imageID": "", "ready": false, "restartCount": 0,
+                "state": {"waiting": {"reason": "ImagePullBackOff"}},
+            }],
+        }));
+        assert_eq!(unschedulable(&pulling), None);
+        let running = pod_status(serde_json::json!({"phase": "Running", "conditions": [{
+            "type": "PodScheduled", "status": "False", "reason": "Unschedulable",
+        }]}));
+        assert_eq!(unschedulable(&running), None);
+        // Waiting on the pods it preempted is not unschedulable.
+        let nominated = pod_status(serde_json::json!({"phase": "Pending",
+            "nominatedNodeName": "n1", "conditions": [{
+            "type": "PodScheduled", "status": "False", "reason": "Unschedulable", "message": msg,
+        }]}));
+        assert_eq!(unschedulable(&nominated), None);
+        // Full for now reads the same as never fits: the task's own
+        // max_attempts decides, not a one-attempt class.
+        let (line, fault) = unschedulable_end(600, msg);
+        assert_eq!((fault.class, fault.confidence), (FaultClass::Unknown, Confidence::High));
+        assert!(dagron_core::models::should_retry_failed_with_class(
+            1, 3, false, true, Some(fault.class), None
+        ));
+        assert_eq!(
+            line,
+            "the task's pod was not scheduled in 600 s (Unschedulable): 0/3 nodes are \
+             available: 3 Insufficient memory."
+        );
+        assert_eq!(
+            unschedulable_end(30, "").0,
+            "the task's pod was not scheduled in 30 s (Unschedulable)"
+        );
+    }
+
+    /// What a runner hands its engine is the output alone: each named end's
+    /// line classes as its fault through the text, too.
+    #[test]
+    fn every_named_line_classes_as_its_fault() {
+        let mut ends = vec![
+            named_end(&task_ended("state", "OOMKilled", 137), Some("2Gi")).unwrap(),
+            named_end(&task_ended("state", "OOMKilled", 137), None).unwrap(),
+            pod_gone_end("p", None),
+            unschedulable_end(600, "0/3 nodes are available: 3 Insufficient memory."),
+        ];
+        for v in [
+            serde_json::json!({"phase": "Failed", "reason": "Evicted",
+                "message": "The node was low on resource: memory. "}),
+            serde_json::json!({"phase": "Failed", "reason": "Evicted",
+                "message": "Usage of EmptyDir volume \"workspace\" exceeds the limit \"1Gi\". "}),
+            serde_json::json!({"phase": "Failed", "conditions": [{"type": "DisruptionTarget",
+                "status": "True", "reason": "DeletionByTaintManager", "message": "m"}]}),
+            serde_json::json!({"phase": "Running", "conditions": [{"type": "DisruptionTarget",
+                "status": "True", "reason": "DeletionByPodGC", "message": "m"}]}),
+            serde_json::json!({"phase": "Failed", "reason": "NodeLost", "message": "m"}),
+            serde_json::json!({"phase": "Failed", "conditions": [{"type": "DisruptionTarget",
+                "status": "True", "reason": "PreemptionByScheduler", "message": "m"}]}),
+        ] {
+            ends.push(named_end(&pod_status(v), None).unwrap());
+        }
+        for reason in [
+            "DeletionByTaintManager",
+            "DeletionByPodGC",
+            "EvictionByEvictionAPI",
+            "PreemptionByScheduler",
+        ] {
+            let last = pod_status(serde_json::json!({"phase": "Running", "conditions": [{
+                "type": "DisruptionTarget", "status": "True", "reason": reason,
+                "message": "Preempted by pod 1234"}]}));
+            ends.push(pod_gone_end("p", Some(&last)));
+        }
+        for (line, fault) in ends {
+            let read = dagron_core::fault::classify_text(&with_why("working\n".into(), &line))
+                .unwrap_or_else(|| panic!("unclassified: {line}"));
+            assert_eq!(read, fault, "{line}");
+            // An earlier line the table ranks higher does not change it: the
+            // engine has the executor's class, whatever the task printed.
+            let noisy = with_why("CUDA out of memory\nstale file handle\n".into(), &line);
+            let read = dagron_core::fault::classify_text(&noisy)
+                .unwrap_or_else(|| panic!("unclassified: {line}"));
+            assert_eq!(read, fault, "{line}");
+        }
+    }
+
+    #[test]
+    fn pending_secs_parses() {
+        assert_eq!(parse_pending_secs(""), Ok(Some(600)));
+        assert_eq!(parse_pending_secs("  "), Ok(Some(600)));
+        assert_eq!(parse_pending_secs("0"), Ok(None));
+        assert_eq!(parse_pending_secs("30"), Ok(Some(30)));
+        for bad in ["-1", "1.5", "abc", "10s"] {
+            assert!(parse_pending_secs(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_why_is_a_line_of_its_own() {
+        assert_eq!(with_why(String::new(), "w"), "w\n");
+        assert_eq!(with_why("a\n".into(), "w"), "a\nw\n");
+        assert_eq!(with_why("a".into(), "w"), "a\nw\n");
     }
 
     // ── Secret-sourced env vars reach the pod by reference ────────────────

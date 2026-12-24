@@ -7,13 +7,19 @@
 - **Runtime:** **not a service.** No ports. Its entrypoint takes `install DIR`, and it runs as an init container.
 - **Website:** dagron.dev · **Source / full docs:** github.com/lucheeseng827/dagron · Apache-2.0
 
+## Where it fits
+
+This image works inside a dagron-ci job: the engine or a runner starts it as an init container, and it runs that job's steps.
+
+![Where each dagron image runs. Browsers and scripts use dagron-api. An AI agent drives it through dagron-mcp. dagron-ci turns a Git forge's events into runs through dagron-api and reports statuses back; dagron-gitops syncs workflow files from Git into Postgres. dagron-api and dagron-engine share that Postgres. The engine runs each task as a subprocess, container or pod, and dagron-runner takes tasks for other machines by dialling dagron-api. Inside tasks, dagron-ci-exec runs a CI job's steps and the dagron-step images do one job each: sql, spark, mcp, http, fetch, csv and tf.](https://mancube.net/assets/dockerhub/dagron-images.svg)
+
 ## This is an init image, not a service
 
 You do not run this image yourself. Point the dagron engine at it, and every
 dagron-ci job starts with an init container from it:
 
 ```bash
-DAGRON_CI_EXEC_IMAGE=docker.io/mancube/dagron-ci-exec:0.12.0
+DAGRON_CI_EXEC_IMAGE=docker.io/mancube/dagron-ci-exec:0.13.0
 ```
 
 The init container runs `dagron-ci-exec install /dagron/bin` into a volume of
@@ -57,8 +63,8 @@ Beside it:
 | Tag | Meaning |
 |---|---|
 | `latest` | newest stable release |
-| `0.12.0` | pinned version (= current `latest`) |
-| `0.12` | floating minor: newest `0.12.x` |
+| `0.13.0` | pinned version (= current `latest`) |
+| `0.13` | floating minor: newest `0.13.x` |
 
 First published with 0.11.0. Use the same version as your engine and
 `mancube/dagron-ci`.
@@ -70,7 +76,7 @@ An image that carries the binary needs no init container for it. Put it at
 
 ```dockerfile
 FROM your-ci-image:1.2.3
-COPY --from=mancube/dagron-ci-exec:0.12 \
+COPY --from=mancube/dagron-ci-exec:0.13 \
      /usr/local/bin/dagron-ci-exec /dagron/bin/dagron-ci-exec
 ```
 

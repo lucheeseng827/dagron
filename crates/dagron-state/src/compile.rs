@@ -90,6 +90,85 @@ pub struct CompileOptions {
     /// are filterable in the console away from ordinary workflows.
     #[serde(default = "default_tags")]
     pub tags: Vec<String>,
+    /// Where the plan is shown, by a consumer that keeps plans (`freshet submit
+    /// --links` writes it from that consumer's reply; `dagron-state envelope
+    /// --links` puts it here). Each task then carries its model's place in the plan
+    /// as [`PLAN_URL_ENV`], and `explain` links the plan. A plan's, not a target's:
+    /// a manifest cannot set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub links: Option<PlanLinks>,
+}
+
+/// The variable each task carries its model's link back to the plan in, with
+/// [`CompileOptions::links`].
+pub const PLAN_URL_ENV: &str = "FRESHET_PLAN_URL";
+
+/// Where a plan is shown: the plan's own page, and one model's place in it, with
+/// `{model}` standing for the model's name. The shape `freshet submit --links`
+/// writes, `null` where the consumer named none.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct PlanLinks {
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub model_url: Option<String>,
+}
+
+impl PlanLinks {
+    /// Each is a link ([`is_link`]), and `model_url` has `{model}` in it.
+    pub fn check(&self) -> Result<(), String> {
+        for (key, value) in [("url", &self.url), ("model_url", &self.model_url)] {
+            if let Some(v) = value {
+                if !is_link(v) {
+                    return Err(format!("`{key}` is not an http(s) link: {v}"));
+                }
+            }
+        }
+        match &self.model_url {
+            Some(v) if !v.contains("{model}") => Err(format!("`model_url` has no `{{model}}` in it: {v}")),
+            _ => Ok(()),
+        }
+    }
+
+    /// `model`'s place in the plan: `model_url` with the name put in,
+    /// percent-encoded; else the plan's own page.
+    pub fn model(&self, model: &str) -> Option<String> {
+        match &self.model_url {
+            Some(template) => Some(template.replace("{model}", &percent_encode(model))),
+            None => self.url.clone(),
+        }
+    }
+}
+
+/// An absolute `http`/`https` URL with nothing in it that would end it early where
+/// it is shown: no whitespace or control character, and none of `<`, `>`, `"` or
+/// `` ` ``. The rule `freshet submit` reads a consumer's reply by, and freshet-plan's
+/// `PlanLinks` takes a link by.
+pub fn is_link(value: &str) -> bool {
+    let lower = value.get(..8).unwrap_or(value).to_ascii_lowercase();
+    let rest = if lower.starts_with("https://") {
+        &value[8..]
+    } else if lower.starts_with("http://") {
+        &value[7..]
+    } else {
+        return false;
+    };
+    !rest.is_empty()
+        && !value.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '`'))
+}
+
+/// Every byte but the unreserved ones (`A-Z a-z 0-9 - . _ ~`) as `%XX`: a model's
+/// name as one path or fragment segment, as Python's `quote(name, safe="")` has it.
+fn percent_encode(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for b in name.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 fn default_workflow_name() -> String {
@@ -111,6 +190,7 @@ impl Default for CompileOptions {
             env: BTreeMap::new(),
             secret_env: BTreeMap::new(),
             tags: default_tags(),
+            links: None,
         }
     }
 }
@@ -205,6 +285,10 @@ pub enum CompileError {
     /// A variable set both literally (`env`) and from a secret (`secret_env`): which
     /// one the task gets would be an accident of ordering, so neither is chosen.
     EnvConflict { name: String },
+    /// `options.links` holds something that is not a link.
+    BadLink(String),
+    /// `options.links` sets [`PLAN_URL_ENV`], and `env` or `secret_env` sets it too.
+    LinkEnvConflict,
 }
 
 impl std::fmt::Display for CompileError {
@@ -223,6 +307,11 @@ impl std::fmt::Display for CompileError {
             Self::EnvConflict { name } => write!(
                 f,
                 "`{name}` is in both options.env and options.secret_env: set it one way"
+            ),
+            Self::BadLink(why) => write!(f, "options.links: {why}"),
+            Self::LinkEnvConflict => write!(
+                f,
+                "`{PLAN_URL_ENV}` is set from options.links: leave it out of options.env and options.secret_env"
             ),
         }
     }
@@ -244,6 +333,12 @@ pub fn compile(env: &PlanEnvelope) -> Result<DagSpec, CompileError> {
     if env.options.command_template.is_empty() {
         return Err(CompileError::NoCommand);
     }
+    if let Some(links) = &env.options.links {
+        links.check().map_err(CompileError::BadLink)?;
+        if env.options.env.contains_key(PLAN_URL_ENV) || env.options.secret_env.contains_key(PLAN_URL_ENV) {
+            return Err(CompileError::LinkEnvConflict);
+        }
+    }
     if let Some(name) = env.options.secret_env.keys().find(|k| env.options.env.contains_key(*k)) {
         return Err(CompileError::EnvConflict { name: name.clone() });
     }
@@ -260,9 +355,7 @@ pub fn compile(env: &PlanEnvelope) -> Result<DagSpec, CompileError> {
     // acyclic. Built in one pass so later models can resolve earlier ones.
     let mut task_names: BTreeMap<&str, String> = BTreeMap::new();
     let mut position: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut taken: BTreeSet<String> = BTreeSet::new();
-    for (i, model) in env.plan.models.iter().enumerate() {
-        let name = unique_task_name(&model.name, &mut taken);
+    for (i, (model, name)) in env.plan.models.iter().zip(plan_task_names(&env.plan.models)).enumerate() {
         task_names.insert(model.name.as_str(), name);
         position.insert(model.name.as_str(), i);
     }
@@ -290,6 +383,7 @@ pub fn compile(env: &PlanEnvelope) -> Result<DagSpec, CompileError> {
             input: Some(task_input(model, env.provenance.as_ref())),
             max_attempts: env.options.max_attempts,
             timeout_secs: env.options.timeout_secs,
+            artifact_api: false,
             env: env
                 .options
                 .env
@@ -299,6 +393,12 @@ pub fn compile(env: &PlanEnvelope) -> Result<DagSpec, CompileError> {
                     name: k.clone(),
                     value: String::new(),
                     value_from: Some(SecretRef { secret: secret.clone() }),
+                }))
+                // Where this model is shown in the plan, for its command to print.
+                .chain(env.options.links.as_ref().and_then(|l| l.model(&model.name)).map(|url| EnvVar {
+                    name: PLAN_URL_ENV.to_string(),
+                    value: url,
+                    value_from: None,
                 }))
                 .collect(),
         });
@@ -484,6 +584,14 @@ fn task_input(model: &PlanModel, provenance: Option<&Provenance>) -> serde_json:
         obj.insert("provenance".into(), serde_json::to_value(p).expect("provenance serializes"));
     }
     serde_json::Value::Object(obj)
+}
+
+/// The task each of a plan's models compiles to, in plan order: what
+/// [`compile`] names them, and so what a rebuild run's tasks are called.
+/// [`crate::costs`] reads a run back through it.
+pub fn plan_task_names(models: &[PlanModel]) -> Vec<String> {
+    let mut taken: BTreeSet<String> = BTreeSet::new();
+    models.iter().map(|m| unique_task_name(&m.name, &mut taken)).collect()
 }
 
 /// Sanitize a model name into a dagron task name, keeping it unique within the run.

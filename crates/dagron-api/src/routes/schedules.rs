@@ -167,6 +167,49 @@ fn validate_catchup_policy(
     Ok(())
 }
 
+/// An action workflow (`action:`) runs only for an intent, as its compiled
+/// plan and apply runs: a schedule of it would have every fire refused. So
+/// one is not made (`400`), and a backfill of one makes no run.
+/// [`crate::routes::workflows::refuse_action_with_schedules`] keeps a
+/// scheduled workflow from becoming one.
+fn refuse_action_schedule(spec: &str) -> Result<(), (StatusCode, String)> {
+    if dagron_core::action::declares_action(spec) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "this is an action workflow, which runs only for an intent (planned, approved \
+             where its policy asks, applied), never on a schedule"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Lock workflow `workflow_id`'s row (`FOR UPDATE` on Postgres; SQLite's one
+/// writer serializes the same) and refuse a schedule of it if it is an action
+/// workflow. `404` if there is no such workflow (clearer than an FK
+/// violation). The caller inserts the schedule in the same transaction.
+async fn lock_schedulable_workflow(
+    conn: &mut <crate::db::Db as sqlx::Database>::Connection,
+    workflow_id: &str,
+) -> Result<(), (StatusCode, String)> {
+    let sql = format!(
+        "SELECT spec FROM workflows WHERE id = $1{}",
+        crate::db::FOR_UPDATE
+    );
+    let spec: Option<String> = sqlx::query_scalar(&sql)
+        .bind(workflow_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(internal_msg)?;
+    let Some(spec) = spec else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("workflow '{workflow_id}' not found"),
+        ));
+    };
+    refuse_action_schedule(&spec)
+}
+
 /// `POST /api/schedules` — validate the cron expr, compute the first fire, insert.
 pub async fn create_schedule(
     _auth: AuthUser,
@@ -178,15 +221,12 @@ pub async fn create_schedule(
     let timezone = if timezone.is_empty() { "UTC".to_string() } else { timezone };
     let next = next_fire(&body.cron_expr, &timezone)?;
 
-    // 404 if the workflow doesn't exist (clearer than an FK violation).
-    let exists: Option<String> = sqlx::query_scalar("SELECT id FROM workflows WHERE id = $1")
-        .bind(&body.workflow_id)
-        .fetch_optional(&state.read_pool)
-        .await
-        .map_err(internal_msg)?;
-    if exists.is_none() {
-        return Err((StatusCode::NOT_FOUND, format!("workflow '{}' not found", body.workflow_id)));
-    }
+    // The spec is read, and the schedule inserted, under the workflow row's
+    // lock, which an edit (`PUT /api/workflows/{id}`) and a bundle take
+    // before they count its schedules: an edit that makes the workflow an
+    // action workflow either sees this schedule, or this sees its spec.
+    let mut tx = state.write_pool.begin().await.map_err(internal_msg)?;
+    lock_schedulable_workflow(&mut tx, &body.workflow_id).await?;
 
     let id = Uuid::new_v4().to_string();
     let now = chrono::Utc::now().to_rfc3339();
@@ -214,9 +254,10 @@ pub async fn create_schedule(
     .bind(body.catchup_max_runs)
     .bind(&next)
     .bind(&now)
-    .execute(&state.write_pool)
+    .execute(&mut *tx)
     .await
     .map_err(internal_msg)?;
+    tx.commit().await.map_err(internal_msg)?;
 
     let row = fetch_one(&state, &id).await?;
     Ok((StatusCode::CREATED, Json(row)))
@@ -383,7 +424,8 @@ pub struct BackfillResponse {
 /// across `[from, to]` (QW3). Enumerates the cron fire-times in range, **caps the
 /// count** (`max_runs`, hard ceiling [`BACKFILL_HARD_CAP`]) so a wide window can't
 /// stampede, then submits one run per fire-time through the same create_run path
-/// as a normal submit.
+/// as a normal submit, with that fire's `{{ scheduled_time }}`, `{{ ds }}` and
+/// `{{ ds_nodash }}` bound as the engine binds them.
 ///
 /// Re-issuing the same window is safe: each fire-time is a slot in the
 /// `schedule_backfills` ledger, claimed with `INSERT ... ON CONFLICT DO NOTHING`,
@@ -459,6 +501,12 @@ pub async fn backfill(
     // fire-time — workflow_ref chains, task_defaults, environment variables, and
     // submit-time conditionals are resolved per-fire inside submit_yaml below,
     // since params/`when:` can vary by logical_date.
+    //
+    // No row lock: a backfill makes no schedule, and each run is built from
+    // this text, which `DagGraph` refuses as a run if it is an action
+    // workflow. An edit after this read leaves the backfill running the
+    // version it read, as one that finished first would have.
+    refuse_action_schedule(&spec_yaml)?;
     crate::routes::control::parse_and_validate(&spec_yaml)?;
     let now = Utc::now().to_rfc3339();
     let mut run_ids = Vec::new();
@@ -491,11 +539,15 @@ pub async fn backfill(
             event_id: Some(logical_date.clone()),
             ..crate::routes::control::manual_trigger(&who)
         };
+        // Which fire this run is for. Without it `{{ ds }}` reaches the task as
+        // written, and the run succeeds having processed no date at all.
+        let mut params = std::collections::BTreeMap::new();
+        dagron_core::logical_date::insert_logical_date(&mut params, &logical_date);
         let submitted = crate::routes::control::submit_yaml_recorded(
             &state,
             &spec_yaml,
             &spec_yaml,
-            &std::collections::BTreeMap::new(),
+            &params,
             Some(&who),
             &trigger,
         )
@@ -612,6 +664,122 @@ mod tests {
         assert_eq!(code, StatusCode::BAD_REQUEST);
     }
 
+    /// A schedule (or a backfill) of an action workflow is refused: it runs
+    /// only for an intent.
+    #[test]
+    fn an_action_workflow_is_not_scheduled() {
+        let action = include_str!("../../../../examples/actions/k8s_scale.yaml");
+        let (code, msg) = refuse_action_schedule(action).unwrap_err();
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(msg.contains("never on a schedule"), "{msg}");
+        refuse_action_schedule("name: w\nparameters: { action: plan }\ntasks: []\n").unwrap();
+    }
+
+    /// Live (`TEST_DATABASE_URL`; this module is the Postgres build's): the
+    /// helper `create_schedule` takes the workflow's lock with: `404` for no
+    /// workflow, `400` for an action workflow, and on for one of tasks. The
+    /// rows are made in a transaction that is rolled back.
+    #[tokio::test]
+    async fn the_schedule_lock_refuses_an_action_workflow() {
+        let Some(state) = crate::routes::ops::redrive_tests::test_state("schedules").await else {
+            return;
+        };
+        let action = include_str!("../../../../examples/actions/k8s_scale.yaml");
+        let tag = Uuid::new_v4().simple().to_string();
+        let (tasks_id, action_id) = (format!("wf-tasks-{tag}"), format!("wf-action-{tag}"));
+        let mut tx = state.write_pool.begin().await.unwrap();
+        for (id, spec) in [(&tasks_id, "name: w\ntasks: []\n"), (&action_id, action)] {
+            sqlx::query("INSERT INTO workflows (id, name, spec, created_at, updated_at) VALUES ($1, $1, $2, 't', 't')")
+                .bind(id)
+                .bind(spec)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        lock_schedulable_workflow(&mut tx, &tasks_id).await.unwrap();
+        let (code, msg) = lock_schedulable_workflow(&mut tx, &action_id)
+            .await
+            .unwrap_err();
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(msg.contains("never on a schedule"), "{msg}");
+        let (code, _) = lock_schedulable_workflow(&mut tx, &format!("wf-none-{tag}"))
+            .await
+            .unwrap_err();
+        assert_eq!(code, StatusCode::NOT_FOUND);
+        tx.rollback().await.unwrap();
+    }
+
+    /// Live (`TEST_DATABASE_URL`): a schedule made while an edit holds the
+    /// workflow's row waits for it, and is refused when the edit made the
+    /// workflow an action workflow, rather than inserted beside it.
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn a_schedule_waits_for_an_edit_that_makes_an_action_workflow() {
+        use crate::auth::SessionClaims;
+        let Some(state) = crate::routes::ops::redrive_tests::test_state("schedules").await else {
+            return;
+        };
+        let id = format!("sched-race-{}", Uuid::new_v4().simple());
+        sqlx::query("INSERT INTO workflows (id, name, spec, created_at, updated_at) VALUES ($1, $1, $2, 't', 't')")
+            .bind(&id)
+            .bind("name: w\ntasks: []\n")
+            .execute(&state.write_pool)
+            .await
+            .unwrap();
+        // The edit: the row's lock, as `update_workflow` takes it.
+        let mut edit = state.write_pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM workflows WHERE id = $1 FOR UPDATE")
+            .bind(&id)
+            .execute(&mut *edit)
+            .await
+            .unwrap();
+        let auth = AuthUser(SessionClaims {
+            sub: Uuid::new_v4().to_string(),
+            email: "someone@example.com".into(),
+            name: "Someone".into(),
+            groups: vec![],
+            exp: 0,
+        });
+        let body = CreateBody {
+            workflow_id: id.clone(),
+            cron_expr: "0 0 * * * *".into(),
+            timezone: None,
+            when_expr: None,
+            stop_expr: None,
+            enabled: None,
+            catchup: None,
+            catchup_window_secs: None,
+            catchup_max_runs: None,
+        };
+        let create = tokio::spawn(create_schedule(auth, State(state.clone()), Json(body)));
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !create.is_finished(),
+            "the schedule waits for the edit's lock"
+        );
+        sqlx::query("UPDATE workflows SET spec = $1 WHERE id = $2")
+            .bind(include_str!("../../../../examples/actions/k8s_scale.yaml"))
+            .bind(&id)
+            .execute(&mut *edit)
+            .await
+            .unwrap();
+        edit.commit().await.unwrap();
+        let (code, msg) = create.await.unwrap().err().expect("refused");
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{msg}");
+        let schedules: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM schedules WHERE workflow_id = $1")
+                .bind(&id)
+                .fetch_one(&state.write_pool)
+                .await
+                .unwrap();
+        assert_eq!(schedules, 0);
+        sqlx::query("DELETE FROM workflows WHERE id = $1")
+            .bind(&id)
+            .execute(&state.write_pool)
+            .await
+            .unwrap();
+    }
+
     #[test]
     fn next_fire_validates_cron_and_timezone() {
         // Valid combo yields a parseable RFC-3339 UTC instant.
@@ -620,5 +788,115 @@ mod tests {
         // Bad cron and bad timezone are both 400s.
         assert_eq!(next_fire("not a cron", "UTC").unwrap_err().0, StatusCode::BAD_REQUEST);
         assert_eq!(next_fire("0 30 2 * * *", "Middle/Earth").unwrap_err().0, StatusCode::BAD_REQUEST);
+    }
+
+    /// Live (`TEST_DATABASE_URL`): each run of a backfill is given its own
+    /// fire's date, over the workflow's default for it, and a second call for
+    /// the same days makes none.
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn a_backfilled_run_is_given_its_own_date() {
+        use crate::auth::SessionClaims;
+        let Some(state) = crate::routes::ops::redrive_tests::test_state("schedules").await else {
+            return;
+        };
+        let id = format!("sched-backfill-{}", Uuid::new_v4().simple());
+        // A class no engine serves, so nothing picks the runs up.
+        let spec = format!(
+            "name: {id}\nparameters: {{ ds: unset }}\ntasks:\n  - name: a\n    runner_class: {id}\n    \
+             command: [echo, \"{{{{ ds }}}} {{{{ ds_nodash }}}} {{{{ scheduled_time }}}}\"]\n    \
+             produces: [\"s3://lake/sales/{{{{ ds }}}}\"]\n"
+        );
+        sqlx::query("INSERT INTO workflows (id, name, spec, created_at, updated_at) VALUES ($1, $1, $2, 't', 't')")
+            .bind(&id)
+            .bind(&spec)
+            .execute(&state.write_pool)
+            .await
+            .unwrap();
+        let claims = SessionClaims {
+            sub: Uuid::new_v4().to_string(),
+            email: "someone@example.com".into(),
+            name: "Someone".into(),
+            groups: vec![],
+            exp: 0,
+        };
+        // 22:30 in New York is the next day in UTC, which is the day `ds` names.
+        let body = CreateBody {
+            workflow_id: id.clone(),
+            cron_expr: "0 30 22 * * *".into(),
+            timezone: Some("America/New_York".into()),
+            when_expr: None,
+            stop_expr: None,
+            enabled: Some(false),
+            catchup: None,
+            catchup_window_secs: None,
+            catchup_max_runs: None,
+        };
+        let _ = create_schedule(AuthUser(claims.clone()), State(state.clone()), Json(body))
+            .await
+            .unwrap();
+        let schedule: String =
+            sqlx::query_scalar("SELECT id FROM schedules WHERE workflow_id = $1")
+                .bind(&id)
+                .fetch_one(&state.write_pool)
+                .await
+                .unwrap();
+        let call = || {
+            let body = BackfillBody {
+                from: "2026-01-10T00:00:00Z".into(),
+                to: "2026-01-12T00:00:00Z".into(),
+                max_runs: None,
+            };
+            backfill(
+                AuthUser(claims.clone()),
+                State(state.clone()),
+                Path(schedule.clone()),
+                Json(body),
+            )
+        };
+        let first = call().await.unwrap().0;
+        let second = call().await.unwrap().0;
+
+        let mut inputs = Vec::new();
+        for run in &first.run_ids {
+            let input: String = sqlx::query_scalar("SELECT input FROM task_runs WHERE run_id = $1")
+                .bind(run)
+                .fetch_one(&state.write_pool)
+                .await
+                .unwrap();
+            inputs.push(input);
+        }
+        // Gone before anything is asserted: the database is shared.
+        for run in &first.run_ids {
+            for sql in [
+                "DELETE FROM task_runs WHERE run_id = $1",
+                "DELETE FROM workflow_runs WHERE id = $1",
+            ] {
+                sqlx::query(sql)
+                    .bind(run)
+                    .execute(&state.write_pool)
+                    .await
+                    .unwrap();
+            }
+        }
+        sqlx::query("DELETE FROM workflows WHERE id = $1")
+            .bind(&id)
+            .execute(&state.write_pool)
+            .await
+            .unwrap();
+
+        assert_eq!((first.scheduled, first.skipped), (2, 0));
+        assert_eq!(
+            (second.scheduled, second.skipped),
+            (0, 2),
+            "the days are claimed"
+        );
+        for (input, want) in inputs.iter().zip([
+            "2026-01-10 20260110 2026-01-10T03:30:00+00:00",
+            "2026-01-11 20260111 2026-01-11T03:30:00+00:00",
+        ]) {
+            assert!(input.contains(want), "wanted {want} in {input}");
+            assert!(!input.contains("{{"), "{input}");
+        }
     }
 }

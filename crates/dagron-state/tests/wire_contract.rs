@@ -274,7 +274,7 @@ fn the_golden_plan_compiles_end_to_end() {
 
 #[test]
 fn the_contract_version_is_stamped() {
-    assert_eq!(WIRE_CONTRACT_VERSION, "planner-embed/7");
+    assert_eq!(WIRE_CONTRACT_VERSION, "planner-embed/12");
 }
 
 /// Captured verbatim from the real planner, not hand-written:
@@ -559,6 +559,229 @@ const CAPTURED_V7_MEASURED_PLAN: &str = r#"{
   },
   "cold": true
 }"#;
+
+/// Captured verbatim from the real planner at contract v8: `daily` reads `eventz`, one
+/// edit from `events`, so it is planned as external, loses its edge, and the plan
+/// warns of it.
+///
+/// ```sh
+/// freshet plan --project ./models --state ./state.json --json
+/// ```
+const CAPTURED_V8_WARNED_PLAN: &str = r#"{
+  "models": [
+    {
+      "name": "daily",
+      "reason": "directly_changed",
+      "unit": "full_model",
+      "depends_on": []
+    },
+    {
+      "name": "events",
+      "reason": "directly_changed",
+      "unit": "full_model",
+      "depends_on": []
+    }
+  ],
+  "cold": true,
+  "warnings": [
+    {
+      "code": "undeclared_table",
+      "message": "model `daily` reads `eventz`, which is neither a model nor a declared source: did you mean `events`? It is planned as an external table; strict_refs (--strict-refs) refuses it.",
+      "model": "daily",
+      "table": "eventz",
+      "candidates": [
+        "events"
+      ]
+    }
+  ]
+}"#;
+
+/// Captured verbatim from the real planner at contract v11 (the same bytes as
+/// `freshet_plan`'s `captured_v11_owed_replan.json`): a restatement of `events` for
+/// 2026-06-20 was recorded and never settled, so the next plan owes `events` that day
+/// and `rolling`, which reads a two-day window of it, that day and the next. Each model
+/// carries `changed_columns` and `owed`.
+///
+/// ```sh
+/// freshet plan --project ./models --state ./state.json --json
+/// ```
+const CAPTURED_V11_OWED_REPLAN: &str = r#"{
+  "models": [
+    {
+      "name": "events",
+      "reason": "directly_changed",
+      "unit": {
+        "partitions": [
+          "2026-06-20"
+        ]
+      },
+      "depends_on": [],
+      "changed_columns": [
+        "dt",
+        "n"
+      ],
+      "owed": true
+    },
+    {
+      "name": "rolling",
+      "reason": {
+        "downstream": {
+          "because_of": "events",
+          "via_columns": [
+            "dt",
+            "n"
+          ]
+        }
+      },
+      "unit": {
+        "partitions": [
+          "2026-06-20",
+          "2026-06-21"
+        ]
+      },
+      "depends_on": [
+        "events"
+      ],
+      "changed_columns": [
+        "dt",
+        "n"
+      ],
+      "owed": true
+    }
+  ]
+}"#;
+
+/// Captured verbatim from the real planner at contract v12 (the same bytes as
+/// `freshet_plan`'s `captured_v12_unknown_function.json`): `tags` calls
+/// `explode_tags`, the project's own function, which nothing declared, so the plan
+/// warns of it. The warning writes `table` and `candidates` empty, as v8's readers
+/// require them.
+///
+/// ```sh
+/// freshet plan --project ./models --state ./state.json --json
+/// ```
+const CAPTURED_V12_UNKNOWN_FUNCTION: &str = r#"{
+  "models": [
+    {
+      "name": "events",
+      "reason": "directly_changed",
+      "unit": "full_model",
+      "depends_on": [],
+      "changed_columns": [
+        "id",
+        "tags"
+      ]
+    },
+    {
+      "name": "tags",
+      "reason": "directly_changed",
+      "unit": "full_model",
+      "depends_on": [
+        "events"
+      ],
+      "changed_columns": [
+        "id",
+        "tag"
+      ]
+    }
+  ],
+  "cold": true,
+  "warnings": [
+    {
+      "code": "unknown_function",
+      "message": "model `tags` calls `explode_tags` in a select list, a function Freshet does not know, and reads it as returning one value. If it returns rows, declare it in set_returning_functions, or the plan can leave out a model whose rows it changes; if it returns one value, declare it in scalar_functions.",
+      "model": "tags",
+      "table": "",
+      "candidates": [],
+      "function": "explode_tags"
+    }
+  ]
+}"#;
+
+#[test]
+fn a_v12_unknown_function_warning_is_read_held_and_explained() {
+    let plan: PlanResponse = serde_json::from_str(CAPTURED_V12_UNKNOWN_FUNCTION).expect("v12 parses");
+    let [w] = plan.warnings.as_slice() else { panic!("one warning: {:?}", plan.warnings) };
+    assert_eq!(
+        (w.code.as_str(), w.model.as_str(), w.function.as_str()),
+        ("unknown_function", "tags", "explode_tags")
+    );
+    assert!(w.table.is_empty() && w.candidates.is_empty(), "{w:?}");
+    assert!(w.sentence().contains("declare it in set_returning_functions"), "{}", w.sentence());
+    // Written back with the function, and without the empty fields of the other kind.
+    let back = serde_json::to_value(w).unwrap();
+    assert_eq!(back["function"], "explode_tags");
+    assert!(back.get("table").is_none() && back.get("candidates").is_none(), "{back}");
+    // A v8 warning has no function, and writes none.
+    let v8: PlanResponse = serde_json::from_str(CAPTURED_V8_WARNED_PLAN).unwrap();
+    assert!(serde_json::to_value(&v8.warnings[0]).unwrap().get("function").is_none());
+}
+
+#[test]
+fn a_v11_plan_compiles_as_a_v10_one_did() {
+    // This crate does not mirror `changed_columns` or `owed`: the plan parses, and the
+    // run it compiles is the one the same plan without them gives.
+    let plan: PlanResponse = serde_json::from_str(CAPTURED_V11_OWED_REPLAN).expect("v11 parses");
+    assert_eq!(plan.models.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["events", "rolling"]);
+    let mut older: serde_json::Value = serde_json::from_str(CAPTURED_V11_OWED_REPLAN).unwrap();
+    for m in older["models"].as_array_mut().unwrap() {
+        let m = m.as_object_mut().unwrap();
+        assert!(m.remove("changed_columns").is_some() && m.remove("owed").is_some(), "{m:?}");
+    }
+    let older: PlanResponse = serde_json::from_value(older).expect("the same plan at v10 parses");
+    let run = |plan: PlanResponse| {
+        let spec = compile(&PlanEnvelope {
+            provenance: None,
+            plan,
+            graph: None,
+            options: CompileOptions {
+                command_template: vec!["run".into(), "{{ model }}".into()],
+                ..Default::default()
+            },
+        })
+        .expect("compiles");
+        serde_json::to_value(&spec).unwrap()
+    };
+    let spec = run(plan);
+    assert_eq!(spec, run(older), "the v11 fields change nothing this crate runs");
+    assert_eq!(spec["tasks"][1]["depends_on"], serde_json::json!(["events"]));
+}
+
+#[test]
+fn a_v8_plan_carries_the_planners_warnings_and_compiles_as_a_v7_one_did() {
+    // The warning is read, field for field, and written back as it came: the
+    // explanation's JSON carries it. (The envelope keeps the planner's own bytes:
+    // `envelope` embeds the plan as it read it, so nothing here re-serializes them.)
+    let plan: PlanResponse = serde_json::from_str(CAPTURED_V8_WARNED_PLAN).expect("v8 parses");
+    assert!(plan.cold);
+    let [w] = plan.warnings.as_slice() else { panic!("one warning: {:?}", plan.warnings) };
+    assert_eq!(
+        (w.code.as_str(), w.model.as_str(), w.table.as_str(), w.candidates.as_slice()),
+        ("undeclared_table", "daily", "eventz", ["events".to_string()].as_slice())
+    );
+    assert!(w.message.starts_with("model `daily` reads `eventz`"), "{}", w.message);
+    let raw: serde_json::Value = serde_json::from_str(CAPTURED_V8_WARNED_PLAN).unwrap();
+    assert_eq!(serde_json::to_value(&plan).unwrap()["warnings"], raw["warnings"]);
+
+    // The run compiled is the one a v7 plan of the same project gives, edges and all.
+    assert_eq!(plan.models.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["daily", "events"]);
+    let spec = compile(&PlanEnvelope {
+        provenance: None,
+        plan,
+        graph: None,
+        options: CompileOptions { command_template: vec!["run".into(), "{{ model }}".into()], ..Default::default() },
+    })
+    .expect("a v8 plan compiles");
+    assert!(spec.tasks.iter().all(|t| t.depends_on.is_empty()), "the hazard the warning names: no edge");
+}
+
+#[test]
+fn a_plan_without_warnings_is_written_back_without_the_key() {
+    // What a v7 reader wrote, byte for byte: an envelope made before v8 still matches.
+    let plan: PlanResponse = serde_json::from_str(CAPTURED_V7_MEASURED_PLAN).expect("v7 parses");
+    assert!(plan.warnings.is_empty());
+    assert!(serde_json::to_value(&plan).unwrap().get("warnings").is_none());
+}
 
 #[test]
 fn a_v7_plan_priced_from_measured_runs_compiles_as_a_v6_one_did() {

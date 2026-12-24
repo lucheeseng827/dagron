@@ -19,8 +19,40 @@ use crate::dag::DagGraph;
 /// One file's validation outcome.
 struct FileResult {
     file: PathBuf,
-    /// `Ok(task_count)` after expansion, or the validation error.
-    outcome: Result<usize>,
+    /// What was found after expansion, or the validation error.
+    outcome: Result<Checked>,
+}
+
+/// What a file that passed is.
+enum Checked {
+    /// A workflow, of this many tasks after expansion.
+    Workflow(usize),
+    /// An action workflow (`action:`) of this class, and the tasks of the
+    /// plan and apply workflows it compiles to (the apply with its gate).
+    Action {
+        class: &'static str,
+        plan: usize,
+        apply: usize,
+    },
+}
+
+/// Validate one file's text as a submit, or a save of an action workflow,
+/// would. `allowed` is the ServiceAccount allowlist
+/// (`DAGRON_TASK_ALLOWED_SERVICE_ACCOUNTS`, which [`run_cli`] reads once),
+/// `None` where it is not set.
+fn check(yaml: &str, allowed: Option<&[String]>) -> Result<Checked> {
+    if let Some(wf) = dagron_core::action::check_yaml(yaml, allowed)
+        .map_err(|e| e.context("invalid action workflow"))?
+    {
+        return Ok(Checked::Action {
+            class: wf.action.class.as_str(),
+            plan: wf.compile_plan()?.tasks.len(),
+            apply: wf.compile_apply(Some(&wf.action.approval))?.tasks.len(),
+        });
+    }
+    Ok(Checked::Workflow(
+        DagGraph::from_yaml(yaml)?.spec.tasks.len(),
+    ))
 }
 
 /// Entry point for `dagron validate <file|dir>... [--json]`. Returns `Err` when
@@ -49,12 +81,13 @@ pub fn run_cli(args: &[String]) -> Result<()> {
         bail!("no .yaml/.yml files found under the given paths");
     }
 
+    let allowed = dagron_core::action::allowed_service_accounts_from_env();
     let results: Vec<FileResult> = files
         .into_iter()
         .map(|file| {
             let outcome = std::fs::read_to_string(&file)
                 .with_context(|| format!("reading {}", file.display()))
-                .and_then(|yaml| DagGraph::from_yaml(&yaml).map(|g| g.spec.tasks.len()));
+                .and_then(|yaml| check(&yaml, allowed.as_deref()));
             FileResult { file, outcome }
         })
         .collect();
@@ -62,7 +95,13 @@ pub fn run_cli(args: &[String]) -> Result<()> {
     let mut failed = 0usize;
     for r in &results {
         match (&r.outcome, json) {
-            (Ok(tasks), false) => println!("{}: OK ({tasks} tasks)", r.file.display()),
+            (Ok(Checked::Workflow(tasks)), false) => {
+                println!("{}: OK ({tasks} tasks)", r.file.display())
+            }
+            (Ok(Checked::Action { class, plan, apply }), false) => println!(
+                "{}: OK (action {class}: a plan of {plan} tasks, an apply of {apply})",
+                r.file.display()
+            ),
             (Err(e), false) => {
                 failed += 1;
                 // `{:#}` renders the whole anyhow context chain on one line
@@ -71,8 +110,12 @@ pub fn run_cli(args: &[String]) -> Result<()> {
             }
             (outcome, true) => {
                 let obj = match outcome {
-                    Ok(tasks) => serde_json::json!({
+                    Ok(Checked::Workflow(tasks)) => serde_json::json!({
                         "file": r.file.display().to_string(), "ok": true, "tasks": tasks,
+                    }),
+                    Ok(Checked::Action { class, plan, apply }) => serde_json::json!({
+                        "file": r.file.display().to_string(), "ok": true,
+                        "action": { "class": class, "plan_tasks": plan, "apply_tasks": apply },
                     }),
                     Err(e) => {
                         failed += 1;
@@ -200,5 +243,37 @@ mod tests {
         assert!(run_cli(&[txt]).is_err());
 
         std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// An action workflow validates as one: checked by its class's rules and
+    /// compiled, not built as a run (which refuses it).
+    #[test]
+    fn an_action_workflow_validates_as_one() {
+        let yaml = include_str!("../../../examples/actions/k8s_scale.yaml");
+        // The allowlist is given, not this process's environment's.
+        match check(yaml, None).unwrap() {
+            Checked::Action { class, plan, apply } => {
+                assert_eq!((class, plan, apply), ("k8s.scale", 3, 7));
+            }
+            Checked::Workflow(_) => panic!("read as a plain workflow"),
+        }
+        let listed = ["dagron-action-k8s-scale".to_string()];
+        assert!(check(yaml, Some(&listed)).is_ok());
+        let e = format!("{:#}", check(yaml, Some(&[])).err().unwrap());
+        assert!(e.contains("DAGRON_TASK_ALLOWED_SERVICE_ACCOUNTS"), "{e}");
+        let e = format!(
+            "{:#}",
+            check(
+                &yaml.replace("rollback: restore_snapshot", "rollback: none"),
+                None
+            )
+            .err()
+            .unwrap()
+        );
+        assert!(
+            e.starts_with("invalid action workflow: ")
+                && e.contains("needs `rollback: restore_snapshot`"),
+            "{e}"
+        );
     }
 }

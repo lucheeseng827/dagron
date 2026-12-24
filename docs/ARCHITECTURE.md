@@ -744,7 +744,8 @@ stateDiagram-v2
     reap of earlier fences.
   - **An engine asked to stop stops its work first.** On SIGTERM or SIGINT it claims nothing
     more, signals every execution it has out as a cancel would, and exits once its workers have
-    answered (a second signal exits at once). The rows are left as they are, for another engine
+    answered (a second signal stops that wait at once). Either way it writes what waits of its
+    logs before it goes, within 5 s. The rows are left as they are, for another engine
     to take up when their leases lapse. A local task's process leads a process group of its
     own, so it no longer hears a terminal's Ctrl-C itself.
   - **Concurrency keys need no rule of their own.** `max_active_runs` counts running runs, and

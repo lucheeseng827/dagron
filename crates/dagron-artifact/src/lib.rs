@@ -546,9 +546,18 @@ impl<S: ArtifactStore> ArtifactStore for EncryptedStore<S> {
         // failure, confirm it reads under the current provider and skip it. A value
         // that unwraps under *neither* KEK is a genuine error and propagates.
         let keys = self.inner.list().await?;
+        let mut sealed = 0;
         for key in &keys {
             let raw = self.inner.get(key).await?;
             let is_stream = raw.first() == Some(&STREAM_BLOB_TAG);
+            // A task on the local executor writes into its run's folder itself, so a file
+            // here may never have been sealed. It has no key to move off the old KEK.
+            if !is_stream && raw.first() != Some(&dagron_crypto::ENVELOPE_BIN_TAG) {
+                tracing::warn!(run_id = %key.run_id, task = %key.task, name = %key.name,
+                    "key rotation passes over an artifact that is not encrypted: a task wrote it itself");
+                continue;
+            }
+            sealed += 1;
             let rewrap = |from: &dyn dagron_crypto::KeyProvider| {
                 if is_stream {
                     rotate_stream_blob(from, self.provider.as_ref(), &raw)
@@ -570,7 +579,7 @@ impl<S: ArtifactStore> ArtifactStore for EncryptedStore<S> {
                 }
             }
         }
-        Ok(keys.len())
+        Ok(sealed)
     }
 
     /// Forward the deferred-work drain to the wrapped store. Without this the
@@ -1202,6 +1211,25 @@ mod tests {
             "straggler rotated off the old KEK",
         );
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn rotate_from_passes_over_a_file_that_was_never_sealed() {
+        let base = std::env::temp_dir().join(format!("dagron-rot-plain-{}", std::process::id()));
+        let old_p = || Box::new(dagron_crypto::LocalKekProvider::with_id([1u8; 32], "k1"));
+        let new_p = || Box::new(dagron_crypto::LocalKekProvider::with_id([2u8; 32], "k2"));
+        // What a task on the local executor wrote into its run's folder, listed first.
+        let by_the_task = base.join("r").join("a").join("parity.json");
+        std::fs::create_dir_all(by_the_task.parent().unwrap()).unwrap();
+        std::fs::write(&by_the_task, b"{}").unwrap();
+        let sealed = ArtifactKey::new("r", "t", "weights.bin");
+        EncryptedStore::new(LocalFsStore::new(&base), old_p()).put(&sealed, b"v1").await.unwrap();
+
+        let store = EncryptedStore::new(LocalFsStore::new(&base), new_p());
+        assert_eq!(store.rotate_from(old_p().as_ref()).await.unwrap(), 1);
+        assert_eq!(store.get(&sealed).await.unwrap(), b"v1");
+        assert_eq!(std::fs::read(&by_the_task).unwrap(), b"{}");
         let _ = std::fs::remove_dir_all(&base);
     }
 

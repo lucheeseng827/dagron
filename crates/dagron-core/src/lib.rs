@@ -36,6 +36,12 @@ pub(crate) fn env_lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Action workflows (`action:`): a typed runbook compiled into a plan run
+/// and an apply run.
+pub mod action;
+/// An action's intent: one caller's request, its states, its plan's
+/// decision and the refusals and events of each.
+pub mod action_intent;
 pub mod agent;
 pub mod archive;
 /// A task's way into its run's artifacts over dagron-api's API
@@ -69,9 +75,16 @@ pub mod gauges;
 pub mod isolation;
 /// Reading a verdict out of a vendor's JSON status response (`defer.http`).
 pub mod jsonpred;
+/// A scheduled run's own date (`scheduled_time`, `ds`, `ds_nodash`).
+pub mod logical_date;
 pub mod metrics;
 pub mod models;
 pub mod oidc;
+/// The engines that are up, as each says it is (`engine_presence`), and the
+/// submit-time refusal of a run no engine up would confine.
+pub mod presence;
+/// Ready tasks of a runner class nothing serves (R4).
+pub mod unserved;
 /// A task that asks to be privileged, on a dedicated pool alone.
 pub mod privileged;
 pub mod protected;

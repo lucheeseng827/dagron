@@ -161,6 +161,10 @@ export interface TaskRow {
   /// `output` is the end of a longer text; absent from an older API.
   output_truncated?: boolean;
   scheduled_at: string | null;
+  /// When the latest attempt began: the time a worker claimed it. Null until
+  /// one does, and on a task none does (a gate, a sensor, a cache hit);
+  /// absent from an older API.
+  started_at?: string | null;
   finished_at: string | null;
   /// When a `running` task was asked to stop (its run was cancelled or
   /// passed its deadline while a worker held it). It is `cancelled` once its
@@ -182,10 +186,12 @@ export interface TaskRow {
   /// Approval gate decision: who resolved it (`timeout` when the sweep did) and why.
   decided_by?: string | null;
   decision_comment?: string | null;
-  /// Why a `ready` task is not being dispatched: its pod was refused by a full
-  /// Kubernetes namespace ResourceQuota, so it is back in the queue with no
-  /// attempt consumed. When the wait began, the last refusal, and the refusals
-  /// so far — set only while the task waits.
+  /// Why a `ready` task is not being dispatched: the executor handed it back
+  /// unstarted (a full Kubernetes namespace ResourceQuota, the network
+  /// sentinel, or the executor's API: the refusal begins with which, read by
+  /// `queuedOn`), so it is back in the queue with no attempt consumed. When
+  /// the wait began, the last refusal, and the refusals so far — set only
+  /// while the task waits.
   quota_wait_since?: string | null;
   quota_wait_detail?: string | null;
   quota_waits?: number;
@@ -267,8 +273,9 @@ export interface GraphNode {
   sub_run_id: string | null;
   /// Resolved from the memoization store instead of executed (#22).
   cache_hit: boolean;
-  /// Quota wait, if any — set only while a `ready` node is back in the queue
-  /// because the namespace ResourceQuota refused its pod.
+  /// Hand-back wait, if any — set only while a `ready` node is back in the
+  /// queue because the executor handed it back unstarted (quota, network
+  /// sentinel or executor API; the refusal says which).
   quota_wait_since?: string | null;
   quota_wait_detail?: string | null;
 }
@@ -307,6 +314,11 @@ export interface RunLogLine extends LogLine {
   task_id: string;
   task: string;
   attempt: number;
+  /// Where the line starts in its task's whole log, in characters: with
+  /// `task_id` and `attempt`, a key that holds as the log grows. `n` counts
+  /// from the task's `offset` for a cut task, which moves on as it grows.
+  /// Absent for the end of a log the log store keeps, and from an older API.
+  at?: number;
 }
 
 /// Per-task rollup returned with the workflow log view: every task in the run,
@@ -322,6 +334,15 @@ export interface RunLogTask {
   total: number;
   /// Lines the filter matched in this task.
   matched: number;
+  /// This task's log was read from past its start: only its end (at most
+  /// 1 Mi characters, from a line's start) is in the view, and its lines' `n`
+  /// count from `offset`. Absent from an older API.
+  cut?: boolean;
+  /// Where the read began and the whole log's length, in characters, as the
+  /// task view has them. Absent for an unselected task and for the end of a
+  /// log the log store keeps.
+  offset?: number;
+  size?: number;
   /// When the task started/finished (RFC3339). Most output carries no time of
   /// its own, so this window bounds every line the task printed — and is as
   /// tight as the task was short.
@@ -340,6 +361,9 @@ export interface RunLogs {
   matched: number;
   /// True when the line cap dropped lines that matched.
   truncated: boolean;
+  /// True when any selected task's log was read from past its start (its
+  /// `cut`). Absent from an older API.
+  cut?: boolean;
   /// True once every selected task is terminal: the view is final.
   eof: boolean;
   /// Whether any filter was in effect (an unfiltered view still caps).
@@ -581,6 +605,9 @@ export interface ScheduleOptions {
 // ── wired-backend types (approvals, backfills, archive, health, admin) ───────
 
 export interface PendingApproval {
+  /// The action intent whose apply run's gate this is: its plan, blast radius
+  /// and decision are read there (`/actions/detail?id=`). `null` for any other gate.
+  intent_id: string | null;
   run_id: string;
   task_id: string;
   task_name: string;
@@ -598,6 +625,94 @@ export interface PendingApproval {
   /// Whether the caller may approve / reject this gate (server-computed).
   can_approve: boolean;
   can_reject: boolean;
+}
+
+/// An action intent's state (docs/API.md, `GET /api/actions/intents/{id}`).
+export type IntentState =
+  | "proposed"
+  | "planned"
+  | "denied"
+  | "awaiting_execute"
+  | "awaiting_approval"
+  | "rejected"
+  | "approval_timeout"
+  | "applying"
+  | "verifying"
+  | "recovering"
+  | "succeeded"
+  | "rolled_back"
+  | "rollback_failed"
+  | "refused"
+  | "withdrawn";
+
+/// What the caller may ask of an intent now, as its routes answer it: the
+/// console's buttons follow this, never rules of their own.
+export interface IntentMay {
+  withdraw: boolean;
+  execute: boolean;
+  rollback: boolean;
+  confirm_stopped: boolean;
+}
+
+/// An intent's decision: the policy's verdict on its plan, and its gate.
+export interface IntentDecision {
+  decision: string;
+  plan_digest: string;
+  reasons: unknown;
+  approvers: string[];
+  approval_timeout_secs: number | null;
+  policy: string;
+  policy_digest: string | null;
+  decided_at: string;
+}
+
+/// `GET /api/actions/intents/{id}` (with `may`), and each of the list's.
+export interface ActionIntent {
+  intent_id: string;
+  state: IntentState;
+  workflow: { id: string; name: string; version: number; spec_sha256: string };
+  class: string;
+  target: string;
+  inputs: Record<string, string> | null;
+  reason: string;
+  incident: string | null;
+  proposed_by: string;
+  plan_run: string;
+  plan_digest: string | null;
+  plan_expires_at: string;
+  apply_run: string | null;
+  executed_by: string | null;
+  executed_at: string | null;
+  refusal: unknown;
+  verdict: unknown;
+  kind: "change" | "rollback";
+  rolls_back: string | null;
+  recover_run: string | null;
+  decision: IntentDecision | null;
+  created_at: string | null;
+  updated_at: string | null;
+  /// Only on `GET …/intents/{id}`.
+  may?: IntentMay;
+  /// In the list, one whose stored record does not read: shown by what does.
+  corrupt?: boolean;
+}
+
+/// `GET /api/actions/intents`: a page, newest first.
+export interface IntentPage {
+  intents: ActionIntent[];
+  next: string | null;
+}
+
+/// One target's quarantine (`GET /api/actions/quarantine`, an admin's).
+export interface QuarantineRow {
+  target: string;
+  intent_id: string;
+  reason: { code?: string; message?: string } | null;
+  quarantined_at: string;
+  cleared_by: string | null;
+  cleared_at: string | null;
+  clear_reason: string | null;
+  revision: number;
 }
 
 export type BackfillStatus = "running" | "completed" | "cancelled";
@@ -873,6 +988,10 @@ export interface StateExplainRow {
   /// The statements are not all-or-nothing: a run that fails part-way leaves
   /// the relation half-written until it is rerun. Absent means atomic.
   non_atomic?: boolean;
+  /// Where this model is shown in the plan, when the envelope says where the plan
+  /// is (`dagron-state envelope --links`): what its task carries as
+  /// `FRESHET_PLAN_URL`. Absent otherwise.
+  link?: string;
 }
 
 /// The rendered explanation of a state plan. `markdown` and `mermaid` are for
@@ -882,6 +1001,8 @@ export interface StateExplanation {
   markdown: string;
   mermaid: string;
   rows: StateExplainRow[];
+  /// Where the plan is shown, when the envelope says (`options.links.url`).
+  plan_url?: string;
   /// Where the plan came from, as its envelope said (`dagron-state envelope`).
   provenance?: {
     kind: "plan" | "restate";
@@ -893,6 +1014,20 @@ export interface StateExplanation {
   /// The planner made the plan with no committed state to diff against, so every
   /// model rebuilds (contract `planner-embed/6`). Absent on a warm plan.
   cold?: boolean;
+  /// The planner's own warnings (contract `planner-embed/8`): a table a model
+  /// reads that is one edit from a model or source, most likely a typo. The model
+  /// named can be missing from `rows`, which is why they are shown first. Absent
+  /// when there are none.
+  warnings?: {
+    code: string;
+    /// The sentence to show, with names in backticks.
+    message: string;
+    /// `undeclared_table`'s: the model, the table its SQL names, and the names one
+    /// edit from it. Another kind may leave them out.
+    model?: string;
+    table?: string;
+    candidates?: string[];
+  }[];
 }
 
 /// A compiled-but-unsubmitted state plan.

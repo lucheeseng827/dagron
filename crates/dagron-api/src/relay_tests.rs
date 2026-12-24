@@ -286,20 +286,19 @@ fn kinds(frames: &[Frame]) -> Vec<&str> {
 
 /// The task view's whole log.
 async fn whole(app: &Router, session: &str, run: &str, task: &str) -> String {
-    let (status, _, mut body) = open(
-        app,
-        &format!("/api/runs/{run}/tasks/{task}/logs"),
-        session,
-        &[],
-    )
-    .await;
+    let v = json_of(app, session, &format!("/api/runs/{run}/tasks/{task}/logs")).await;
+    v["output"].as_str().unwrap().to_string()
+}
+
+/// A JSON answer of `uri`, `200`.
+async fn json_of(app: &Router, session: &str, uri: &str) -> Value {
+    let (status, _, mut body) = open(app, uri, session, &[]).await;
     assert_eq!(status, StatusCode::OK);
     let mut bytes = Vec::new();
     while let Some(chunk) = body.body.next().await {
         bytes.extend_from_slice(&chunk.unwrap());
     }
-    let v: Value = serde_json::from_slice(&bytes).unwrap();
-    v["output"].as_str().unwrap().to_string()
+    serde_json::from_slice(&bytes).unwrap()
 }
 
 async fn eventually(what: &str, mut ok: impl FnMut() -> bool) {
@@ -551,6 +550,26 @@ async fn a_log_kept_in_segments_is_followed_whole_across_closes() {
             expect,
             "{open_in_row}: the task view"
         );
+        // A window of it, read whole where the store keeps it, as one cut
+        // from the whole log.
+        let window = format!("/api/runs/{run}/tasks/{task}/logs?offset=100&window=500");
+        let w = json_of(&app, &s, &window).await;
+        let out = w["output"].as_str().unwrap();
+        assert!(!out.is_empty() && expect[100..].starts_with(out), "{open_in_row}: the window");
+        assert_eq!(w["size"], expect.len(), "{open_in_row}");
+        assert_eq!(w["next_offset"], 100 + out.len(), "{open_in_row}");
+        // The run's view: the log put together from the store, its row's
+        // open part read once with the end it shows.
+        let v = json_of(&app, &s, &format!("/api/runs/{run}/logs?limit=5000")).await;
+        let lines: String = v["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| format!("{}\n", l["text"].as_str().unwrap()))
+            .collect();
+        assert_eq!(lines, expect, "{open_in_row}: the run view");
+        assert_eq!(v["tasks"][0]["cut"], false, "{open_in_row}");
+        assert_eq!(v["lines"][1]["at"], expect.find('\n').unwrap() + 1, "{open_in_row}");
         streams.push(tokio::spawn({
             let (app, s, uri) = (app.clone(), s.clone(), uri.clone());
             async move { open(&app, &uri, &s, &[]).await.2.all().await }

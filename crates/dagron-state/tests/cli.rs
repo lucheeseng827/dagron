@@ -112,3 +112,70 @@ fn an_unknown_flag_is_refused_rather_than_read_as_a_path() {
     assert_eq!(code, Some(1));
     assert!(stderr.contains("unknown flag"), "stderr: {stderr}");
 }
+
+/// `costs`: the envelope a rebuild was submitted as and its run's detail in,
+/// the runs of its models out as JSON, and each model it does not record a
+/// line on stderr, for the job's log.
+#[test]
+fn costs_reads_a_rebuilds_run_into_runs_of_its_models() {
+    let dir = std::env::temp_dir().join(format!("dagron-state-costs-cli-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let envelope = dir.join("state-envelope.json");
+    std::fs::write(
+        &envelope,
+        r#"{"plan": {"models": [
+              {"name": "stg", "reason": "directly_changed", "unit": "full_model"},
+              {"name": "fct", "reason": "directly_changed", "unit": {"partitions": ["2026-09-01", "2026-09-02"]}},
+              {"name": "dim", "reason": "directly_changed", "unit": "full_model"}]},
+            "options": {"command_template": ["sh", "-c", "dbt run --select {{ model }}"]}}"#,
+    )
+    .unwrap();
+    let detail = r#"{"id": "r-1", "status": "succeeded", "tasks": [
+        {"name": "stg", "status": "succeeded", "started_at": "2026-12-01T10:00:00+00:00",
+         "finished_at": "2026-12-01T10:00:04+00:00", "cache_hit": false},
+        {"name": "fct", "status": "succeeded", "started_at": "2026-12-01T10:00:00+00:00",
+         "finished_at": "2026-12-01T10:00:10+00:00", "cache_hit": false},
+        {"name": "dim", "status": "succeeded", "started_at": "2026-12-01T10:00:00+00:00",
+         "finished_at": "2026-12-01T10:00:00+00:00", "cache_hit": true}]}"#;
+
+    // The run from stdin, as `curl … | dagron-state costs envelope -` sends it.
+    let (stdout, stderr, code) = run(&["costs", envelope.to_str().unwrap(), "-"], detail);
+    assert_eq!(code, Some(0), "stderr: {stderr}");
+    let printed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        printed,
+        serde_json::json!({
+            "unit": "seconds",
+            "records": [
+                {"model": "stg", "task": "stg", "seconds": 4.0},
+                {"model": "fct", "task": "fct", "seconds": 10.0, "partitions": 2}],
+            "not_recorded": [{"model": "dim", "task": "dim", "why": "it was a cache hit: nothing ran"}]
+        })
+    );
+    assert_eq!(stderr.trim(), "not recorded: dim (task dim): it was a cache hit: nothing ran");
+
+    // A run that has not succeeded is refused, and so is one that is not the
+    // envelope's.
+    let (stdout, stderr, code) =
+        run(&["costs", envelope.to_str().unwrap(), "-"], &detail.replace(r#""status": "succeeded", "tasks""#, r#""status": "failed", "tasks""#));
+    assert_eq!(code, Some(1));
+    assert!(stdout.is_empty() && stderr.contains("the run is failed, not succeeded"), "{stderr}");
+    let (_, stderr, code) = run(&["costs", envelope.to_str().unwrap(), "-"], &detail.replace(r#""name": "dim""#, r#""name": "other""#));
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("it has no task for dim; the envelope has no model for its task other"), "{stderr}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn costs_takes_two_inputs_one_of_them_from_stdin_at_most_and_no_flag() {
+    let (_, stderr, code) = run(&["costs", "-", "-"], "");
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("not both"), "{stderr}");
+    let (_, stderr, code) = run(&["costs", "-"], "");
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("`costs` takes an envelope and a run's detail"), "{stderr}");
+    let (_, stderr, code) = run(&["costs", "-", "run.json", "--json"], "");
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("`costs` takes no --json"), "{stderr}");
+}

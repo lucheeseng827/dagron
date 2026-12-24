@@ -60,6 +60,99 @@ pub const CLOSED: &str = "closed";
 /// let in, as an open one closes. An open build makes none.
 pub const WAITING: &str = "waiting";
 
+/// A `repeat:` loop over a `type: workflow` task, kept as a conversation (A2):
+/// one runtime, one view and one budget for a loop and an agent's
+/// conversation. The engine owns it: each turn appends a message (the
+/// iteration, `reply_to` the task) that it reads at once, so no worker claims
+/// it, and a `workflow` journal step, `started` with the turn's child run as
+/// the run is made and the trigger parked, and finished with the run's end,
+/// in the transaction that decides the loop. The task's `loop_conversation`
+/// names it. The loop's syntax and what it does are as before.
+pub mod loop_turn {
+    /// The agent a loop's conversation is of. An enterprise build's policy
+    /// for it (`budget: { tokens }`) is each loop's budget, which the turns'
+    /// runs are held to, as an agent's runs are held to its conversation's.
+    pub const AGENT: &str = "loop";
+    /// A loop's journal steps' kind and name.
+    pub const STEP: &str = "workflow";
+
+    /// The loop's key: one conversation for the task's life, through its
+    /// turns, a retry and a rerun.
+    pub fn key(run_id: &str, task_name: &str) -> String {
+        format!("run:{run_id}/{task_name}")
+    }
+
+    /// A turn's message's idempotency key: one message a claim of the task,
+    /// by its logical attempt over the task's life (R6), which a lease's
+    /// recovery keeps and a rerun moves past. Not by the iteration, which a
+    /// rerun begins again: the rerun's first turn would be the first run's,
+    /// its message the old one and its step never started.
+    pub fn idempotency_key(task_id: &str, logical_attempt: i64) -> String {
+        format!("loop:{task_id}:{logical_attempt}")
+    }
+
+    /// Refuse a caller's write to a loop's conversation: the engine's alone.
+    /// Made by a caller first, the engine would adopt it under the same key;
+    /// appended to, the conversation would have a message the engine never
+    /// read, and a worker serving `loop` would take it; closed, it would read
+    /// as ended while its loop runs on. Its reads, and the agent's policy (its
+    /// budget), are anyone's as any agent's are.
+    pub fn refuse_callers(agent: &str) -> anyhow::Result<()> {
+        if agent == AGENT {
+            return Err(super::invalid(format!(
+                "the agent `{AGENT}` is the engine's: its conversations are `repeat:` loops, written by the engine alone"
+            )));
+        }
+        Ok(())
+    }
+
+    /// A turn's step key, at the turn its message is.
+    pub fn step_key(turn: i64) -> String {
+        format!("{turn}.0:{STEP}")
+    }
+
+    /// A turn of a loop, as the engine parks its trigger on the turn's run.
+    pub struct Turn<'a> {
+        pub task_id: &'a str,
+        pub run_id: &'a str,
+        pub task_name: &'a str,
+        /// The child workflow's name.
+        pub workflow: &'a str,
+        /// The loop's iteration, as `repeat:`'s `{{ attempt }}` reads it: the
+        /// trigger's claims, this one included.
+        pub iteration: i64,
+        /// The claim's logical attempt (`TaskRun::logical_attempt`): the
+        /// turn's message's idempotency key.
+        pub logical_attempt: i64,
+        /// The trigger's fence, as its claim left it.
+        pub fence: i64,
+        /// The turn's child run.
+        pub child_run_id: &'a str,
+    }
+
+    /// A turn's message: which iteration of the loop, of which workflow.
+    pub fn message(iteration: i64, workflow: &str) -> String {
+        serde_json::json!({ "iteration": iteration, "workflow": workflow }).to_string()
+    }
+
+    /// A turn's step as it starts: its child run.
+    pub fn started(run_id: &str, iteration: i64) -> String {
+        serde_json::json!({ "run_id": run_id, "iteration": iteration }).to_string()
+    }
+
+    /// A turn's step as its run ends: what the SDK's `ctx.workflow` records,
+    /// the run, how it ended and its output; and the error a run that did not
+    /// succeed is the step's (and its message's answer's).
+    pub fn ended(run_id: &str, iteration: i64, status: &str, output: Option<&str>) -> (String, Option<String>) {
+        let doc = serde_json::json!({
+            "run_id": run_id, "iteration": iteration, "status": status, "output": output,
+        })
+        .to_string();
+        let error = (status != "succeeded").then(|| format!("the turn's run {run_id} ended {status}"));
+        (doc, error)
+    }
+}
+
 /// What a caller asked of a conversation that it cannot have: a bad name or
 /// key, a document over its cap, a completion that goes backwards. An API
 /// answers it with 400 (`e.downcast_ref::<Invalid>()`), as it is the caller's

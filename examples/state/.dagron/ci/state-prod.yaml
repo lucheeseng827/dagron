@@ -1,30 +1,57 @@
 # Rebuild prod's models after a merge — with a person between plan and run
 # whenever the plan is more than prod's manifest lets through on its own.
 #
-#   plan ──► plan_result ──► review (approval) ──► apply ──► commit
-#                       └──────── small ──────────►┘
+#   plan ──► plan_result ──► review (approval) ──► apply ──┬─► verify ──► commit
+#                       └──────── small ──────────►┘        └─► record
 #
 # plan         plans against prod's committed state, joins the plan with
 #              .dagron/state/prod.yaml into one envelope, and uploads it with
-#              its explanation and its verdict. Nothing is pasted or retyped.
+#              its explanation and its verdict. With them goes the check: what
+#              `verify` compares, made from the same plan. Nothing is pasted or
+#              retyped.
 # plan_result  the verdict: `nothing` to rebuild (every job after it is left
 #              out, and the run ends green), `small` (within the manifest's
 #              auto_approve: no review), or `rebuilds` (a person decides).
 # review       the approval, for `rebuilds` only. It binds the envelope's
 #              bytes: the reviewer approves the commands and env as well as
-#              the models, in the console under State plans.
+#              the models, in the console under State plans. It binds the
+#              check's too, which is SQL that runs with the warehouse's
+#              credential like the rebuild's.
 # apply        decides the verdict again on the bytes it fetched, refuses them
 #              unless they match what was approved — by the reviewer, or by
 #              the policy in `plan` — submits them, and parks on the rebuild
-#              run: no worker waits for it. A retry reruns its failed models.
+#              run: no worker waits for it. A retry reruns its failed models;
+#              a rerun of every job, `plan` with them, applies the new plan.
+#              Just before it submits, prod's state is made to owe the models
+#              that the plan rebuilds, under this plan's name. Until `commit`
+#              settles that, every later plan rebuilds them, from whatever their
+#              SQL is by then. Once another plan has written the state, this one
+#              writes nothing more: the tables hold that plan's rows.
+# verify       compares each table the rebuild wrote with its model's SQL run
+#              again, over the partitions the plan named and no others, and
+#              parks on that run as `apply` does. It shows that the rebuild
+#              landed, not that the SQL is right.
 # commit       advances prod's committed state, only after the rebuild
-#              succeeded, and only if the plan still comes out as approved.
+#              succeeded and its tables were shown equal, and only if the state
+#              still owes them to this plan, which still comes out as approved.
+# record       what each model took in the rebuild, from the start and end
+#              dagron stamped on its tasks, into prod's costs.json, through
+#              `freshet cost record`: the next plan is priced in seconds as
+#              well as by its rate card (`plan` fetches the record).
+#
+# Rerun the failed jobs of a run whenever it stopped: it goes on, or says that a
+# later plan has had the tables. Rerun every job of it only while its commit is
+# main's latest. That plans the commit again, so an older one puts prod back. A
+# restatement is dispatched again instead, at main.
 #
 # A restatement takes the same path, by hand: a dispatch naming a model and
 # its partitions (`restate_model`, `restate_partitions`) plans them with
 # `freshet restate` — whatever the fingerprints say, for data that changed under
 # SQL that did not — and is reviewed and applied the same way. It has no
-# commit: a restatement neither reads nor advances committed state.
+# commit: a restatement does not write committed state. So it is refused for a
+# model with a change that was rejected, or never got through, and for one that
+# prod's state owes a rebuild: nothing would say whose rows its table holds. What
+# it took is recorded all the same.
 #
 #   dagron-ci run --remote --repo github.com/acme/analytics --ref refs/heads/main \
 #     --pipeline state-prod \
@@ -33,17 +60,23 @@
 # One run at a time for prod (`concurrency`): a later merge waits, and plans
 # against the state this one committed. A rejected plan is not lost — its
 # models come back in the next plan — so to keep a change out, revert it.
+# Reverting is right too once the change is in the tables: where the rebuild
+# failed half way, or `verify` did, the state owes its models, and the revert's
+# plan rebuilds them from the SQL that is back.
 #
 # Needs dagron-api's Postgres build (an approval that binds artifacts is
 # checked against its artifact index), an engine that offers the artifact API
 # (DAGRON_ARTIFACT_API_URL), and an engine that may poll dagron's own API for
-# apply's park (DEFER_HTTP_ALLOW_HOSTS, where it is a private address). The
-# jobs' access to the state bucket — an OIDC identity, or the environment's
+# apply's and verify's parks (DEFER_HTTP_ALLOW_HOSTS, where it is a private
+# address). `verify` needs a dagron-api whose GET /api/state/contract names a
+# `check_contract`, and the jobs a freshet that has `--check`, `--owe` and
+# `--committed-in`. The jobs' access to the state bucket — an OIDC identity, or the environment's
 # secrets — is left out here.
 # docs/STATE_PLAN_USECASES.md, "Reviewed apply", says why each piece is so.
 name: state-prod
 on:
-  push: { branches: [main], paths: ["models/**", ".dagron/state/prod.yaml"] }
+  # This file too: what `verify` leaves out is in it (`exclude`).
+  push: { branches: [main], paths: ["models/**", ".dagron/state/prod.yaml", ".dagron/ci/state-prod.yaml"] }
   dispatch:
     inputs:
       restate_model: { default: "", description: "The model to restate, e.g. fct_events" }
@@ -65,18 +98,43 @@ tasks:
           RESTATE_PARTITIONS: "{{ restate_partitions }}"
         run: |
           set -eu
+          # What earlier rebuilds took (`record`, below): `freshet` prices the
+          # plan from the costs.json beside the models. Without it the plan is
+          # priced by its rate card alone, and says why: none recorded yet (a
+          # 404), or the error that kept it from being read.
+          if ! aws s3 cp s3://acme-data/state/prod.costs.json ./models/costs.json 2> costs.err; then
+            grep -q '(404)' costs.err && echo "no recorded costs yet" || cat costs.err
+            echo "the plan is priced by its rate card alone"
+          fi
+          mkdir -p .planner
+          # Prod's committed state, and what wrote it last. A missing one is a cold
+          # plan. Any other failure is not: it would rebuild every model.
+          if ! aws s3api get-object --bucket acme-data --key state/prod.json .planner/state.json > state.head 2> state.err; then
+            cat state.err
+            grep -q '(NoSuchKey)' state.err || exit 1
+            echo "no committed state: a cold plan"
+            echo '{"fingerprints":{}}' > .planner/state.json
+            echo '{}' > state.head
+          fi
+          # For `apply` and `commit`.
+          cp .planner/state.json planned-state.json
+          jq -r '.Metadata["written-by"] // "nobody"' state.head > planned-written-by
           if [ "$CI_EVENT" = dispatch ]; then
             [ -n "$RESTATE_MODEL" ] && [ -n "$RESTATE_PARTITIONS" ] || {
               echo "a restatement names a model and its partitions: dispatch with restate_model and restate_partitions"
               exit 1
             }
+            # `--committed-in`: its SQL has to be the committed one. Of a model with a
+            # change that prod does not have, it would leave rows that the state knows
+            # nothing of, and a revert of the change would find nothing to do. Nor is a
+            # model restated that prod's state owes a rebuild.
             freshet restate --project ./models --model "$RESTATE_MODEL" \
-              --partitions "$RESTATE_PARTITIONS" --sql postgres --json > plan.json
+              --partitions "$RESTATE_PARTITIONS" --committed-in .planner/state.json \
+              --sql postgres --json --check check.json > plan.json
             kind=--restate
           else
-            mkdir -p .planner
-            aws s3 cp s3://acme-data/state/prod.json .planner/state.json || echo "no committed state: a cold plan"
-            freshet plan --project ./models --state .planner/state.json --sql postgres --json > plan.json
+            freshet plan --project ./models --state .planner/state.json --sql postgres --json \
+              --check check.json > plan.json
             kind=
           fi
           # Where the plan came from, on the envelope the reviewer approves and on
@@ -88,12 +146,44 @@ tasks:
           # Whether a person has to see it, under the manifest's auto_approve:
           # nothing, small or rebuilds. Its reasons go to this job's log.
           dagron-state verdict .dagron/state/prod.yaml state-envelope.json > verdict
-          files="state-envelope.json explain.md verdict"
+          # What `verify` compares, and how it reaches the warehouse: with whatever
+          # the rebuild's own connection sets, for both sides, so that the models'
+          # SQL reads the tables it read then. A read-only account that sees the
+          # same schemas is better, where there is one. A column of a type that is
+          # not compared (an array, JSON) is named under `exclude`, by its model:
+          #   exclude: { stg_events: ["payload"] }
+          jq -n --slurpfile check check.json --slurpfile envelope state-envelope.json '
+            def both_sides: with_entries(select(.key |
+                IN("SQL_DSN", "SQL_USER", "SQL_PASSWORD", "SQL_TOKEN_TYPE", "SQL_TIMEOUT_SECS")))
+              | with_entries(.key |= sub("^SQL_"; "PARITY_SOURCE_"))
+                + with_entries(.key |= sub("^SQL_"; "PARITY_TARGET_"));
+            $envelope[0].options as $rebuild | {
+              check: $check[0],
+              options: {
+                workflow_name: "state-check-prod",
+                tags: ["backfill-check", "target.prod"],
+                timeout_secs: 3600,
+                artifact_api: true,
+                exclude: {},
+                env: ($rebuild.env // {} | both_sides),
+                secret_env: ($rebuild.secret_env // {} | both_sides)
+              }
+            }' > state-check.json
+          # Compiled here too, so that a check that cannot run is found before
+          # anyone reviews it. Each model it leaves out is a line in this log.
+          dagron-state check state-check.json > /dev/null
+          # A name for this plan and no other. Rerunning every job of a run keeps
+          # the run's artifacts, so `apply` and `verify` put it beside the id of the
+          # run they start, and take up a run again only for the plan that made it.
+          # Prod's state is written under it too, since two plans can owe the same bytes.
+          od -An -N16 -tx1 /dev/urandom | tr -d ' \n' > round
+          files="round planned-state.json planned-written-by state-envelope.json state-check.json explain.md verdict"
           if [ "$(cat verdict)" = small ]; then
-            # What apply checks in place of a reviewer's digest: the bytes this
-            # job judged, in the form `sha256sum -c` reads.
-            printf '%s  plan/state-envelope.json\n' "$(sha256sum state-envelope.json | cut -d' ' -f1)" \
-              > auto-approved.sha256
+            # What apply and verify check in place of a reviewer's digests: the
+            # bytes this job judged, in the form `sha256sum -c` reads.
+            for f in state-envelope.json state-check.json; do
+              printf '%s  plan/%s\n' "$(sha256sum "$f" | cut -d' ' -f1)" "$f"
+            done > auto-approved.sha256
             files="$files auto-approved.sha256"
           fi
           for f in $files; do
@@ -118,8 +208,10 @@ tasks:
     depends_on: [plan_result]
     when: "{{ tasks.plan_result.output }} == rebuilds"
     approval_message: "Rebuild prod models ({{ ci_event }} at {{ ci_sha }}). Open it under State plans."
-    approval_show: ["plan/explain.md", "plan/state-envelope.json"]
-    binds: ["plan/state-envelope.json"]   # the command and env are approved, not just the models
+    approval_show: ["plan/explain.md", "plan/state-envelope.json", "plan/state-check.json"]
+    # The command and env are approved, not just the models, and so is the SQL
+    # that checks them.
+    binds: ["plan/state-envelope.json", "plan/state-check.json"]
     approvers: ["group:data-owners"]
     not_triggerer: true                    # whoever pushed the merge cannot approve its rebuild
     approval_timeout_secs: 86400
@@ -145,13 +237,16 @@ tasks:
       - name: submit exactly the approved envelope
         run: |
           set -eu
-          manifest="$PWD/.dagron/state/prod.yaml"
+          manifest="$PWD/.dagron/state/prod.yaml" models="$PWD/models"
           cd "$(mktemp -d)"
           get() { printf 'Authorization: Bearer %s\n' "$DAGRON_ARTIFACTS_TOKEN" | curl -fsS -H @- "$DAGRON_ARTIFACTS_API/$1"; }
           put() { printf 'Authorization: Bearer %s\n' "$DAGRON_ARTIFACTS_TOKEN" | curl -fsS -H @- -T "$2" "$DAGRON_ARTIFACTS_API/$1"; }
           api() { printf 'Authorization: %s\n' "$DAGRON_AUTHORIZATION" | curl -fsS -H @- "$@"; }
           mkdir -p plan review
-          get plan/state-envelope.json > plan/state-envelope.json
+          # Both files the approval names: `sha256sum -c` fails on one that is not
+          # here, and a check that is not the approved one is better found before
+          # the rebuild than after it.
+          for f in plan/state-envelope.json plan/state-check.json; do get "$f" > "$f"; done
           # Which approval these bytes need, decided again on the bytes
           # themselves rather than taken from plan_result's word.
           case "$(dagron-state verdict "$manifest" plan/state-envelope.json)" in
@@ -160,20 +255,67 @@ tasks:
             *)        echo "nothing to apply"; exit 1 ;;
           esac
           get "$approval" > "$approval"
+          # `sha256sum -c` checks the files an approval names, and no others.
+          for f in plan/state-envelope.json plan/state-check.json; do
+            grep -q "  $f\$" "$approval" || { echo "the approval does not name $f"; exit 1; }
+          done
           sha256sum -c "$approval"                 # these bytes, or nothing
+          # Prod's state and what wrote it last, now and when this was planned. Once
+          # another plan has written it, the tables hold that plan's rows, or are about
+          # to. To rerun this one then, days later perhaps, would put them back.
+          round=$(get plan/round)
+          get plan/planned-state.json > planned.json
+          planned_by=$(get plan/planned-written-by)
+          if ! aws s3api get-object --bucket acme-data --key state/prod.json now.json > now.head 2> state.err; then
+            cat state.err
+            grep -q '(NoSuchKey)' state.err || exit 1
+            echo '{"fingerprints":{}}' > now.json
+            echo '{}' > now.head
+          fi
+          written_by=$(jq -r '.Metadata["written-by"] // "nobody"' now.head)
+          as_planned() { [ "$written_by" = "$planned_by" ] && cmp -s now.json planned.json; }
+          moved() {
+            echo "nothing is submitted: prod's state has moved since this was planned"
+            if [ "$CI_EVENT" = dispatch ]; then
+              echo "Dispatch the restatement again, at main. Do not rerun every job of this run: that plans its own commit, which knows nothing of the models that came later. If the rebuild had begun, some of its models are restated and some are not until then"
+            else
+              echo "If a later merge was applied, nothing is left to do: its plan had what this one owed. Do not rerun every job of this run then: that plans this older commit again, and puts prod back to it. If this commit is still main's latest, do rerun every job"
+            fi
+            exit 1
+          }
           # A retry of this job reruns the rebuild's failed models, rather than
-          # submitting the plan again over the ones that already succeeded.
-          if RUN_ID=$(get apply/rebuild-run 2>/dev/null) && [ -n "$RUN_ID" ]; then
-            api -X POST -H 'content-type: application/json' -d '{"from":"failed"}' \
-              "$DAGRON_URL/api/runs/$RUN_ID/rerun" > /dev/null
+          # submitting the plan again over the ones that already succeeded. A
+          # rebuild that still runs, or has succeeded, is only waited for: dagron
+          # refuses to rerun one with nothing that failed. A rebuild of an earlier
+          # plan is not this one's, however it ended.
+          if get apply/rebuild-run > rebuild-run 2>/dev/null && [ "$(sed -n 2p rebuild-run)" = "$round" ]; then
+            RUN_ID=$(sed -n 1p rebuild-run)
+            RUN=$(api "$DAGRON_URL/api/runs/$RUN_ID")
+            case "$(printf '%s' "$RUN" | jq -r .status)" in
+              failed|cancelled)
+                # A restatement writes no state, so it is still as it was planned.
+                if [ "$CI_EVENT" = dispatch ]; then as_planned; else [ "$written_by" = "apply-$round" ]; fi || moved
+                api -X POST -H 'content-type: application/json' -d '{"from":"failed"}' \
+                  "$DAGRON_URL/api/runs/$RUN_ID/rerun" > /dev/null ;;
+            esac
           else
+            # As it was planned against, or as an earlier try of this job left it.
+            as_planned || [ "$written_by" = "apply-$round" ] || moved
+            # Before anything is written: from here on, prod's tables may hold this
+            # merge's rows, which its committed state knows nothing of. Not for a
+            # restatement, whose SQL is the committed one (`plan` saw to that).
+            if [ "$CI_EVENT" != dispatch ]; then
+              cp planned.json owing.json
+              freshet plan --project "$models" --state owing.json --owe > /dev/null
+              aws s3 cp owing.json s3://acme-data/state/prod.json --metadata "written-by=apply-$round"
+            fi
             # The response first, then its id: in a pipe, a failed submit would
             # leave `jq` reading nothing and the step going on with no id — and
             # saving that, so every retry would rerun nothing.
             RESP=$(api -H 'content-type: application/json' -d @plan/state-envelope.json \
                      "$DAGRON_URL/api/state/plans/submit")
             RUN_ID=$(printf '%s' "$RESP" | jq -er .run_id) || { echo "submit returned no run_id: $RESP"; exit 1; }
-            echo "$RUN_ID" > rebuild-run && put apply/rebuild-run rebuild-run
+            printf '%s\n' "$RUN_ID" "$round" > rebuild-run && put apply/rebuild-run rebuild-run
           fi
           echo "rebuild run: $DAGRON_URL/runs/detail/?id=$RUN_ID"
           # The job ends here; the engine parks the task on this run (defer,
@@ -195,9 +337,92 @@ tasks:
           url: "https://dagron.example.com/api/runs/{{ handle }}/cancel"
           method: POST
 
+  # Whether each table holds what its model's SQL gives, a restatement's too.
+  # `commit` waits for it, so a rebuild that did not land does not advance the
+  # state, and the next plan makes it again, or undoes it when the merge is
+  # reverted: `apply` left the state owing it. An input that changed after the
+  # rebuild shows as a difference as well. Where a source is loaded all day long
+  # that is no fault, and `commit` should wait for `apply` in place of `verify`:
+  # the check then still says what it found, and holds nothing back.
+  - name: verify
+    depends_on: [apply, plan_result]
+    when: "{{ tasks.plan_result.output }} != nothing"
+    artifact_api: true
+    timeout_secs: 300                      # the submit's; the check's is defer.max_wait_secs
+    env:
+      - { name: DAGRON_URL, value: "https://dagron.example.com" }
+      - name: DAGRON_AUTHORIZATION
+        value_from: { secret: state_api_authorization }
+    steps:
+      - name: submit exactly the approved check
+        run: |
+          set -eu
+          manifest="$PWD/.dagron/state/prod.yaml"
+          cd "$(mktemp -d)"
+          get() { printf 'Authorization: Bearer %s\n' "$DAGRON_ARTIFACTS_TOKEN" | curl -fsS -H @- "$DAGRON_ARTIFACTS_API/$1"; }
+          put() { printf 'Authorization: Bearer %s\n' "$DAGRON_ARTIFACTS_TOKEN" | curl -fsS -H @- -T "$2" "$DAGRON_ARTIFACTS_API/$1"; }
+          api() { printf 'Authorization: %s\n' "$DAGRON_AUTHORIZATION" | curl -fsS -H @- "$@"; }
+          mkdir -p plan review
+          for f in plan/state-envelope.json plan/state-check.json; do get "$f" > "$f"; done
+          # The approval `apply` went by, found the same way.
+          case "$(dagron-state verdict "$manifest" plan/state-envelope.json)" in
+            small)    approval=plan/auto-approved.sha256 ;;
+            rebuilds) approval=review/approved.sha256 ;;
+            *)        echo "nothing was applied"; exit 1 ;;
+          esac
+          get "$approval" > "$approval"
+          for f in plan/state-envelope.json plan/state-check.json; do
+            grep -q "  $f\$" "$approval" || { echo "the approval does not name $f"; exit 1; }
+          done
+          sha256sum -c "$approval"
+          # A retry of this job makes every comparison again, not those alone that
+          # failed. A model that reads one that was wrong was computed from it, so it
+          # was equal then, and is not once the other is put right.
+          round=$(get plan/round)
+          if get verify/check-run > check-run 2>/dev/null && [ "$(sed -n 2p check-run)" = "$round" ]; then
+            RUN_ID=$(sed -n 1p check-run)
+            RUN=$(api "$DAGRON_URL/api/runs/$RUN_ID")
+            case "$(printf '%s' "$RUN" | jq -r .status)" in
+              failed|cancelled)
+                api -X POST -H 'content-type: application/json' -d '{"from":"all"}' \
+                  "$DAGRON_URL/api/runs/$RUN_ID/rerun" > /dev/null ;;
+            esac
+          else
+            RESP=$(api -H 'content-type: application/json' -d @plan/state-check.json \
+                     "$DAGRON_URL/api/state/checks/submit")
+            if [ "$(printf '%s' "$RESP" | jq -r .unit_count)" = 0 ]; then
+              # A plan of views alone. There is no run to wait for, and a job with
+              # `defer` that names none fails, so it names the rebuild's, which
+              # has succeeded.
+              printf '%s' "$RESP" | jq -r .message
+              get apply/rebuild-run > rebuild-run
+              RUN_ID=$(sed -n 1p rebuild-run)
+            else
+              RUN_ID=$(printf '%s' "$RESP" | jq -er .run_id) || { echo "submit returned no run_id: $RESP"; exit 1; }
+              printf '%s\n' "$RUN_ID" "$round" > check-run && put verify/check-run check-run
+            fi
+            # The models that nothing compares, and why.
+            printf '%s' "$RESP" | jq -r '.not_checked[] | "not checked: \(.model): \(.reason)"'
+          fi
+          echo "waits on: $DAGRON_URL/runs/detail/?id=$RUN_ID"
+          echo "dagron::handle=$RUN_ID"
+    defer:
+      kind: dagron-run
+      poll_secs: 30
+      max_wait_secs: 21600
+      http:
+        url: "https://dagron.example.com/api/runs/{{ handle }}"
+        headers:
+          - { name: Authorization, value_from: { secret: state_api_authorization } }
+        succeed_when: "status == succeeded"
+        fail_when: "status in [failed, cancelled]"
+        cancel:
+          url: "https://dagron.example.com/api/runs/{{ handle }}/cancel"
+          method: POST
+
   # Not for a restatement (a dispatch): it never moves committed state.
   - name: commit
-    depends_on: [apply, plan_result]
+    depends_on: [verify, plan_result]
     when: "{{ tasks.plan_result.output }} != nothing and {{ ci_event }} != dispatch"
     artifact_api: true
     steps:
@@ -205,15 +430,92 @@ tasks:
         run: |
           set -eu
           mkdir -p .planner
-          aws s3 cp s3://acme-data/state/prod.json .planner/state.json || true
-          printf 'Authorization: Bearer %s\n' "$DAGRON_ARTIFACTS_TOKEN" |
-            curl -fsS -H @- "$DAGRON_ARTIFACTS_API/plan/state-envelope.json" > approved.json
-          # Same commit and same state (the concurrency key let nothing else in), so
-          # the plan must come out as the one approved. If it does not, something
-          # moved: refuse, rather than commit a snapshot for work that was not done.
+          get() { printf 'Authorization: Bearer %s\n' "$DAGRON_ARTIFACTS_TOKEN" | curl -fsS -H @- "$DAGRON_ARTIFACTS_API/$1"; }
+          get plan/state-envelope.json > approved.json
+          get plan/planned-state.json > .planner/state.json
+          round=$(get plan/round)
+          # Prod's state must be the one that `apply` left for this plan, and the plan,
+          # made again from the same commit and the same state, the one approved. If
+          # either is not, something moved: refuse, rather than commit a snapshot for
+          # rows that are gone, or never were.
+          aws s3api head-object --bucket acme-data --key state/prod.json > prod.head
+          case "$(jq -r '.Metadata["written-by"] // "nobody"' prod.head)" in
+            "apply-$round") ;;
+            # An earlier try's upload landed, and the job ended before it could say so.
+            "commit-$round") echo "this plan is committed already"; exit 0 ;;
+            *) echo "nothing is committed: prod's state has moved since this plan was applied. If a later merge was applied, nothing is left to do: its plan had what this one owed. If this commit is still main's latest, rerun every job of this run"; exit 1 ;;
+          esac
           freshet plan --project ./models --state .planner/state.json --json > again.json
           jq -c '[.plan.models[].name]' approved.json > approved.models
           jq -c '[.models[].name]' again.json > again.models
           cmp approved.models again.models
           freshet plan --project ./models --state .planner/state.json --commit
-          aws s3 cp .planner/state.json s3://acme-data/state/prod.json
+          aws s3 cp .planner/state.json s3://acme-data/state/prod.json --metadata "written-by=commit-$round"
+
+  # After a rebuild that succeeded, a restatement's too, and whatever `verify`
+  # finds, since the time was spent either way. dagron stamps when each of its
+  # tasks was claimed and when it ended, and `dagron-state costs` reads the run
+  # back into a run of each model. `freshet cost record` writes them
+  # into prod's costs.json, read from the bucket and put back only over the
+  # version read (its ETag): a writer in between, a run recorded by hand, makes
+  # the upload fail rather than be lost, and a retry reads it. Its lock keeps
+  # writers on one host apart, and the concurrency key this pipeline's runs.
+  # A rebuild is recorded once: the upload names its run, so a retry after it
+  # finds that, as it finds the marker the job leaves last.
+  - name: record
+    depends_on: [apply, plan_result]
+    when: "{{ tasks.plan_result.output }} != nothing"
+    artifact_api: true
+    env:
+      - { name: DAGRON_URL, value: "https://dagron.example.com" }
+      - name: DAGRON_AUTHORIZATION
+        value_from: { secret: state_api_authorization }
+    steps:
+      - name: record what each model took into prod's costs.json
+        run: |
+          set -eu
+          get() { printf 'Authorization: Bearer %s\n' "$DAGRON_ARTIFACTS_TOKEN" | curl -fsS -H @- "$DAGRON_ARTIFACTS_API/$1"; }
+          put() { printf 'Authorization: Bearer %s\n' "$DAGRON_ARTIFACTS_TOKEN" | curl -fsS -H @- -T "$2" "$DAGRON_ARTIFACTS_API/$1"; }
+          get apply/rebuild-run > rebuild-run
+          RUN_ID=$(sed -n 1p rebuild-run)
+          if [ "$(get record/recorded 2>/dev/null)" = "$RUN_ID" ]; then
+            echo "this rebuild is recorded already"; exit 0
+          fi
+          get plan/state-envelope.json > state-envelope.json
+          printf 'Authorization: %s\n' "$DAGRON_AUTHORIZATION" |
+            curl -fsS -H @- "$DAGRON_URL/api/runs/$RUN_ID" > rebuild.json
+          # Each model the run does not give a cost for is a line in this log.
+          dagron-state costs state-envelope.json rebuild.json > costs-of-run.json
+          # Prod's record and its version. Only a missing one (a 404) is "none
+          # yet": recording onto nothing after a 403 or a timeout, and uploading,
+          # would replace every run recorded so far.
+          bucket=acme-data key=state/prod.costs.json
+          if aws s3api head-object --bucket "$bucket" --key "$key" > head.json 2> head.err; then
+            if [ "$(jq -r '.Metadata["recorded-run"] // empty' head.json)" = "$RUN_ID" ]; then
+              # The upload below landed; the job ended before its marker.
+              echo "$RUN_ID" > recorded && put record/recorded recorded
+              echo "this rebuild is recorded already"; exit 0
+            fi
+            only_if=--if-match version=$(jq -r .ETag head.json)
+            aws s3api get-object --bucket "$bucket" --key "$key" --if-match "$version" \
+              ./models/costs.json > /dev/null
+          elif grep -q '(404)' head.err; then
+            only_if=--if-none-match version='*'
+          else
+            cat head.err; exit 1
+          fi
+          # A file, not a pipe: a `jq` that fails stops the job here, rather
+          # than leave the loop reading nothing and the job recording nothing.
+          jq -c '.records[]' costs-of-run.json > records.jsonl
+          while read -r r; do
+            model=$(printf '%s' "$r" | jq -r .model)
+            seconds=$(printf '%s' "$r" | jq -r .seconds)
+            partitions=$(printf '%s' "$r" | jq -r '.partitions // empty')
+            freshet cost record --project ./models --unit seconds \
+              --model "$model" --value "$seconds" ${partitions:+--partitions "$partitions"}
+          done < records.jsonl
+          if [ -f ./models/costs.json ]; then
+            aws s3api put-object --bucket "$bucket" --key "$key" --body ./models/costs.json \
+              --metadata "recorded-run=$RUN_ID" "$only_if" "$version" > /dev/null
+          fi
+          echo "$RUN_ID" > recorded && put record/recorded recorded

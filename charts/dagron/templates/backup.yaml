@@ -102,7 +102,7 @@ spec:
             # The send, from the engine's image (its object stores), and the
             # retention after it.
             - name: send
-              image: {{ include "dagron.image" (dict "image" $.Values.engine.image "root" $) | quote }}
+              image: {{ include "dagron.image" (dict "image" $.Values.engine.image "tag" true "root" $) | quote }}
               imagePullPolicy: {{ .Values.engine.imagePullPolicy }}
               args: ["backup", "put", "/dump", {{ $b.to | quote }}, "--keep", {{ $b.keep | quote }}]
               {{- with $b.extraEnv }}

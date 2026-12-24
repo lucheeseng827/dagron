@@ -21,7 +21,9 @@
     "check:tf-graph": "node --experimental-strip-types --no-warnings scripts/check-tf-graph.mjs",
     "check:steps": "node --experimental-strip-types --no-warnings scripts/check-steps.mjs",
     "check:kinds": "node --experimental-strip-types --no-warnings scripts/check-kinds.mjs",
-    "check:log-follow": "node --experimental-strip-types --no-warnings scripts/check-log-follow.mjs"
+    "check:log-follow": "node --experimental-strip-types --no-warnings scripts/check-log-follow.mjs",
+    "check:queued": "node --experimental-strip-types --no-warnings scripts/check-queued.mjs",
+    "check:actions": "node --experimental-strip-types --no-warnings scripts/check-actions.mjs"
   },
   "dependencies": {
     "@dagrejs/dagre": "^1.1.8",

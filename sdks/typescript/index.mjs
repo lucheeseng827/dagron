@@ -2475,6 +2475,72 @@ export class Client {
     await this._request("DELETE", `/api/git-repos/${seg(repoId)}`, { parseJson: false });
   }
 
+  // ── remote runners (join tokens, drain, revoke) ─────────────────────────────
+
+  /**
+   * Mint a join token a `dagron-runner` registers with; resolves to it
+   * including the plaintext `token` (`dgrj_…`).
+   *
+   * **This is the only response that ever carries the secret** — only its hash
+   * is stored. `labels` (at least one) are the runner classes its runners may
+   * serve (a bare string is one label, as in {@link Client#runnerQueue}, not one
+   * per character); `maxUses` (server default 1) and `ttlSecs` (server default 86400)
+   * are sent only when given. Like {@link Client#createToken}, minting requires
+   * an admin's password session: an API token is refused with a `403`.
+   */
+  async createJoinToken(labels, { maxUses, ttlSecs } = {}) {
+    const body = { labels: typeof labels === "string" ? [labels] : [...labels] };
+    putIfSet(body, { max_uses: maxUses, ttl_secs: ttlSecs });
+    return this._request("POST", "/api/runners/join-tokens", { body });
+  }
+
+  /**
+   * Join tokens, newest first, expired and revoked ones included (compare
+   * `expires_at` yourself). The plaintext is never in this list.
+   */
+  async listJoinTokens() {
+    return this._request("GET", "/api/runners/join-tokens");
+  }
+
+  /** Revoke a join token so no further runner can join with it. Revoking twice is not an error. */
+  async revokeJoinToken(tokenId) {
+    return this._request("POST", `/api/runners/join-tokens/${seg(tokenId)}/revoke`);
+  }
+
+  /** Registered runners, revoked ones included, each with its sessions (dead ones have `live: false`). */
+  async listRunners() {
+    return this._request("GET", "/api/runners");
+  }
+
+  /**
+   * Stop a runner's live sessions taking new work; resolves to `{draining}`,
+   * the number of sessions newly marked. Drain is per session: one the runner
+   * opens afterwards is not draining.
+   */
+  async drainRunner(runnerId) {
+    return this._request("POST", `/api/runners/${seg(runnerId)}/drain`);
+  }
+
+  /**
+   * Revoke a runner and end its live sessions, so their tasks go back to
+   * ready; resolves to `{revoked, sessions_ended}`. Revoking twice is not an
+   * error.
+   */
+  async revokeRunner(runnerId) {
+    return this._request("POST", `/api/runners/${seg(runnerId)}/revoke`);
+  }
+
+  /**
+   * Per-label backlog against capacity: `{labels: [{label, ready, running,
+   * sessions, capacity}]}`, in the order asked. Without `labels`, every label a
+   * non-revoked runner serves.
+   */
+  async runnerQueue({ labels } = {}) {
+    const params = {};
+    if (labels?.length) params.labels = Array.isArray(labels) ? labels.join(",") : labels;
+    return this._request("GET", "/api/runners/queue", { params });
+  }
+
   // ── observability ───────────────────────────────────────────────────────────
 
   async metrics() {

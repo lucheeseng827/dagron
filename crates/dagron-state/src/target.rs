@@ -13,7 +13,7 @@
 //! ```yaml
 //! # .dagron/state/prod.yaml
 //! target: prod
-//! contract: planner-embed/7
+//! contract: planner-embed/8
 //! graph: state-graph.json
 //! options:
 //!   command_template: ["dagron-step-sql"]
@@ -41,7 +41,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::compile::{
-    compile, uses_sql, CompileError, CompileOptions, PlanEnvelope, PlanKind, Provenance,
+    compile, uses_sql, CompileError, CompileOptions, PlanEnvelope, PlanKind, PlanLinks, Provenance,
     PLACEHOLDERS,
 };
 use crate::wire::{
@@ -96,10 +96,11 @@ pub struct TargetManifest {
 ///
 /// A plan qualifies when it rebuilds at most `max_models` models, carries no
 /// warning its explanation would show (a widened write, statements that are not
-/// atomic), and is not a restatement. The last two are not settings: a warning is
-/// exactly what a reviewer is for, and a restatement is someone's request to
-/// rewrite partitions whatever the fingerprints say, which a second person should
-/// see. [`crate::verdict::decide`] applies it.
+/// atomic, or one of the planner's own, such as a table one edit from a model), and
+/// is not a restatement. The last two are not settings: a warning is exactly what a
+/// reviewer is for, and a restatement is someone's request to rewrite partitions
+/// whatever the fingerprints say, which a second person should see.
+/// [`crate::verdict::decide`] applies it.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AutoApprove {
@@ -428,6 +429,7 @@ pub fn assemble(
     tags: &[String],
     env: &[(String, String)],
     provenance: Provenance,
+    links: Option<PlanLinks>,
 ) -> Result<serde_json::Value, AssembleError> {
     if plan.get("plan").is_some() {
         return Err(AssembleError::AlreadyEnvelope);
@@ -464,6 +466,9 @@ pub fn assemble(
         }
         options.env.insert(name.clone(), value.clone());
     }
+    // This plan's, never the manifest's: where it is shown (`--links`). `compile`
+    // below refuses one that is no link.
+    options.links = links;
 
     let envelope = PlanEnvelope {
         plan: parsed,
@@ -1073,6 +1078,7 @@ options:
                 ci_run: Some("0190f0a0-0000-7000-8000-000000000009".into()),
                 ..Default::default()
             },
+            None,
         )
         .expect("assembles");
 
@@ -1112,7 +1118,7 @@ options:
     fn assemble_refuses_what_would_fail_later() {
         let m = good();
         let err = |plan: serde_json::Value, tags: &[String], env: &[(String, String)]| {
-            assemble(&m, None, plan, tags, env, Provenance::default())
+            assemble(&m, None, plan, tags, env, Provenance::default(), None)
                 .unwrap_err()
                 .to_string()
         };
@@ -1153,6 +1159,7 @@ options:
             &[],
             &[],
             Provenance::default(),
+            None,
         )
         .expect("nothing to rebuild is fine");
         assert_eq!(out["plan"]["models"], serde_json::json!([]));
@@ -1170,6 +1177,7 @@ options:
                 kind: PlanKind::Restate,
                 ..Default::default()
             },
+            None,
         )
         .expect("assembles");
         assert_eq!(
@@ -1183,7 +1191,7 @@ options:
     #[test]
     fn provenance_values_are_the_shapes_they_name() {
         let with = |p: Provenance| {
-            assemble(&good(), None, plan_with_sql(), &[], &[], p)
+            assemble(&good(), None, plan_with_sql(), &[], &[], p, None)
                 .map(|_| ())
                 .map_err(|e| e.to_string())
         };

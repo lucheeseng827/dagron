@@ -4,6 +4,8 @@
 //! serves; the rest are Postgres's, and answer 501 there (`main.rs`).
 
 #[cfg(feature = "postgres")]
+pub mod actions;
+#[cfg(feature = "postgres")]
 pub mod archive;
 #[cfg(feature = "postgres")]
 pub mod artifact_index;
@@ -29,7 +31,9 @@ pub mod conversations;
 #[cfg(feature = "postgres")]
 pub mod datasets;
 pub mod lifecycle;
-#[cfg(feature = "postgres")]
+// The licence's cap is held on one node too, and its
+// reading of the licence is the link's.
+#[cfg(any(feature = "postgres", feature = "enterprise"))]
 pub mod link;
 #[cfg(feature = "postgres")]
 pub mod gitrepos;
@@ -45,7 +49,6 @@ pub mod ops;
 #[cfg(feature = "postgres")]
 pub mod outbox;
 pub mod runs;
-#[cfg(feature = "postgres")]
 pub mod runner;
 #[cfg(feature = "postgres")]
 pub mod schedules;

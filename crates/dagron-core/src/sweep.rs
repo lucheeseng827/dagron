@@ -46,6 +46,7 @@ pub enum Sweep {
     Admissions,
     Alerts,
     Approvals,
+    AgentDeadlines,
     Finishes,
     Subworkflows,
     Fanouts,
@@ -62,7 +63,7 @@ pub enum Sweep {
 
 impl Sweep {
     /// Every sweep, in the order of the enum, so `ALL[s as usize] == s`.
-    pub const ALL: [Sweep; 22] = [
+    pub const ALL: [Sweep; 23] = [
         Sweep::Orphans,
         Sweep::Leases,
         Sweep::Sessions,
@@ -73,6 +74,7 @@ impl Sweep {
         Sweep::Admissions,
         Sweep::Alerts,
         Sweep::Approvals,
+        Sweep::AgentDeadlines,
         Sweep::Finishes,
         Sweep::Subworkflows,
         Sweep::Fanouts,
@@ -101,6 +103,7 @@ impl Sweep {
             Sweep::Admissions => "admissions",
             Sweep::Alerts => "alerts",
             Sweep::Approvals => "approvals",
+            Sweep::AgentDeadlines => "agent_deadlines",
             Sweep::Finishes => "finishes",
             Sweep::Subworkflows => "subworkflows",
             Sweep::Fanouts => "fanouts",
@@ -146,6 +149,7 @@ impl Sweep {
             | Sweep::Admissions
             | Sweep::Alerts
             | Sweep::Approvals
+            | Sweep::AgentDeadlines
             | Sweep::Finishes
             | Sweep::Subworkflows
             | Sweep::Fanouts
@@ -190,7 +194,12 @@ impl Sweep {
     pub fn has_lateness(self) -> bool {
         matches!(
             self,
-            Sweep::Deadlines | Sweep::Alerts | Sweep::Approvals | Sweep::Waits | Sweep::UrlWaits
+            Sweep::Deadlines
+                | Sweep::Alerts
+                | Sweep::Approvals
+                | Sweep::AgentDeadlines
+                | Sweep::Waits
+                | Sweep::UrlWaits
         )
     }
 }
@@ -246,5 +255,9 @@ mod tests {
         }
         assert_eq!(Sweep::Reap.scope(), Scope::Installation);
         assert_eq!(Sweep::Leases.scope(), Scope::Installation);
+        // Guarded on the parked shape it read, so two engines at once fail a
+        // task once.
+        assert_eq!(Sweep::AgentDeadlines.scope(), Scope::Installation);
+        assert!(Sweep::AgentDeadlines.has_lateness());
     }
 }

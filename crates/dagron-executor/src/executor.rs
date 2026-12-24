@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use anyhow::{bail, Result};
@@ -26,6 +26,10 @@ pub struct ExecOutput {
     /// How many bytes of the output's beginning the executor did not keep:
     /// `output` is its end ([`cap_output_after`]).
     pub dropped: usize,
+    /// What the backend itself knows broke the attempt (a Kubernetes end:
+    /// OOMKilled, Evicted, node lost, unschedulable), where it knows. The
+    /// engine prefers it to reading the output.
+    pub fault: Option<dagron_core::fault::Classification>,
 }
 
 /// Marker error for a task killed by its `timeout_secs` deadline — as opposed to
@@ -109,10 +113,29 @@ impl std::error::Error for ClaimLost {}
 #[derive(Clone, Debug, Default)]
 pub struct Stop(Arc<StopState>);
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct StopState {
     asked: AtomicBool,
     waiters: tokio::sync::Notify,
+    /// The longest grace the stop may give the task, in seconds: no bound
+    /// (`u64::MAX`) unless a stop asked within a budget
+    /// ([`Stop::request_within`]).
+    grace_cap: AtomicU64,
+    /// Told each time a stop is asked within a budget, so that a stop whose
+    /// grace is already running hears that its grace was cut
+    /// ([`Stop::cut_short`]).
+    capped: tokio::sync::Notify,
+}
+
+impl Default for StopState {
+    fn default() -> Self {
+        Self {
+            asked: AtomicBool::new(false),
+            waiters: tokio::sync::Notify::new(),
+            grace_cap: AtomicU64::new(u64::MAX),
+            capped: tokio::sync::Notify::new(),
+        }
+    }
 }
 
 impl Stop {
@@ -120,6 +143,55 @@ impl Stop {
     pub fn request(&self) {
         self.0.asked.store(true, Ordering::SeqCst);
         self.0.waiters.notify_waiters();
+    }
+
+    /// Ask the execution to stop, and to be gone within `budget`: the task's
+    /// grace is cut to it ([`ExecContext::stop_grace_secs`]), whatever the
+    /// task named. For work whose lease could not be renewed
+    /// ([`crate::fence`]), which must be gone before the lease can lapse.
+    /// The cap is set before the stop is asked, so that whoever wakes on the
+    /// stop reads it. A later, longer budget does not lift an earlier one.
+    /// A stop already giving the task its grace hears of the cut
+    /// ([`Stop::cut_short`]) and ends the task's grace at it.
+    pub fn request_within(&self, budget: Duration) {
+        self.0.grace_cap.fetch_min(budget.as_secs(), Ordering::SeqCst);
+        self.request();
+        self.0.capped.notify_waiters();
+    }
+
+    /// For a stop that gives the task `grace` from now: resolves once a
+    /// budget below `grace` has been set ([`Stop::request_within`]), at that
+    /// budget past now (at once where it has gone by), so that the stop ends
+    /// the task's grace there and kills it. Never resolves while no such
+    /// budget is set: a stop that was given its whole grace runs as before.
+    /// Made when the grace starts, as that is what the budget is counted
+    /// from. A shorter budget set while it already waits on one moves the
+    /// end earlier, still counted from when the grace started.
+    pub fn cut_short(&self, grace: Duration) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let state = self.0.clone();
+        let started = tokio::time::Instant::now();
+        async move {
+            loop {
+                // Made before the cap is read, as in `requested`.
+                let capped = state.capped.notified();
+                let cap = Duration::from_secs(state.grace_cap.load(Ordering::SeqCst));
+                if cap < grace {
+                    // Still listening: a later, shorter budget reads the cap
+                    // again on the next turn.
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(started + cap) => return,
+                        _ = capped => continue,
+                    }
+                }
+                capped.await;
+            }
+        }
+    }
+
+    /// The longest grace this stop gives, in seconds: `u64::MAX` where it
+    /// was not asked within a budget.
+    pub fn grace_cap_secs(&self) -> u64 {
+        self.0.grace_cap.load(Ordering::SeqCst)
     }
 
     pub fn is_requested(&self) -> bool {
@@ -155,18 +227,66 @@ impl Stop {
 ///
 /// The type has to reach the worker intact — re-wrapped with `anyhow!("{e}")`
 /// it is an ordinary failure. Carries the reason for the message.
-#[derive(Debug)]
+///
+/// It is made only by a constructor that names what the task waits on
+/// ([`Self::quota`], [`Self::sentinel`], [`Self::api`],
+/// [`Self::still_running`]), each beginning its reason as the engine reads it
+/// (`dagron_core::quota_wait::waiting_on`): no refusal reaches the engine
+/// unlabelled, to be taken for quota's by default.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Backpressure {
-    pub reason: String,
+    reason: String,
 }
 
 impl std::fmt::Display for Backpressure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "not started: {}", self.reason)
+        // What the engine reads a refusal's cause after
+        // (`dagron_core::quota_wait::waiting_on`).
+        write!(f, "{}{}", dagron_core::quota_wait::NOT_STARTED, self.reason)
     }
 }
 
 impl std::error::Error for Backpressure {}
+
+impl Backpressure {
+    /// A full quota refused the workload: `reason` as the API server put it.
+    pub fn quota(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
+    }
+
+    /// The task waits on its namespace's network sentinel (`why`): begun
+    /// with `dagron_core::quota_wait::SENTINEL_WAIT`.
+    pub fn sentinel(why: impl std::fmt::Display) -> Self {
+        Self {
+            reason: format!("{}: {why}", dagron_core::quota_wait::SENTINEL_WAIT),
+        }
+    }
+
+    /// The task waits on the backend's API (`why`: a read or write that
+    /// failed or had no answer, a workload that kept changing): begun with
+    /// `dagron_core::quota_wait::API_WAIT`.
+    pub fn api(why: impl std::fmt::Display) -> Self {
+        Self {
+            reason: format!("{}: {why}", dagron_core::quota_wait::API_WAIT),
+        }
+    }
+
+    /// An earlier attempt's workload is not provably gone (`why`): a wait on
+    /// the backend's API, not on a quota.
+    pub fn still_running(why: String) -> Self {
+        Self::api(format_args!(
+            "an earlier attempt of this task may still be running: {why}"
+        ))
+    }
+
+    /// The reason, begun with what the task waits on (without the
+    /// `not started: ` that [`std::fmt::Display`] puts before it).
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+}
 
 /// One incremental chunk of a running task's output, streamed for live tailing
 /// (fast-win #17). The executor emits these through a [`LogSink`] as output
@@ -1237,9 +1357,22 @@ pub struct ExecContext {
     /// A backend then stops and removes what this attempt made and returns
     /// [`ClaimLost`]. See [`Stop`].
     pub stop: Stop,
+    /// The action intent the task's run belongs to, where the engine found
+    /// the run's provenance mark holding (`db::action_run_intent`): what a
+    /// task needs to run as an action class's ServiceAccount
+    /// (`dagron-action-*`). `None` for every other task, and the Kubernetes
+    /// executor refuses such an account without it. The pod is not given it: the
+    /// executor asks only whether a mark was found.
+    pub action_intent: Option<String>,
 }
 
 impl ExecContext {
+    /// The wall clock this task gets: its `timeout_secs`, or the default for
+    /// its command, under the ceiling ([`effective_timeout_secs`]).
+    pub fn wall_clock_secs(&self) -> u64 {
+        effective_timeout_secs(self.timeout_secs, &self.command)
+    }
+
     /// The task's variables and its services': what a redactor of the
     /// attempt's output masks. A service's secret, and a variable of a
     /// service's that a sensitive name marks, are masked as the task's are.
@@ -1274,12 +1407,16 @@ impl ExecContext {
             forge_token: None,
             confinement: None,
             stop: Stop::default(),
+            action_intent: None,
         }
     }
 
     /// How long a task told to stop is given before it is killed: its own
     /// `CI_STEP_GRACE_SECS`, which is what `dagron-ci-exec` gives a step, or
-    /// [`DEFAULT_STOP_GRACE_SECS`]. Never more than [`MAX_STOP_GRACE_SECS`].
+    /// [`DEFAULT_STOP_GRACE_SECS`]. Never more than [`MAX_STOP_GRACE_SECS`],
+    /// nor than the budget of a stop asked within one
+    /// ([`Stop::request_within`]). Read it when the stop comes, not before:
+    /// that budget is set with the stop.
     pub fn stop_grace_secs(&self) -> u64 {
         self.env
             .iter()
@@ -1287,6 +1424,7 @@ impl ExecContext {
             .and_then(|e| e.value.trim().parse::<u64>().ok())
             .unwrap_or(DEFAULT_STOP_GRACE_SECS)
             .min(MAX_STOP_GRACE_SECS)
+            .min(self.stop.grace_cap_secs())
     }
 }
 
@@ -1831,7 +1969,7 @@ impl Executor for LocalExecutor {
                     checkout,
                     ctx.checkout_credential.as_ref(),
                     ctx.checkout_patch.as_deref(),
-                    effective_timeout_secs(ctx.timeout_secs),
+                    ctx.wall_clock_secs(),
                 )
                 .await
             }
@@ -1858,7 +1996,7 @@ impl Executor for LocalExecutor {
                         dir.path(),
                         ctx,
                         list,
-                        effective_timeout_secs(ctx.timeout_secs),
+                        ctx.wall_clock_secs(),
                     )
                     .await;
                     match got {
@@ -1874,6 +2012,19 @@ impl Executor for LocalExecutor {
                 scratch.remove().await;
             }
             return Err(e);
+        }
+        // A stop asked while the checkout ran (the claim lost, the engine
+        // stopping, the lease's fence) is heard here, before the command is
+        // started: nothing of the task runs once its claim is gone. A stop
+        // that comes after this is heard by the supervision, as before.
+        if ctx.stop.is_requested() {
+            if let Some(scratch) = scratch {
+                scratch.remove().await;
+            }
+            if let Some(actions) = actions {
+                actions.remove().await;
+            }
+            return Err(anyhow::Error::new(ClaimLost));
         }
         let mut env = ctx.env.clone();
         if let Some(dir) = &actions {
@@ -1911,6 +2062,7 @@ impl Executor for LocalExecutor {
             success: code == 0,
             output,
             dropped: 0,
+            fault: None,
         })
     }
 }
@@ -1920,9 +2072,42 @@ impl Executor for LocalExecutor {
 /// What a task gets when it names no `timeout_secs` of its own.
 pub const DEFAULT_TASK_TIMEOUT_SECS: u64 = 25;
 
+/// What a task that waits on a model or a tool gets where it names no
+/// `timeout_secs`: a task whose command is [`MCP_STEP_PROGRAM`], and a
+/// `type: agent` task's wait for its answer ([`agent_timeout_secs`]).
+pub use dagron_core::dag::LONG_CALL_TIMEOUT_SECS;
+
+/// The program whose tasks get [`LONG_CALL_TIMEOUT_SECS`] by default.
+pub const MCP_STEP_PROGRAM: &str = "dagron-step-mcp";
+
+/// Whether a task's command runs the MCP step: `command[0]`'s file name is
+/// `dagron-step-mcp` (a bare name or any path to it). A command that runs it
+/// through a shell (`sh -c "… && dagron-step-mcp"`) is not seen.
+pub fn is_mcp_step(command: &[String]) -> bool {
+    command
+        .first()
+        .map(std::path::Path::new)
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        == Some(MCP_STEP_PROGRAM)
+}
+
+/// The default wall clock of a task that names no `timeout_secs`: 15 minutes
+/// for the MCP step ([`is_mcp_step`]), whose tool call may well take longer
+/// than 25 s, and [`DEFAULT_TASK_TIMEOUT_SECS`] for every other. The one
+/// place that choice is made, asked wherever a clock is derived.
+pub fn default_timeout_secs(command: &[String]) -> u64 {
+    if is_mcp_step(command) {
+        LONG_CALL_TIMEOUT_SECS
+    } else {
+        DEFAULT_TASK_TIMEOUT_SECS
+    }
+}
+
 /// The wall clock a task actually gets: what it asked for, the default when it
-/// asked for nothing, and never more than `DAGRON_MAX_TASK_TIMEOUT_SECS` where
-/// that is set.
+/// asked for nothing ([`default_timeout_secs`]: 25 s, or 15 minutes for a task
+/// whose command is `dagron-step-mcp`), and never more than
+/// `DAGRON_MAX_TASK_TIMEOUT_SECS` where that is set.
 ///
 /// **Why a ceiling exists.** `timeout_secs` comes from the workflow, so before
 /// this the longest a task could run was whatever its author typed. That is
@@ -1939,14 +2124,24 @@ pub const DEFAULT_TASK_TIMEOUT_SECS: u64 = 25;
 /// A present-but-unusable value (unparseable, or `0`, which would time every task
 /// out instantly) is treated as unset and **said out loud once** — a ceiling that
 /// silently is not a ceiling is the failure this function exists to prevent.
-pub fn effective_timeout_secs(requested: Option<u64>) -> u64 {
-    // Read once. The two halves below are split out and pure so they can be tested
-    // for every input, which a function consulting a process-wide cache cannot be:
+pub fn effective_timeout_secs(requested: Option<u64>, command: &[String]) -> u64 {
+    clamp_to(requested, default_timeout_secs(command), ceiling())
+}
+
+/// How long a `type: agent` task waits for its answer, from its park: its
+/// `timeout_secs`, or [`LONG_CALL_TIMEOUT_SECS`] where it names none, never
+/// more than `DAGRON_MAX_TASK_TIMEOUT_SECS` where that is set.
+pub fn agent_timeout_secs(requested: Option<u64>) -> u64 {
+    clamp_to(requested, LONG_CALL_TIMEOUT_SECS, ceiling())
+}
+
+/// `DAGRON_MAX_TASK_TIMEOUT_SECS`, read once.
+fn ceiling() -> Option<u64> {
+    // Read once. The halves are split out and pure so they can be tested for
+    // every input, which a function consulting a process-wide cache cannot be:
     // the first test to run would fix the ceiling for all the others.
     static CEILING: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    let ceiling = *CEILING
-        .get_or_init(|| parse_ceiling(std::env::var("DAGRON_MAX_TASK_TIMEOUT_SECS").ok().as_deref()));
-    clamp_to(requested, ceiling)
+    *CEILING.get_or_init(|| parse_ceiling(std::env::var("DAGRON_MAX_TASK_TIMEOUT_SECS").ok().as_deref()))
 }
 
 /// `DAGRON_MAX_TASK_TIMEOUT_SECS` as a ceiling, or `None` for no ceiling.
@@ -1971,9 +2166,9 @@ fn parse_ceiling(raw: Option<&str>) -> Option<u64> {
     }
 }
 
-/// What the task asked for (or the default), never above the ceiling.
-fn clamp_to(requested: Option<u64>, ceiling: Option<u64>) -> u64 {
-    let wanted = requested.unwrap_or(DEFAULT_TASK_TIMEOUT_SECS);
+/// What the task asked for (or `default`), never above the ceiling.
+fn clamp_to(requested: Option<u64>, default: u64, ceiling: Option<u64>) -> u64 {
+    let wanted = requested.unwrap_or(default);
     match ceiling {
         Some(max) => wanted.min(max),
         None => wanted,
@@ -2026,8 +2221,9 @@ fn build_command(
 }
 
 /// Spawns `command[0]` with `command[1..]` as args.
-/// `timeout_secs` caps execution; falls back to [`DEFAULT_TASK_TIMEOUT_SECS`]
-/// (inside the 30 s lease) and is clamped by [`effective_timeout_secs`].
+/// `timeout_secs` caps execution; falls back to [`default_timeout_secs`] (25 s
+/// inside the 30 s lease, 15 minutes for `dagron-step-mcp`, renewed by the
+/// heartbeat) and is clamped by [`effective_timeout_secs`].
 /// `env` is layered on top of the inherited environment — or replaces it, where
 /// the pool isolates ([`crate::pool`]).
 /// The child leads a process group of its own, and at its timeout the group
@@ -2052,7 +2248,8 @@ pub async fn run_command(
 /// SIGTERM, given `grace`, sent SIGKILL, and its process reaped
 /// ([`crate::local_child`]): a timeout is said once that is done, and a stop
 /// as [`ClaimLost`], or as [`ClaimLost::unseen`] where the process was not
-/// seen to go.
+/// seen to go. `grace` is the task's own; a stop asked within a budget cuts
+/// it when the stop comes.
 #[derive(Clone, Copy)]
 pub(crate) struct Ending<'a> {
     pub(crate) stop: &'a Stop,
@@ -2110,11 +2307,18 @@ async fn supervise<T>(
         _ = ending.stop.requested() => Cut::Stopped,
     };
     // A process whose streams failed is told nothing first: it is killed.
+    // The grace is read now, not at dispatch: a stop asked within a budget
+    // cuts it ([`Stop::request_within`]).
     let grace = match cut {
         Cut::Failed(_) => Duration::ZERO,
-        Cut::TimedOut | Cut::Stopped => ending.grace,
+        Cut::TimedOut | Cut::Stopped => {
+            ending.grace.min(Duration::from_secs(ending.stop.grace_cap_secs()))
+        }
     };
-    let mut stopped = child.stop(grace).await;
+    // A budget set while the grace runs cuts it there: the cut is made now,
+    // as the grace starts.
+    let cut_short = ending.stop.cut_short(grace);
+    let mut stopped = child.stop_or_cut(grace, cut_short).await;
     // A timeout or a failure is not said while the process may still run:
     // it is held back until the process is seen gone, a stop is asked, or
     // the hold is out. A stop is bounded by the worker, which says it was
@@ -2173,7 +2377,7 @@ async fn run_command_until(
     if command.is_empty() {
         bail!("empty command");
     }
-    let secs = effective_timeout_secs(timeout_secs);
+    let secs = effective_timeout_secs(timeout_secs, command);
     if secs == 0 {
         bail!("timeout_secs must be >= 1 when provided");
     }
@@ -2286,7 +2490,7 @@ async fn run_command_streaming(
     if command.is_empty() {
         bail!("empty command");
     }
-    let secs = effective_timeout_secs(timeout_secs);
+    let secs = effective_timeout_secs(timeout_secs, command);
     if secs == 0 {
         bail!("timeout_secs must be >= 1 when provided");
     }
@@ -2353,7 +2557,14 @@ async fn run_command_streaming(
 
 #[cfg(test)]
 mod timeout_ceiling_tests {
-    use super::{clamp_to, parse_ceiling, DEFAULT_TASK_TIMEOUT_SECS};
+    use super::{
+        agent_timeout_secs, clamp_to, default_timeout_secs, is_mcp_step, parse_ceiling,
+        ExecContext, DEFAULT_TASK_TIMEOUT_SECS, LONG_CALL_TIMEOUT_SECS,
+    };
+
+    fn cmd(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| s.to_string()).collect()
+    }
 
     /// Unset must mean unlimited. A self-hosted engine runs on its owner's
     /// hardware, and a ceiling appearing there because the cloud wanted one would
@@ -2361,18 +2572,18 @@ mod timeout_ceiling_tests {
     #[test]
     fn no_ceiling_leaves_the_task_alone() {
         assert_eq!(parse_ceiling(None), None);
-        assert_eq!(clamp_to(Some(86_400), None), 86_400);
-        assert_eq!(clamp_to(None, None), DEFAULT_TASK_TIMEOUT_SECS);
+        assert_eq!(clamp_to(Some(86_400), DEFAULT_TASK_TIMEOUT_SECS, None), 86_400);
+        assert_eq!(clamp_to(None, DEFAULT_TASK_TIMEOUT_SECS, None), DEFAULT_TASK_TIMEOUT_SECS);
     }
 
     /// The point of the whole change: what a workflow asks for is a request, not a
     /// grant, once an operator has set a ceiling.
     #[test]
     fn a_ceiling_binds_the_request_and_the_default() {
-        assert_eq!(clamp_to(Some(86_400), Some(600)), 600);
-        assert_eq!(clamp_to(Some(5), Some(600)), 5, "under the ceiling is untouched");
-        assert_eq!(clamp_to(None, Some(10)), 10, "the default is clamped too");
-        assert_eq!(clamp_to(None, Some(600)), DEFAULT_TASK_TIMEOUT_SECS);
+        assert_eq!(clamp_to(Some(86_400), DEFAULT_TASK_TIMEOUT_SECS, Some(600)), 600);
+        assert_eq!(clamp_to(Some(5), DEFAULT_TASK_TIMEOUT_SECS, Some(600)), 5, "under the ceiling is untouched");
+        assert_eq!(clamp_to(None, DEFAULT_TASK_TIMEOUT_SECS, Some(10)), 10, "the default is clamped too");
+        assert_eq!(clamp_to(None, DEFAULT_TASK_TIMEOUT_SECS, Some(600)), DEFAULT_TASK_TIMEOUT_SECS);
     }
 
     /// A ceiling that silently is not a ceiling is the failure this exists to
@@ -2386,6 +2597,58 @@ mod timeout_ceiling_tests {
         }
         assert_eq!(parse_ceiling(Some("600")), Some(600));
         assert_eq!(parse_ceiling(Some("  600  ")), Some(600), "whitespace is trimmed");
+    }
+
+    /// The MCP step is seen by `command[0]`'s file name alone, at any path;
+    /// through a shell, or under another name, it is not.
+    #[test]
+    fn an_mcp_step_gets_the_long_default() {
+        for seen in [
+            cmd(&["dagron-step-mcp"]),
+            cmd(&["/usr/local/bin/dagron-step-mcp", "--server", "x"]),
+            cmd(&["./dagron-step-mcp"]),
+        ] {
+            assert!(is_mcp_step(&seen), "{seen:?}");
+            assert_eq!(default_timeout_secs(&seen), LONG_CALL_TIMEOUT_SECS);
+        }
+        for unseen in [
+            cmd(&["sh", "-c", "x && dagron-step-mcp"]),
+            cmd(&["dagron-step-mcp-x"]),
+            cmd(&[]),
+            cmd(&["mcp"]),
+        ] {
+            assert!(!is_mcp_step(&unseen), "{unseen:?}");
+            assert_eq!(default_timeout_secs(&unseen), DEFAULT_TASK_TIMEOUT_SECS);
+        }
+        assert_eq!(LONG_CALL_TIMEOUT_SECS, 900);
+    }
+
+    /// The long default is a default: the ceiling binds it, and a task that
+    /// names its own clock gets that.
+    #[test]
+    fn the_long_default_is_clamped_and_a_named_clock_wins() {
+        assert_eq!(clamp_to(None, LONG_CALL_TIMEOUT_SECS, Some(600)), 600);
+        assert_eq!(clamp_to(Some(30), LONG_CALL_TIMEOUT_SECS, None), 30);
+        assert_eq!(clamp_to(None, LONG_CALL_TIMEOUT_SECS, None), LONG_CALL_TIMEOUT_SECS);
+    }
+
+    /// Assumes no DAGRON_MAX_TASK_TIMEOUT_SECS in this test binary, as the
+    /// tests above do of the process.
+    #[test]
+    fn an_agent_s_wait_is_the_long_default_unless_named() {
+        assert_eq!(agent_timeout_secs(None), LONG_CALL_TIMEOUT_SECS);
+        assert_eq!(agent_timeout_secs(Some(120)), 120);
+        assert_eq!(agent_timeout_secs(Some(7_200)), 7_200);
+    }
+
+    #[test]
+    fn a_context_s_wall_clock_reads_its_command() {
+        let mcp = ExecContext::new(cmd(&["dagron-step-mcp"]), None, None);
+        assert_eq!(mcp.wall_clock_secs(), LONG_CALL_TIMEOUT_SECS);
+        let named = ExecContext::new(cmd(&["dagron-step-mcp"]), Some(90), None);
+        assert_eq!(named.wall_clock_secs(), 90);
+        let plain = ExecContext::new(cmd(&["true"]), None, None);
+        assert_eq!(plain.wall_clock_secs(), DEFAULT_TASK_TIMEOUT_SECS);
     }
 }
 
@@ -2558,6 +2821,39 @@ mod tests {
         assert_eq!(with("soon"), DEFAULT_STOP_GRACE_SECS);
     }
 
+    /// A stop asked within a budget cuts the task's grace to it, the
+    /// shortest budget asked holding; and whoever wakes on the stop reads
+    /// the cut grace.
+    #[tokio::test]
+    async fn a_stop_within_a_budget_cuts_the_grace_to_it() {
+        let mut ctx = ExecContext::new(vec!["true".into()], None, None);
+        ctx.env.push(dagron_core::dag::EnvVar {
+            name: ENV_STEP_GRACE.into(),
+            value: "600".into(),
+            value_from: None,
+        });
+        assert_eq!(ctx.stop.grace_cap_secs(), u64::MAX);
+        assert_eq!(ctx.stop_grace_secs(), 600);
+        let ctx = Arc::new(ctx);
+        let woken = tokio::spawn({
+            let ctx = Arc::clone(&ctx);
+            async move {
+                ctx.stop.requested().await;
+                ctx.stop_grace_secs()
+            }
+        });
+        tokio::task::yield_now().await;
+        ctx.stop.request_within(Duration::from_secs(5));
+        assert_eq!(tokio::time::timeout(Duration::from_secs(5), woken).await.unwrap().unwrap(), 5);
+        ctx.stop.request_within(Duration::from_secs(30));
+        assert_eq!(ctx.stop.grace_cap_secs(), 5, "a longer budget does not lift a shorter");
+        assert_eq!(ctx.stop_grace_secs(), 5);
+        // A grace shorter than the budget is the task's own.
+        let short = ExecContext::new(vec!["true".into()], None, None);
+        short.stop.request_within(Duration::from_secs(30));
+        assert_eq!(short.stop_grace_secs(), DEFAULT_STOP_GRACE_SECS);
+    }
+
     /// The fence, in one predicate. Only a strictly lower attempt is a
     /// predecessor — every other answer here is a way to delete live work.
     #[test]
@@ -2726,6 +3022,7 @@ mod tests {
             forge_token: None,
             confinement: None,
             stop: Stop::default(),
+            action_intent: None,
         };
 
         let out = LocalExecutor::default().execute(&ctx).await.unwrap();
@@ -2789,6 +3086,7 @@ mod tests {
             forge_token: None,
             confinement: None,
             stop: Stop::default(),
+            action_intent: None,
         };
         let err = LocalExecutor::default().execute(&ctx).await.expect_err("must time out");
         assert!(err.is::<TimeoutError>(), "streaming timeout must be a TimeoutError, got: {err}");
@@ -2865,6 +3163,163 @@ mod tests {
                 "reaped before the execution returned (streamed: {streamed}): {:?}",
                 std::fs::read_to_string(format!("/proc/{pid}/stat"))
             );
+        }
+    }
+
+    /// A cut already waiting on one budget hears a shorter one set later in
+    /// the same grace, and ends at it, counted from when the grace started.
+    #[tokio::test(start_paused = true)]
+    async fn a_shorter_budget_during_a_cut_ends_it_sooner() {
+        let stop = Stop::default();
+        let started = tokio::time::Instant::now();
+        let cut = tokio::spawn(stop.cut_short(Duration::from_secs(60)));
+        stop.request_within(Duration::from_secs(20));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!cut.is_finished(), "waits on the 20 s budget");
+        stop.request_within(Duration::from_secs(2));
+        cut.await.unwrap();
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_secs(2) && took < Duration::from_secs(3),
+            "ended at the 2 s budget, not the 20 s one: {took:?}"
+        );
+    }
+
+    /// A stop asked before the command starts (here, before the execution;
+    /// in life, while its checkout ran) starts nothing: the claim is gone,
+    /// and the command never runs, on either path.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stop_asked_before_the_command_starts_runs_nothing() {
+        for streamed in [false, true] {
+            let marker =
+                std::env::temp_dir().join(format!("m54-unrun-{}", uuid::Uuid::new_v4()));
+            let mut ctx = ExecContext::new(
+                vec!["sh".into(), "-c".into(), format!("touch {}", marker.display())],
+                Some(60),
+                None,
+            );
+            let (tx, _rx) = mpsc::unbounded_channel::<LogChunk>();
+            if streamed {
+                ctx.log_sink =
+                    Some(LogSink::new(tx, "t".into(), 1, crate::redact::Redactor::default()));
+            }
+            ctx.stop.request();
+            let err = LocalExecutor::default()
+                .execute(&ctx)
+                .await
+                .expect_err("a stopped task has no result of its own");
+            assert!(
+                err.is::<ClaimLost>() && !err.is::<TeardownUnseen>(),
+                "the claim is gone, and nothing was started: {err:#}"
+            );
+            assert!(!marker.exists(), "the command never ran (streamed: {streamed})");
+        }
+    }
+
+    /// A shell that ignores SIGTERM, and writes its pid to `pid_file` once it
+    /// does, so that a test asks its stop only after the trap is in place.
+    fn ignoring_term(pid_file: &std::path::Path) -> String {
+        format!("trap '' TERM; echo $$ > {}; while :; do sleep 1; done", pid_file.display())
+    }
+
+    /// Waits, for at most 10 s, until the shell of [`ignoring_term`] has
+    /// written its pid, then removes the file.
+    async fn ignoring_term_by(pid_file: &std::path::Path) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while std::fs::read_to_string(pid_file).map_or(true, |p| p.trim().is_empty()) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the task trapped TERM within 10 s");
+        let _ = std::fs::remove_file(pid_file);
+    }
+
+    /// A local task that names a long grace and ignores SIGTERM is killed
+    /// within the budget of a stop asked within one: the grace is read when
+    /// the stop comes, not when the task was dispatched.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_local_task_stopped_within_a_budget_is_killed_within_it() {
+        for streamed in [false, true] {
+            let pid_file =
+                std::env::temp_dir().join(format!("m54-budget-{}.pid", uuid::Uuid::new_v4()));
+            let mut ctx = ExecContext::new(
+                vec!["sh".into(), "-c".into(), ignoring_term(&pid_file)],
+                Some(600),
+                None,
+            );
+            ctx.env.push(dagron_core::dag::EnvVar {
+                name: ENV_STEP_GRACE.into(),
+                value: "600".into(),
+                value_from: None,
+            });
+            let (tx, _rx) = mpsc::unbounded_channel::<LogChunk>();
+            if streamed {
+                ctx.log_sink =
+                    Some(LogSink::new(tx, "t".into(), 1, crate::redact::Redactor::default()));
+            }
+            let stop = ctx.stop.clone();
+            let run = tokio::spawn(async move { LocalExecutor::default().execute(&ctx).await });
+            ignoring_term_by(&pid_file).await;
+            let asked = std::time::Instant::now();
+            stop.request_within(Duration::from_secs(1));
+            let err = tokio::time::timeout(Duration::from_secs(20), run)
+                .await
+                .expect("killed within the budget, not the task's 600 s grace")
+                .unwrap()
+                .expect_err("a stopped task has no result of its own");
+            let took = asked.elapsed();
+            assert!(err.is::<ClaimLost>(), "{err:#}");
+            assert!(took >= Duration::from_secs(1), "it was given the budget: {took:?}");
+            assert!(took < Duration::from_secs(10), "and no more (streamed: {streamed}): {took:?}");
+        }
+    }
+
+    /// A stop already giving a task its long grace, whether asked or the
+    /// task's own timeout, is cut by a budget set after it began: the task is
+    /// killed at the budget, not at the end of the grace it was given.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_budget_set_during_a_stop_cuts_the_grace_already_running() {
+        for timed_out in [false, true] {
+            let pid_file =
+                std::env::temp_dir().join(format!("m54-cut-{}.pid", uuid::Uuid::new_v4()));
+            let mut ctx = ExecContext::new(
+                vec!["sh".into(), "-c".into(), ignoring_term(&pid_file)],
+                Some(if timed_out { 1 } else { 600 }),
+                None,
+            );
+            ctx.env.push(dagron_core::dag::EnvVar {
+                name: ENV_STEP_GRACE.into(),
+                value: "600".into(),
+                value_from: None,
+            });
+            let stop = ctx.stop.clone();
+            let run = tokio::spawn(async move { LocalExecutor::default().execute(&ctx).await });
+            if timed_out {
+                // Past its timeout: in its grace, which no stop began.
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                let _ = std::fs::remove_file(&pid_file);
+            } else {
+                ignoring_term_by(&pid_file).await;
+                stop.request();
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            assert!(!run.is_finished(), "still in its grace (timed out: {timed_out})");
+            let asked = std::time::Instant::now();
+            stop.request_within(Duration::from_secs(1));
+            let err = tokio::time::timeout(Duration::from_secs(20), run)
+                .await
+                .expect("killed within the budget, not the 600 s grace it was being given")
+                .unwrap()
+                .expect_err("a stopped task has no result of its own");
+            let took = asked.elapsed();
+            assert!(took < Duration::from_secs(10), "(timed out: {timed_out}): {took:?}");
+            if !timed_out {
+                assert!(err.is::<ClaimLost>(), "{err:#}");
+            }
         }
     }
 
@@ -3004,7 +3459,7 @@ mod tests {
     /// given back for a dispatch nobody vouched had created no workload.
     #[test]
     fn backpressure_is_carried_by_its_type_not_its_text() {
-        let err = anyhow::Error::new(Backpressure { reason: "the namespace quota is full".into() });
+        let err = anyhow::Error::new(Backpressure::quota("the namespace quota is full"));
         assert!(err.is::<Backpressure>());
         assert!(!err.is::<TimeoutError>(), "a refusal to start is not a deadline kill");
         assert_eq!(err.to_string(), "not started: the namespace quota is full");
@@ -3012,6 +3467,17 @@ mod tests {
         let reformatted = anyhow::anyhow!("{err}");
         assert_eq!(reformatted.to_string(), err.to_string());
         assert!(!reformatted.is::<Backpressure>(), "the text alone must not carry the meaning");
+
+        // Each constructor begins its reason as the engine reads it.
+        use dagron_core::quota_wait::{waiting_on, WaitingOn};
+        let read = |b: Backpressure| waiting_on(&b.to_string());
+        let quota = Backpressure::quota("exceeded quota: q");
+        assert_eq!(read(quota), WaitingOn::Quota);
+        let sentinel = Backpressure::sentinel("it moved");
+        assert_eq!(read(sentinel), WaitingOn::Sentinel);
+        assert_eq!(read(Backpressure::api("no answer")), WaitingOn::Api);
+        let earlier = Backpressure::still_running("no answer".into());
+        assert_eq!(read(earlier), WaitingOn::Api);
     }
 
     /// A plain non-zero exit is NOT a timeout — it stays a normal failure so the
@@ -3048,6 +3514,7 @@ mod tests {
             forge_token: None,
             confinement: None,
             stop: Stop::default(),
+            action_intent: None,
         };
         let out = LocalExecutor::default().execute(&ctx).await.unwrap();
         assert!(out.success);
@@ -3080,6 +3547,7 @@ mod tests {
             forge_token: None,
             confinement: None,
             stop: Stop::default(),
+            action_intent: None,
         };
         let out = LocalExecutor::default().execute(&ctx).await.unwrap();
         assert!(out.success);
@@ -4808,6 +5276,7 @@ mod tests {
             forge_token: None,
             confinement: None,
             stop: Stop::default(),
+            action_intent: None,
         };
         let out = LocalExecutor::default().execute(&ctx).await.unwrap();
         assert!(!out.success);
@@ -4844,6 +5313,7 @@ mod tests {
             forge_token: None,
             confinement: None,
             stop: Stop::default(),
+            action_intent: None,
         };
         let out = LocalExecutor::default().execute(&ctx).await.unwrap();
         assert!(!out.success);

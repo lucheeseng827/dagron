@@ -18,6 +18,9 @@ component) — which also covers why the coupling is the wire and not the linker
 
 ---
 
+> Choosing between a window, a cursor, a batch source, a long-running task
+> and a conversation for a stateful job: [STATEFUL.md](STATEFUL.md).
+
 ## 0. Where the plan JSON actually comes from
 
 This is the question every integration hits first, so it comes before the cases.
@@ -128,7 +131,7 @@ The cases below reference these by name.
 | **S8** | **Ordering choice** | `derived` (parallel; exact **only** when you supply `graph`) vs `sequential` (chain in plan order; always correct). | `options.ordering`, console checkbox |
 | **S9** | **Command template** | Per-model argv as `sh -c`, with `{{ model }}`, `{{ unit }}`, `{{ partitions }}` (comma-joined). Required — the component refuses to guess one. | `options.command_template` |
 | **S10** | **Partition-scoped unit** | `unit: partitions[…]` instead of `full_model`, for models hinted `incremental` in `materializations.json`. Un-hinted models widen to full — deliberately, because over-rebuild is safe. | `materializations.json` |
-| **S11** | **Restatement** | Replan specific partitions of one model, ignoring fingerprints entirely. Never reads or writes state. | `freshet restate --model --partitions` |
+| **S11** | **Restatement** | Replan specific partitions of one model, whatever the fingerprints say. Never writes them, and reads them only where it is to refuse SQL that they do not have (`--committed-in`). | `freshet restate --model --partitions` |
 | **S12** | **Commit discipline** | `--commit` advances the snapshot. Only after the run actually succeeded. | `freshet plan --commit` |
 | **S13** | **Empty plan → 422** | Well-formed request, nothing to rebuild, no run to make of it. Not a client error. | all submit paths |
 | **S14** | **Console review gate** | A plan runs from the console only through Pending (S19): the page explains the exact bytes a gate binds and approves their hash — you cannot run a plan nobody read. The paste box is the explain-only Scratchpad. | `/state` tab |
@@ -137,7 +140,8 @@ The cases below reference these by name.
 | **S17** | **Envelope assembly** | Manifest + `freshet plan --json` + provenance tags → one ordinary envelope file. Nothing is assembled by hand. | `dagron-state envelope` |
 | **S18** | **Bound approval** | A CI run's `review` gate binds `plan/state-envelope.json`; `apply` runs those exact bytes or nothing, then parks on the rebuild run instead of holding a worker for it. | `type: approval` + `binds`, `defer` |
 | **S19** | **Pending-plan view** | `/state` lists state-plan gates waiting for a decision, opens the bound envelope, explains it, approves by digest; **Applied** lists every rebuild a plan made, and who let it through. | console, on shipped APIs |
-| **S20** | **Auto-approval** | A target's manifest says which plans apply with no person: at most N models, no warning, not a restatement. `nothing` / `small` / `rebuilds`, for a `when:`. | `auto_approve`, `dagron-state verdict` |
+| **S20** | **Auto-approval** | A target's manifest says which plans apply with no person: at most N models, no warning (its own or the planner's), not a restatement. `nothing` / `small` / `rebuilds`, for a `when:`. | `auto_approve`, `dagron-state verdict` |
+| **S21** | **Check after a rebuild** | Each table the plan rebuilt is compared with its model's SQL run again, over the plan's own partitions: one task per model, exit 2 on a difference. Shows that the rebuild landed, not that the SQL is right. | `freshet plan --check`, `dagron-state check`, `POST /checks/submit` |
 
 ---
 
@@ -198,7 +202,8 @@ the command:
 **Pain:** an upstream *source table* was corrected. No SQL changed, so no fingerprint
 moved, so **S2** correctly plans nothing — but the data is wrong.
 **dagron:** **S11**. `freshet restate` ignores fingerprint state entirely and never
-touches it, so it is safe to run from anywhere:
+touches it. Run it at the commit whose SQL is in the warehouse, since from another one the
+state would not know whose rows it wrote:
 ```sh
 freshet restate --project ./models --model fct_events --partitions 2026-09-01,2026-09-02 --json \
   | dagron-state explain -
@@ -261,7 +266,7 @@ A standalone deployment **must** supply its own — do not expose it open.
 ### DP-7 — Detect a planner contract drift before it reaches prod
 **Pain:** you upgraded `freshet` and the plan JSON no longer deserializes.
 **dagron:** `GET /api/state/contract` reports the wire revision this dagron build
-reads (`planner-embed/7` as of this writing). Assert it in CI against your planner version. The DTOs are
+reads (`planner-embed/11` as of this writing). Assert it in CI against your planner version. The DTOs are
 deliberately duplicated on the dagron side, guarded by `WIRE_CONTRACT_VERSION` plus a
 fixture captured verbatim from the real CLI — if a contract test fails, the contract
 moved; fix `wire.rs` and bump, **do not** edit the fixture to match the code.
@@ -316,7 +321,10 @@ and its partitions.
 the model count and, **when you pass `graph`**, the pruning percentage. The
 percentage appears *only* with `graph` — the plan alone cannot see the models it did
 not select, and claiming a saving it cannot measure would undercut the one number
-worth reporting.
+worth reporting. Where the team records what its rebuilds took — the
+[`examples/state`](../examples/state/README.md) pipeline's `record` job does, from
+each rebuild's run (`dagron-state costs`) — the plan is priced in seconds too, model
+by model, beside the rate card.
 
 ### SRE-2 — Cap the blast radius of a submitted plan
 **Pain:** a compiled plan could expand into more tasks than the cluster should take.
@@ -397,8 +405,8 @@ successful run and subsequent plans are minimal.
 
 > **Status: built.** The target manifest, `dagron-state validate`, `envelope` and
 > `verdict`, the [`examples/state`](../examples/state/README.md) pipeline —
-> restatements, auto-approval and a parked `apply` included — provenance on every
-> envelope, and the console's Pending tab exist and are tested.
+> restatements, auto-approval, a parked `apply` and the check after it included —
+> provenance on every envelope, and the console's Pending tab exist and are tested.
 
 §0's loop has no person in it: merge, plan, submit, commit. That is right for most
 changes and wrong for the ones a data owner should see first — a 300-model rebuild,
@@ -441,23 +449,36 @@ pasted runs.
 merge to main
    │   dagron-ci pipeline `state-prod` — concurrency key `state-prod`: one run at a time
    ▼
- plan ─────────────► plan_result ─► review ────────────► apply ───────────────► commit
- freshet plan --sql   nothing        type: approval       verdict again,        re-plan must match,
- + target manifest    small ──┐      binds the envelope   sha256sum -c          freshet plan --commit,
- → state-envelope.json rebuilds│     (rebuilds only)      POST /plans/submit,   push state.json
- → explain.md, verdict         │            ▲             park on the run
-                               └────────────┼──────────►
+ plan ─────────────► plan_result ─► review ────────────► apply ────────────► verify ─────────────► commit
+ freshet plan --sql   nothing        type: approval       verdict again,      sha256sum -c,         re-plan must match,
+ + target manifest    small ──┐      binds the envelope   sha256sum -c        POST /checks/submit,  freshet plan --commit,
+ → state-envelope.json rebuilds│     and the check        POST /plans/submit, park on the run       push state.json
+ → state-check.json            │     (rebuilds only)      park on the run
+ → explain.md, verdict         │            ▲                  │
+                               └────────────┼──────────►       └────────────────────► record
               console State plans: Pending → the plan, explained → Approve with its hash
+                                                         dagron-state costs, freshet cost record,
+                                                         push costs.json
 ```
 
-S16–S20 are in the [cheat-sheet](#mechanism-cheat-sheet).
+S16–S21 are in the [cheat-sheet](#mechanism-cheat-sheet). `record` closes the
+estimate's loop: dagron stamps when each task's attempt began (`started_at`, at its
+claim) beside when it ended, `dagron-state costs` reads the succeeded rebuild back
+into a run of each model, and `freshet cost record` adds them to prod's `costs.json`,
+which `plan` fetches before the next plan, so it is priced in seconds as well as by
+the rate card. It runs after a restatement too. It reads the file and its version
+(its ETag) and puts it back only over that version, so a run recorded in between, by
+hand, fails the upload rather than being lost, and a retry reads it; only a missing
+file (a 404) is "none yet", so an error reading it can never replace the record with
+this rebuild's runs alone. And it records a rebuild once: the upload names the run, so
+a retry after it finds that, as it finds the marker the job leaves last.
 
 ### S16 — The target manifest
 
 ```yaml
 # .dagron/state/prod.yaml — one per deploy target, named after it
 target: prod
-contract: planner-embed/7        # the wire revision this target's plans are made in (DP-7)
+contract: planner-embed/8        # the wire revision this target's plans are made in (DP-7)
 graph: state-graph.json          # optional {model: [upstreams]}, from the repository root: the pruning %
 options:                         # the envelope's `options`, verbatim: CompileOptions
   workflow_name: state-plan-prod
@@ -556,13 +577,14 @@ included — which `dagron-ci validate` passes through unchecked.
 
 | Job | What it does |
 |---|---|
-| `plan` | `dagron-state validate`; pulls the target's committed state and runs `freshet plan --sql` — or, for a dispatch, `freshet restate --sql` of the model and partitions it names; `dagron-state envelope` with the provenance; `dagron-state verdict` (S20); uploads `state-envelope.json`, `explain.md` and the verdict, and for a `small` one `auto-approved.sha256`, the envelope's digest in the form `sha256sum -c` reads |
+| `plan` | `dagron-state validate`; pulls the target's committed state and runs `freshet plan --sql` — or, for a dispatch, `freshet restate --sql` of the model and partitions it names; `dagron-state envelope` with the provenance; `dagron-state verdict` (S20); joins what `--check` wrote with the envelope's own connection into `state-check.json` (S21), and compiles it, so one that cannot run is found before the review; uploads `state-envelope.json`, `state-check.json`, `explain.md` and the verdict, and for a `small` one `auto-approved.sha256`, the digests of the envelope and the check in the form `sha256sum -c` reads |
 | `plan_result` | a `command:` job printing the verdict — only a command job's output reaches a later `when:` |
-| `review` | `type: approval`, `binds: ["plan/state-envelope.json"]`, `not_triggerer: true`; only for `rebuilds` |
-| `apply` | `trigger_rule: none_failed`, `when: … != nothing`; decides the verdict again on the envelope it fetched, and checks it against the digest that verdict calls for — `review/approved.sha256` for `rebuilds`, `plan/auto-approved.sha256` for `small`; `POST /api/state/plans/submit`; writes the rebuild run's id as `apply/rebuild-run`; prints `dagron::handle=<run id>` and **parks** (`defer`). A retry reruns the rebuild's failed models rather than submitting the plan again |
-| `commit` | re-plans at the same commit, refuses unless the model set is the approved one, then `freshet plan --commit` and pushes the state. Not for a dispatch: dagron leaves it out of a restatement's run |
+| `review` | `type: approval`, `binds: ["plan/state-envelope.json", "plan/state-check.json"]`, `not_triggerer: true`; only for `rebuilds` |
+| `apply` | `trigger_rule: none_failed`, `when: … != nothing`; decides the verdict again on the envelope it fetched, and checks it and the check against the digests that verdict calls for — `review/approved.sha256` for `rebuilds`, `plan/auto-approved.sha256` for `small`; `POST /api/state/plans/submit`; has prod's state owe what the plan rebuilds just before that, under the plan's name (`plan/round`), unless it is a restatement; refuses if another plan has written that state since, on a retry too, but for one whose rebuild has succeeded or still runs, which writes nothing and is only waited for; writes the rebuild run's id as `apply/rebuild-run`, with the name of the plan it is for (`plan/round`) under it; prints `dagron::handle=<run id>` and **parks** (`defer`). A retry reruns the rebuild's failed models rather than submitting the plan again. A rerun of every job makes a new plan, whose rebuild is a new run |
+| `verify` | after `apply`, a restatement's too; checks the same digests; `POST /api/state/checks/submit`; writes the check run's id as `verify/check-run`, and parks on it as `apply` does. A retry makes every comparison again. With nothing to compare it says so, and succeeds |
+| `commit` | after `verify`; refuses unless prod's state is the one `apply` left for this plan (a retry that finds its own commit there succeeds), re-plans at the same commit against the state the plan was made from (`plan/planned-state.json`), refuses unless the model set is the approved one, then `freshet plan --commit` and pushes the state. Not for a dispatch: dagron leaves it out of a restatement's run |
 
-`apply` and `commit` depend on `plan_result` directly, since dagron refuses a
+`apply`, `verify` and `commit` depend on `plan_result` directly, since dagron refuses a
 `when:` that reads a task it does not depend on. dagron skips a task whose
 dependency was skipped, unless its `trigger_rule` says otherwise; `apply` says
 `none_failed`, so it runs past a gate its `when:` skipped (`small`) and is still
@@ -579,6 +601,10 @@ bounds the rebuild, and with `defer.http.cancel` a rebuild past it — or one wh
 pipeline run is cancelled — is cancelled too, rather than left writing to the
 warehouse with nobody watching.
 
+**`verify` decides whether the rebuild counts.** `commit` waits for it, so a table that is
+not what its SQL gives leaves committed state where it was, and the next plan rebuilds
+the same models (S21, below).
+
 **A restatement takes the same path.** Data corrected under SQL that did not change
 moves no fingerprint, so no merge will ever plan it (S11). The pipeline takes a
 `dispatch` naming the model and its partitions:
@@ -590,11 +616,20 @@ dagron-ci run --remote --repo github.com/acme/analytics --ref refs/heads/main \
 ```
 
 `plan` runs `freshet restate` instead of `freshet plan`, and envelopes it with
-`--restate`; the review and the apply are the same, the bound bytes are what runs;
+`--restate`; the review, the apply and the check are the same, the bound bytes are what runs;
 and `commit` has `{{ ci_event }} != dispatch` in its `when:`, which dagron settles as
-it builds the run, so a restatement's run has no commit task at all — it neither
-reads nor advances committed state. It waits its turn on the target's concurrency
+it builds the run, so a restatement's run has no commit task at all, and it does not
+write committed state. It waits its turn on the target's concurrency
 key, as a merge's plan does, so the two never rebuild the same tables at once.
+
+It runs the SQL that is committed, or it does not run. `plan` refuses to restate a model
+with a change that prod does not have, because its plan was rejected or its rebuild did not
+finish: the table would hold rows of SQL that the state knows nothing of, and a revert of the
+change would plan nothing. Apply the change first, or revert it. The same goes for a model
+that is rebuilt because it reads the restated one, for one that only follows a rename (no plan
+rebuilds it, but its SQL reads another table), and for one that the state owes a rebuild, since
+the plan that owes it may yet be committed. `freshet restate --committed-in` decides it.
+
 The starters test asks dagron's own `when:` evaluator that `commit` runs after a
 merge's rebuild and is absent after a dispatch.
 
@@ -604,7 +639,7 @@ What it needs from the deployment:
   SQLite dagron answers 501 to approving a gate that binds anything
   ([`ONE_NODE.md`](ONE_NODE.md)).
 - **`artifact_api` is the engine operator's to offer** (`DAGRON_ARTIFACT_API_URL`).
-- **The engine polls dagron's own API for `apply`'s park.** `defer.http` refuses
+- **The engine polls dagron's own API for `apply`'s and `verify`'s parks.** `defer.http` refuses
   private addresses unless the operator names the host in
   `DEFER_HTTP_ALLOW_HOSTS` — a `dagron-api` inside the cluster needs that line.
   The poll's credential is the environment's `state_api_authorization` secret,
@@ -613,7 +648,16 @@ What it needs from the deployment:
   to rotate.
 - **A failed rebuild is recovered by rerunning the CI run's failed jobs**
   (`POST /ci/v1/runs/{id}/rerun`). The approved gate is not asked again, `apply`
-  reruns the rebuild's failed models and parks on them, and `commit` follows.
+  reruns the rebuild's failed models and parks on them, and `verify` and `commit`
+  follow. Once a later merge's `apply` has written the state, `apply` and `commit` refuse:
+  the later plan had what this one owed. Do not rerun every job of a merge's run then. That
+  is a plan of the older commit, and applying it puts prod back. A restatement owes nothing, so
+  no later plan rebuilds a model on its account: where another plan wrote the state before it
+  was done, dispatch it again, at main. Every job of its own run would plan the older commit,
+  and leave out a model that reads the restated one since.
+- **`verify` needs a dagron-api that compiles checks** (`GET /api/state/contract` names
+  a `check_contract`), a `dagron-step-sql` that knows `PARITY_EXCLUDE`, and a `freshet`
+  with `--check`.
 
 ### S19 — The view
 
@@ -646,7 +690,9 @@ Opening one (`/state/?run=<run_id>&task=<task_id>`):
 6. **Approves or rejects**, with a comment: `POST /api/runs/{run}/tasks/{task}/approve`
    with `{"digests": {"plan/state-envelope.json": "<the hash from step 2>"}}`. The
    hash sent is of the bytes the reviewer just read, so no one runs a plan nobody
-   read — by construction, rather than by clearing state on every edit.
+   read — by construction, rather than by clearing state on every edit. A second bound
+   file, the check (S21), is approved by the digest the listing gives for it: this page
+   does not show it, so open it from the run's artifacts.
 7. **Follows through**: the pipeline run's jobs and their statuses, and the rebuild
    run once `apply` has written `rebuild-run`.
 
@@ -656,7 +702,9 @@ and who let each one through. Pending shows what waits; a plan the target's
 
 - **Which runs.** dagron-api records every run `POST /api/state/plans/submit` makes
   with the trigger source `plan`, and `GET /api/runs?source=plan` lists them —
-  whoever submitted them, the pipeline's `apply` or a person with a token.
+  whoever submitted them, the pipeline's `apply` or a person with a token. A move's
+  run is recorded the same way, and is in the list with the models it copied. A check's
+  is too, and is left out: it applied nothing.
 - **What each was.** `GET /api/runs/specs` reads the page's specs in one call.
   Every task's `input` carries its model and the plan's provenance (S15, S17), so a
   row says rebuild or restatement, the target, the commit and repository (linked to
@@ -702,13 +750,17 @@ each reason on stderr, for the job's log:
 | Verdict | When | What runs |
 |---|---|---|
 | `nothing` | the plan rebuilds no model | nothing past `plan_result`; the run ends green |
-| `small` | at most `max_models` models, no warning, not a restatement, not cold | `apply` and `commit`, with no `review` |
-| `rebuilds` | anything else, each reason named — over the bound, a widened write, statements that are not atomic, a restatement, a cold plan, or no `auto_approve` at all | `review`, then `apply` and `commit` once someone approves |
+| `small` | at most `max_models` models, no warning, not a restatement, not cold | `apply`, `verify` and `commit`, with no `review` |
+| `rebuilds` | anything else, each reason named — over the bound, a widened write, statements that are not atomic, a warning from the planner, a restatement, a cold plan, or no `auto_approve` at all | `review`, then `apply`, `verify` and `commit` once someone approves |
 
 - **A warning always needs a person.** What makes a plan `small` besides its size
   is that its explanation would flag nothing. `verdict` reads the same two facts
   the explanation shows as warnings — a widened write, a non-atomic one — through
-  the same function, so the two cannot disagree about what is worth a look.
+  the same function, so the two cannot disagree about what is worth a look. The
+  planner's own warnings (contract `planner-embed/8`, a table one edit from a model)
+  hold a plan too, and are said before the explanation's table: one can name a model
+  the plan leaves out, which a plan of one model would otherwise apply unseen. A plan
+  that rebuilds nothing stays `nothing`, and its log says them.
 - **A restatement always needs a person.** It is someone's request to rewrite
   partitions whatever the fingerprints say, and the person asking should not be the
   only one who saw it. Not a setting.
@@ -732,6 +784,48 @@ each reason on stderr, for the job's log:
   reasons in `plan`'s log, `auto-approved.sha256` and `explain.md` among its
   artifacts.
 
+### S21 — The check after a rebuild
+
+A rebuild run that succeeded says that its statements ran. It does not say that each
+table holds what its model's SQL gives: a task may have written to another schema, a
+second writer may have been at work on the same day, a step may have ended well with
+half of its script done. `freshet plan --check FILE` writes, with the plan, what to
+compare to find out: for each model the partitions the plan rebuilds, the model's SQL,
+and the table. `dagron-state check` compiles that into one `dagron-step-sql parity` task
+per model.
+
+```sh
+freshet plan --project ./models --state .planner/state.json --sql postgres --json \
+  --check check.json > plan.json
+# … once the rebuild has run:
+dagron-state check check.json          # the YAML; or POST /api/state/checks/submit
+```
+
+| What it says | What it means |
+|---|---|
+| every task ends with 0 | each table holds what its model's SQL gives now, over the partitions the plan rebuilt |
+| a task ends with 2 | that table was not shown equal. The first in the plan's order is the one to look at, and its readers are to be rebuilt with it, equal or not: they were computed from it |
+| a task ends with 1 | nothing was compared: a connection, a permission, a column type parity does not take |
+| `not checked: <model>: <reason>` | a second run cannot judge it: a view, a `merge`, a model whose every column is volatile |
+
+- **It does not prove the SQL right.** Both sides run the same SQL. A wrong join is as
+  wrong the second time.
+- **It reads the inputs as they are now.** One that changed after the rebuild is a
+  difference, so the check comes straight after the rebuild. Where a source is loaded all
+  day long, that would hold back a state that is right: have `commit` wait for `apply`
+  in place of `verify`, which then still reports.
+- **It costs one more computation** of what was rebuilt, on the same warehouse: two days
+  of a restatement, or a whole table where the plan rebuilt it whole.
+- **No row reaches a log.** A difference is said by counts and checksums unless the
+  options set `PARITY_NARROW_ROWS`.
+- **It is bound in the approval.** Its SQL runs with the warehouse's credential, so it is
+  approved with the envelope, by digest, and `verify` runs those bytes or nothing.
+- **It is made with the plan**, not after the rebuild: once state is committed, the same
+  command plans nothing, and a check of nothing is always well.
+
+The component's part is in
+[`crates/dagron-state/README.md`](../crates/dagron-state/README.md#checking-a-rebuild).
+
 ### Decisions, and why
 
 - **The gate comes after the merge, not on the PR.** A PR's plan is made against
@@ -746,6 +840,19 @@ each reason on stderr, for the job's log:
 - **Rejecting does not drop a change; reverting it does.** A rejection leaves state
   where it was, so the next merge's plan includes the rejected models again. To keep
   a change out of the warehouse, revert it in git.
+- **State owes a rebuild from before it is submitted until it is committed.** Between the
+  two, tables may hold the merge's rows while committed state says that they hold the last
+  one's. A merge whose rebuild stopped half way, or whose `verify` failed, would then be
+  reverted to a plan of nothing, with its rows still there. So `apply` writes the state
+  that `freshet plan --owe` makes: the models the plan redefines are forgotten, and the
+  rows of the others are owed. Whatever is planned next rebuilds them. It only ever adds
+  work, so writing it for a submit that then fails costs a rebuild and loses nothing.
+- **The state names the plan that wrote it.** A CI run can be rerun days after it stopped.
+  Its rebuild would then put an older commit's rows over a newer one's, and its commit
+  would say that they are there. The bytes of the state cannot tell, since two merges that
+  change one model owe the same. So each upload carries the plan's own name in the object's
+  metadata (`written-by`), and a job goes on only where it finds the name it expects. A
+  state store without metadata needs that name kept beside the file.
 - **A forgotten approval blocks its target, then times out.** Later merges queue
   behind it. `approval_on_timeout: reject` unblocks the queue, and the rejected models
   come back in the next plan.
@@ -776,6 +883,10 @@ each reason on stderr, for the job's log:
   defend: the defence for both is the review the merge itself gets. Give
   `.dagron/` code owners. `not_triggerer` does not apply to a `small` plan, which
   has no gate; the pull request's reviewer is its second person.
+- **The check is a job of its own, between the rebuild and the commit.** Not a task at
+  the end of the rebuild run: a rebuild that did not land is then told apart from one
+  that failed, `record` still counts what it took, and a retry of the check does not
+  rebuild anything.
 - **Park on the run, with dagron's own transport.** `defer.http` is how dagron
   already waits on a Spark or Databricks job without holding a worker; a dagron run
   answers the same question the same way, so `apply` needs no new kind of task, and
@@ -797,8 +908,11 @@ each reason on stderr, for the job's log:
 | `apply` parked on the rebuild run (`defer.http`, with cancel) instead of holding a job | **phase 3** — `examples/state/.dagron/ci/state-prod.yaml` |
 | The Applied tab — every rebuild a plan made, and who let it through — and `GET /api/runs?source=` | **after phase 3** — `frontend/src/components/state/AppliedList.tsx`, `frontend/src/lib/state-applied.ts`; `crates/dagron-api/src/routes/runs.rs` |
 | A cold plan says so (`"cold": true`, `planner-embed/6`), is always reviewed, and is explained first, in the CLI's markdown and the console | **after phase 3** — the planner (`module_59`: `freshet-embed`, `freshet-cli`, `freshet-serve`); `crates/dagron-state/src/wire.rs`, `verdict.rs`, `explain.rs`; `frontend/src/components/state/Explanation.tsx` |
+| A plan the planner warns about (`warnings`, `planner-embed/8`: a table one edit from a model) is always reviewed, and its warnings are explained before the table, in the CLI's markdown and the console | **after phase 3** — the same files |
+| The check after a rebuild (`freshet plan --check`, `dagron-state check`, `/checks`), and the pipeline's `verify` before `commit` | **after phase 3** — `crates/dagron-state/src/checks.rs`; `examples/state/.dagron/ci/state-prod.yaml` |
 
-Everything this section set out to build is built.
+Everything this section set out to build is built. One thing is left for the console: the
+Pending page approves the check by its digest, and does not show it.
 
 ---
 
@@ -820,7 +934,8 @@ Is every model coming back "directly changed"? → S1 cold plan: no state, or st
 Is nothing coming back at all?               → S13 422 — the good outcome
 Correctness-critical, no explicit graph?     → S8 sequential
 Model too big to rebuild whole?              → S10 materializations.json → incremental
-Run finished — now what?                     → S12 commit, and ONLY now
+Run finished — did it land?                  → S21 check: the table against its SQL, run again
+   …and now what?                            → S12 commit, and ONLY now
 ```
 
 **Golden rule:** *planning is free and side-effect free; committing is neither.*

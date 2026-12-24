@@ -1,0 +1,65 @@
+# An action workflow: scale a Deployment or StatefulSet, as an agent may
+# propose it and dagron runs it.
+#
+# It is never run as written (`POST /api/runs` refuses it). dagron compiles
+# the `action:` block into two ordinary workflows of `step: kube-action`
+# tasks, which run the `dagron-step-kube` image:
+#
+#   plan run:   snapshot -> preconditions -> plan
+#               reads the Deployment, checks the preconditions, does a
+#               server-side dry run, and writes plan/plan.json and its sha256.
+#               Nothing reaches the cluster but reads and the dry run.
+#
+#   apply run:  plan -> [approve] -> drift_check -> apply -> verify
+#                                                 \-> rollback (apply or verify failed)
+#               record, once everything else has ended
+#               `plan` brings in the plan run's plan.json and refuses it unless
+#               its sha256 is the one the intent recorded; `approve` (when the
+#               policy asks for a human) binds those bytes, times out to a
+#               rejection, and may not be decided by whoever triggered the run;
+#               `drift_check` refuses if the Deployment moved since the plan.
+#               One apply per target at a time: the target below is the run's
+#               concurrency key, max_active_runs 1, and a second is refused.
+#
+# What the tasks need from the operator:
+#   - the ServiceAccount below, with RBAC to get and patch deployments/scale
+#     and statefulsets/scale (and read HPAs), listed in
+#     DAGRON_TASK_ALLOWED_SERVICE_ACCOUNTS;
+#   - a network allowlist named `dagron-action` (DAGRON_TASK_NETWORK_ALLOWLISTS)
+#     that reaches the Kubernetes API server and dagron-api, and nothing else.
+#
+# Check it offline with `dagron validate examples/actions/k8s_scale.yaml`.
+name: k8s-scale
+tags: [kubernetes]
+action:
+  class: k8s.scale
+  inputs:
+    namespace: { type: string, pattern: "[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", description: Namespace of the workload }
+    kind:      { type: enum, values: [Deployment, StatefulSet] }
+    name:      { type: string, pattern: "[a-z0-9]([a-z0-9.-]{0,61}[a-z0-9])?", description: Name of the workload }
+    replicas:  { type: int, min: 0, max: 200, description: Replicas to set }
+  # One apply at a time holds this key. It names the inputs that say which
+  # object (never `replicas`), and rendered with the longest values they allow
+  # it must fit 200 bytes (here 4 + 63 + 1 + 11 + 1 + 63). An input it names
+  # may not hold '/' or ':', so no two objects share a key. A name of up to
+  # 119 characters would still fit; 253 would not.
+  target: "k8s:{{ namespace }}/{{ kind }}/{{ name }}"
+  preconditions:
+    - object_exists            # required for k8s.scale
+    - not_paused              # rollout not paused
+    - hpa_absent_or_within     # refuse to fight an HPA: replicas inside its min..max
+  blast_radius:                # declared; the plan computes the actual numbers
+    scope: workload
+    reversible: true
+    data_loss: false
+    limits:                    # k8s.scale needs one of max_delta_ratio, min_replicas, max_replicas
+      max_delta_ratio: 0.5     # never more than +/-50% of the current replicas without a human
+      min_replicas: 1          # scaling below one needs a human
+  verify:
+    timeout: 5m
+    checks: [rollout_complete, ready_replicas_eq_target]
+  rollback: restore_snapshot   # put spec.replicas back as the plan found it
+  service_account: dagron-action-k8s-scale
+  approval:
+    approvers: ["group:sre-oncall"]
+    timeout: 15m               # unanswered, the gate rejects

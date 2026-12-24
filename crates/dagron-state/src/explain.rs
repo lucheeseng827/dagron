@@ -25,7 +25,7 @@ use serde::Serialize;
 
 use crate::compile::{PlanEnvelope, PlanKind, Provenance};
 use crate::spec::DagSpec;
-use crate::wire::{PlanModel, Reason, Replace, ReplaceTarget, Unit, Widening};
+use crate::wire::{PlanModel, PlanWarning, Reason, Replace, ReplaceTarget, Unit, Widening};
 
 /// A rendered explanation of a plan.
 #[derive(Clone, Debug, Serialize)]
@@ -46,6 +46,14 @@ pub struct Explanation {
     /// model rebuilds (contract v6). A client shows it before anything else.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub cold: bool,
+    /// The planner's warnings, as the plan carried them (contract v8). One can be
+    /// about a model the rows do not list because the plan left it out, so a client
+    /// shows them before the rows, after `cold`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<PlanWarning>,
+    /// Where the plan is shown, when the envelope says (`options.links.url`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_url: Option<String>,
 }
 
 /// One model's line in the explanation.
@@ -85,6 +93,10 @@ pub struct ExplainRow {
     /// like `widened`, so a client can style it as the warning it is.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub non_atomic: bool,
+    /// Where this model is shown in the plan, when the envelope says
+    /// (`options.links`): what its task carries as `FRESHET_PLAN_URL`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
 }
 
 /// Render an explanation for a plan and the spec it compiled to.
@@ -94,6 +106,8 @@ pub struct ExplainRow {
 /// sanitization and edge derivation. Explaining from either alone would describe a
 /// run that is not the one being submitted.
 pub fn explain(envelope: &PlanEnvelope, spec: &DagSpec) -> Explanation {
+    // Only a link `compile` would take: one that is not is never shown.
+    let links = envelope.options.links.as_ref().filter(|l| l.check().is_ok());
     let rows: Vec<ExplainRow> = envelope
         .plan
         .models
@@ -118,15 +132,28 @@ pub fn explain(envelope: &PlanEnvelope, spec: &DagSpec) -> Explanation {
             sql_dialect: model.sql.as_ref().map(|s| s.dialect.clone()),
             sql_statements: model.sql.as_ref().map(|s| s.statements.len()),
             non_atomic: non_atomic(model),
+            link: links.and_then(|l| l.model(&model.name)),
         })
         .collect();
 
     let summary = summarize(envelope, rows.len());
     let mermaid = mermaid(&rows);
     let cold = envelope.plan.cold;
-    let markdown = markdown(&summary, envelope.provenance.as_ref(), cold, &rows, &mermaid);
+    let warnings = envelope.plan.warnings.clone();
+    let plan_url = links.and_then(|l| l.url.clone());
+    let markdown =
+        markdown(&summary, plan_url.as_deref(), envelope.provenance.as_ref(), cold, &warnings, &rows, &mermaid);
 
-    Explanation { summary, markdown, mermaid, rows, provenance: envelope.provenance.clone(), cold }
+    Explanation {
+        summary,
+        markdown,
+        mermaid,
+        rows,
+        provenance: envelope.provenance.clone(),
+        cold,
+        warnings,
+        plan_url,
+    }
 }
 
 /// What the explanation says of a cold plan, before the table.
@@ -328,12 +355,19 @@ fn provenance_line(p: &Provenance) -> String {
 
 fn markdown(
     summary: &str,
+    plan_url: Option<&str>,
     provenance: Option<&Provenance>,
     cold: bool,
+    planner_warnings: &[PlanWarning],
     rows: &[ExplainRow],
     mermaid: &str,
 ) -> String {
     let mut out = format!("## State plan\n\n**{summary}**\n\n");
+    if let Some(url) = plan_url {
+        // In angle brackets, so a `)` in it does not end it; `is_link` kept `<` and
+        // `>` out of it.
+        out.push_str(&format!("[The plan](<{url}>)\n\n"));
+    }
     if let Some(p) = provenance {
         out.push_str(&provenance_line(p));
         out.push_str("\n\n");
@@ -343,6 +377,22 @@ fn markdown(
     // every model, and the reviewer has to know that is not what it is.
     if cold {
         out.push_str(COLD_WARNING);
+        out.push('\n');
+    }
+
+    // The planner's own warnings next. A table one edit from a model can mean the
+    // model that misspelled it is missing from the table below, which nothing in
+    // the table would show.
+    if !planner_warnings.is_empty() {
+        out.push_str(
+            "> [!WARNING]\n> **The planner warns about this project.** A model it names may be \
+             missing from this plan, or run beside the model it meant: check each before \
+             approving.\n",
+        );
+        // One line each: a name with a newline in it cannot leave the blockquote.
+        for w in planner_warnings {
+            out.push_str(&format!("> - {}\n", w.sentence()));
+        }
         out.push('\n');
     }
 
@@ -407,18 +457,21 @@ fn markdown(
         } else {
             row.depends_on.iter().map(|d| format!("`{d}`")).collect::<Vec<_>>().join(", ")
         };
+        // Linked to its place in the plan where the envelope says where that is. A `|`
+        // in the link would end the cell, so it is escaped as a table cell's own.
+        let model = match &row.link {
+            Some(link) => format!("[`{}`](<{}>)", row.model, link.replace('|', "\\|")),
+            None => format!("`{}`", row.model),
+        };
         if show_writes {
             let writes = match (&row.writes, &row.widened) {
                 (None, _) => "—".to_string(),
                 (Some(w), None) => w.clone(),
                 (Some(w), Some(_)) => format!("⚠️ {w}"),
             };
-            out.push_str(&format!(
-                "| `{}` | {} | {} | {} | {} |\n",
-                row.model, why, row.unit, waits, writes
-            ));
+            out.push_str(&format!("| {model} | {why} | {} | {waits} | {writes} |\n", row.unit));
         } else {
-            out.push_str(&format!("| `{}` | {} | {} | {} |\n", row.model, why, row.unit, waits));
+            out.push_str(&format!("| {model} | {why} | {} | {waits} |\n", row.unit));
         }
     }
     out.push_str(&format!("\n```mermaid\n{mermaid}```\n"));

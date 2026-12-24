@@ -1,0 +1,126 @@
+name: action-plan
+parameters:
+  intent_id: ''
+  kind: ''
+  name: ''
+  namespace: ''
+  replicas: ''
+param_schema:
+  intent_id:
+    required: true
+    pattern: '[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}'
+    description: The intent this run is for
+  kind:
+    required: true
+    enum:
+    - Deployment
+    - StatefulSet
+  name:
+    required: true
+    pattern: '[a-z0-9]([a-z0-9.-]{0,61}[a-z0-9])?'
+    description: Name of the workload
+  namespace:
+    required: true
+    pattern: '[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+    description: Namespace of the workload
+  replicas:
+    required: true
+    description: Replicas to set
+    type: int
+    min: 0
+    max: 200
+templates: []
+tags:
+- action
+- k8s.scale
+- kubernetes
+run_timeout_secs: 540
+tasks:
+- name: snapshot
+  depends_on: []
+  input: null
+  step: kube-action@1
+  with:
+    class: k8s.scale
+    inputs:
+      kind: '{{ kind }}'
+      name: '{{ name }}'
+      namespace: '{{ namespace }}'
+      replicas: '{{ replicas }}'
+    intent: '{{ intent_id }}'
+    op: snapshot
+    target: k8s:{{ namespace }}/{{ kind }}/{{ name }}
+  max_attempts: 1
+  retry_delay_secs: 0
+  timeout_secs: 120
+  docker_image: null
+  env: []
+  resources: null
+  service_account: dagron-action-k8s-scale
+  priority: 0
+  isolation:
+    network: allow:dagron-action
+  artifact_api: true
+- name: preconditions
+  depends_on:
+  - snapshot
+  input: null
+  step: kube-action@1
+  with:
+    class: k8s.scale
+    inputs:
+      kind: '{{ kind }}'
+      name: '{{ name }}'
+      namespace: '{{ namespace }}'
+      replicas: '{{ replicas }}'
+    intent: '{{ intent_id }}'
+    op: check
+    preconditions:
+    - object_exists
+    - not_paused
+    - hpa_absent_or_within
+    target: k8s:{{ namespace }}/{{ kind }}/{{ name }}
+  max_attempts: 1
+  retry_delay_secs: 0
+  timeout_secs: 120
+  docker_image: null
+  env: []
+  resources: null
+  service_account: dagron-action-k8s-scale
+  priority: 0
+  isolation:
+    network: allow:dagron-action
+  artifact_api: true
+- name: plan
+  depends_on:
+  - preconditions
+  input: null
+  step: kube-action@1
+  with:
+    blast_radius:
+      data_loss: false
+      limits:
+        max_delta_ratio: 0.5
+        min_replicas: 1
+      reversible: true
+      scope: workload
+    class: k8s.scale
+    inputs:
+      kind: '{{ kind }}'
+      name: '{{ name }}'
+      namespace: '{{ namespace }}'
+      replicas: '{{ replicas }}'
+    intent: '{{ intent_id }}'
+    op: plan
+    target: k8s:{{ namespace }}/{{ kind }}/{{ name }}
+  max_attempts: 1
+  retry_delay_secs: 0
+  timeout_secs: 120
+  docker_image: null
+  env: []
+  resources: null
+  service_account: dagron-action-k8s-scale
+  priority: 0
+  isolation:
+    network: allow:dagron-action
+  artifact_api: true

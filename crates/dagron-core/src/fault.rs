@@ -610,6 +610,27 @@ const SIGNATURES: &[Sig] = &[
     Sig("input/output error", FaultClass::Storage, Confidence::Medium),
     Sig("lustre", FaultClass::Storage, Confidence::Low),
     Sig("transport endpoint is not connected", FaultClass::Storage, Confidence::Medium),
+    // ── Kubernetes ends, in the words the Kubernetes executor writes at the
+    //    end of a task's output when the cluster, not the task, ended it. The
+    //    engine has the executor's class already; these class the same ends
+    //    where only the output travels (a runner's), and rows read back later.
+    //
+    //    A pod that outgrew a limit of its own is a configuration fault, and
+    //    is tested before the eviction it is a case of: another attempt
+    //    outgrows the same limit. The scheduler's message for a pod it cannot
+    //    place speaks of preemption, so that one is tested before the
+    //    platform needles below; it is `unknown`, as a cluster full for now
+    //    reads the same as one that can never place the pod, and the task's
+    //    own `max_attempts` decides. So is a pod deleted with nothing said
+    //    of why: most often a delete from outside dagron, not a node lost.
+    Sig("pod failed (evicted): usage of emptydir volume", FaultClass::Config, Confidence::High),
+    Sig("pod failed (evicted): pod ephemeral local storage usage exceeds", FaultClass::Config, Confidence::High),
+    Sig("exceeded its local ephemeral storage limit", FaultClass::Config, Confidence::High),
+    Sig(NOT_SCHEDULED, FaultClass::Unknown, Confidence::High),
+    Sig("pod failed (evicted)", FaultClass::Preemption, Confidence::High),
+    Sig("pod was stopped by the cluster", FaultClass::Preemption, Confidence::High),
+    Sig("pod was lost with its node", FaultClass::NodeFail, Confidence::High),
+    Sig("was deleted while its task ran", FaultClass::Unknown, Confidence::Low),
     // ── Platform.
     Sig("spot instance termination", FaultClass::Preemption, Confidence::High),
     Sig("preempted", FaultClass::Preemption, Confidence::High),
@@ -638,6 +659,18 @@ const SIGNATURES: &[Sig] = &[
     Sig("permission denied", FaultClass::Config, Confidence::Low),
 ];
 
+/// The Kubernetes executor's end line for a pod the scheduler could not
+/// place in time. Its own row in [`SIGNATURES`], and tested before every row
+/// on such a line by [`classify_text`]: the scheduler's message after it
+/// names resources and taints word for word, and one such as
+/// `rdma/rdma_shared_device_a` or a taint keyed `oomkilled` would otherwise
+/// match a row ranked above it.
+const NOT_SCHEDULED: &str = "pod was not scheduled in";
+
+/// How the Kubernetes executor's end lines start (see the Kubernetes rows of
+/// [`SIGNATURES`]).
+const KUBERNETES_END_STARTS: [&str; 2] = ["the task's pod", "the task's container was oomkilled"];
+
 /// Classify failure text — a task's stderr, an `sacct` comment, a DCGM line.
 ///
 /// Returns `None` when nothing matched, which is different from
@@ -654,6 +687,28 @@ pub fn classify_text(text: &str) -> Option<Classification> {
         return None;
     }
     let lower = text.to_ascii_lowercase();
+
+    // The Kubernetes executor's end line before anything else: it writes it
+    // last, after the task's own output, where the cluster ended the attempt.
+    // The engine takes the executor's class over whatever the task printed;
+    // a runner hands over only the output, so its last line is read first
+    // here, and an earlier "CUDA out of memory" does not outrank it.
+    if let Some(last) = text.lines().rev().find(|l| !l.trim().is_empty()) {
+        let last_lower = last.to_ascii_lowercase();
+        if KUBERNETES_END_STARTS
+            .iter()
+            .any(|start| last_lower.trim_start().starts_with(start))
+        {
+            if let Some(line) = line_containing(last, &last_lower, NOT_SCHEDULED) {
+                return Some(Classification::new(FaultClass::Unknown, Confidence::High, line));
+            }
+            for Sig(needle, class, conf) in SIGNATURES {
+                if let Some(line) = line_containing(last, &last_lower, needle) {
+                    return Some(Classification::new(*class, *conf, line));
+                }
+            }
+        }
+    }
 
     // XID first: a driver-reported code is stronger than any prose, and it
     // carries a number we can map precisely rather than a phrase we matched.
@@ -767,6 +822,122 @@ fn test_name_in(line: &str) -> Option<std::ops::Range<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The lines the Kubernetes executor ends a task's output on, where the
+    /// cluster ended it, class the same through the text: a runner hands the
+    /// engine only its output.
+    #[test]
+    fn a_kubernetes_end_classes_from_its_line() {
+        for (line, class, confidence) in [
+            (
+                "the task's container was OOMKilled (exit 137): it reached its memory limit of 2Gi",
+                FaultClass::HostOom,
+                Confidence::High,
+            ),
+            (
+                "the task's container was OOMKilled (exit 137): the task set no memory limit; \
+                 the node's memory, or the namespace's default limit, bounded it",
+                FaultClass::HostOom,
+                Confidence::High,
+            ),
+            (
+                "the task's pod failed (Evicted): The node was low on resource: memory. \
+                 Threshold quantity: 100Mi, available: 50Mi.",
+                FaultClass::Preemption,
+                Confidence::High,
+            ),
+            (
+                "the task's pod failed (Evicted): Usage of EmptyDir volume \"workspace\" \
+                 exceeds the limit \"100Mi\".",
+                FaultClass::Config,
+                Confidence::High,
+            ),
+            (
+                "the task's pod failed (Evicted): Pod ephemeral local storage usage exceeds \
+                 the total limit of containers 1Gi.",
+                FaultClass::Config,
+                Confidence::High,
+            ),
+            (
+                "the task's pod failed (Evicted): Container task exceeded its local ephemeral \
+                 storage limit \"1Gi\".",
+                FaultClass::Config,
+                Confidence::High,
+            ),
+            (
+                "the task's pod was stopped by the cluster (PreemptionByScheduler): \
+                 Preempted by pod 1234",
+                FaultClass::Preemption,
+                Confidence::High,
+            ),
+            (
+                "the task's pod was stopped by the cluster (DeletionByTaintManager): Taint \
+                 manager: deleting due to NoExecute taint",
+                FaultClass::Preemption,
+                Confidence::High,
+            ),
+            (
+                "the task's pod was lost with its node (NodeLost): Node node-3 which was \
+                 running pod dagron-x is unresponsive",
+                FaultClass::NodeFail,
+                Confidence::High,
+            ),
+            (
+                "the task's pod 'dagron-x' was deleted while its task ran, by something \
+                 outside dagron or with a node that was lost",
+                FaultClass::Unknown,
+                Confidence::Low,
+            ),
+            (
+                "the task's pod was not scheduled in 600 s (Unschedulable): 0/3 nodes are \
+                 available: 3 Insufficient memory. preemption: 0/3 nodes are available: 3 \
+                 Preemption is not helpful for scheduling, preempted nothing.",
+                FaultClass::Unknown,
+                Confidence::High,
+            ),
+            // The scheduler's words name resources and taints that rows
+            // ranked above the end's own would match.
+            (
+                "the task's pod was not scheduled in 600 s (Unschedulable): 0/4 nodes are \
+                 available: 3 Insufficient rdma/rdma_shared_device_a, 1 node(s) had \
+                 untolerated taint {oomkilled: }.",
+                FaultClass::Unknown,
+                Confidence::High,
+            ),
+            (
+                "the task's pod was not scheduled in 600 s (Unschedulable): 0/1 nodes are \
+                 available: 1 node(s) had untolerated taint {oomkilled: }.",
+                FaultClass::Unknown,
+                Confidence::High,
+            ),
+        ] {
+            let output = format!("step 1 of 3\nworking\n{line}\n");
+            let c = classify_text(&output).unwrap_or_else(|| panic!("unclassified: {line}"));
+            assert_eq!((c.class, c.confidence), (class, confidence), "{line}");
+            assert_eq!(c.evidence, line);
+            // A line the table ranks higher, earlier in the output, does not
+            // outrank the executor's end line, which it writes last.
+            let noisy = format!("CUDA out of memory\nstale file handle\nloss is nan\n{line}\n");
+            let c = classify_text(&noisy).unwrap_or_else(|| panic!("unclassified: {line}"));
+            assert_eq!((c.class, c.confidence), (class, confidence), "{line}");
+        }
+        // Not the last line, it ranks where the table puts it.
+        let c = classify_text("the task's pod failed (Evicted): x\nCUDA out of memory\n").unwrap();
+        assert_eq!(c.class, FaultClass::GpuOom);
+        // A test named for an eviction is not one.
+        assert_eq!(classify_text("test foo::pod_failed_evicted ... ok"), None);
+        // And an OOM-killed task is not retried at the same memory: one
+        // attempt, the one spent, unless `retry_budgets` buys more.
+        assert!(!crate::models::should_retry_failed_with_class(
+            1, 3, false, true, Some(FaultClass::HostOom), None
+        ));
+        assert!(crate::models::should_retry_failed_with_class(
+            1, 3, false, true, Some(FaultClass::HostOom), Some(2)
+        ));
+        assert!(crate::models::should_retry_failed_with_class(
+            1, 1, false, true, Some(FaultClass::NodeFail), None
+        ));
+    }
 
     /// A pool-policy refusal is a configuration fault, and the point of saying
     /// so is the retry budget: `Config` is an application disposition, so the

@@ -12,6 +12,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tracing::Instrument;
 
 use crate::checkout::{CheckoutTokens, Credential, TokenRequest};
+use crate::fence;
 use crate::executor::{
     ClaimLost, ExecContext, Executor, LogChunk, LogSink, TeardownUnseen, STOP_CONFIRM_SECS,
 };
@@ -31,9 +32,26 @@ pub trait LeaseKeeper: Send + Sync + 'static {
     /// the task was reclaimed (lease lapsed, e.g. during a long engine stall) —
     /// and the worker must abort its local execution: another attempt owns the
     /// task now, and burning compute here only risks duplicate side effects.
-    /// A transient `Err` must NOT abort (a datastore blip while the task is
+    ///
+    /// A transient `Err` does not abort (a datastore blip while the task is
     /// healthy); the fencing token already protects state if the lease lapses.
+    /// Unless the pool fences ([`WorkerPool::with_checkout_tokens`]'s
+    /// `self_fence`) and no renewal has come back `Ok(true)` for half the
+    /// lease, counted from when that renewal was *sent*: then the worker gives
+    /// the work up before the lease can lapse and another holder be handed
+    /// the task. It stops the work within the fence's budget
+    /// ([`crate::fence::budget`]) and marks its result
+    /// [`TaskResult::fenced`], which the caller must not record.
     async fn renew(&self, task_id: &str, worker_id: &str, fence: i64) -> Result<bool>;
+
+    /// Whether this claim's `Ok(false)` was the keeper fencing it itself (it
+    /// could not renew the lease in time) rather than the claim being taken
+    /// away: `Some(budget)` to have the work gone within `budget` and its
+    /// result marked [`TaskResult::fenced`]. `None`, the default, for a claim
+    /// that is simply gone.
+    fn fenced(&self, _task_id: &str, _fence: i64) -> Option<Duration> {
+        None
+    }
 }
 
 /// Default heartbeat interval — a third of the default 30 s claim-time lease:
@@ -64,18 +82,45 @@ const STOP_CAP_SLACK_SECS: u64 = 10;
 /// a lower fence left, and starts nothing until it has seen it gone.
 /// The reason a failed attempt records, told which clock killed it where that
 /// was the default: a task that names no `timeout_secs` gets
-/// [`DEFAULT_TASK_TIMEOUT_SECS`](crate::executor::DEFAULT_TASK_TIMEOUT_SECS),
-/// short for a model or tool call, and "timed out after 25s" alone does not
-/// say the fix is a field on the task. The kill itself is unchanged, so it is
-/// still a timeout to `retry_on_timeout` and the fault classes.
-fn timed_out_on(msg: String, timed_out: bool, default_clock: bool) -> String {
-    if timed_out && default_clock {
-        format!(
+/// [`default_timeout_secs`](crate::executor::default_timeout_secs), short for a
+/// model or tool call outside the MCP step, and "timed out after 25s" alone
+/// does not say the fix is a field on the task. The kill itself is unchanged,
+/// so it is still a timeout to `retry_on_timeout` and the fault classes.
+fn timed_out_on(msg: String, timed_out: bool, default_clock: Option<DefaultClock>) -> String {
+    match (timed_out, default_clock) {
+        (true, Some(DefaultClock::Task)) => format!(
             "{msg} — the default clock for a task that names no `timeout_secs`; \
              set `timeout_secs` on the task for work that needs longer (a model or tool call often does)"
-        )
-    } else {
-        msg
+        ),
+        (true, Some(DefaultClock::McpStep)) => format!(
+            "{msg} — the default clock for a `dagron-step-mcp` task that names no `timeout_secs` \
+             (15 minutes, under DAGRON_MAX_TASK_TIMEOUT_SECS); set `timeout_secs` on the task \
+             for a tool call that needs longer"
+        ),
+        _ => msg,
+    }
+}
+
+/// Which default clock a task runs on, where it names none of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DefaultClock {
+    /// [`DEFAULT_TASK_TIMEOUT_SECS`](crate::executor::DEFAULT_TASK_TIMEOUT_SECS).
+    Task,
+    /// [`LONG_CALL_TIMEOUT_SECS`](crate::executor::LONG_CALL_TIMEOUT_SECS), for
+    /// a task whose command is `dagron-step-mcp`.
+    McpStep,
+}
+
+impl DefaultClock {
+    /// The default clock `ctx` runs on, or `None` where it names its own.
+    fn of(ctx: &ExecContext) -> Option<Self> {
+        if ctx.timeout_secs.is_some() {
+            None
+        } else if crate::executor::is_mcp_step(&ctx.command) {
+            Some(Self::McpStep)
+        } else {
+            Some(Self::Task)
+        }
     }
 }
 
@@ -89,6 +134,11 @@ fn stop_cap(ctx: &ExecContext) -> Duration {
     }
     Duration::from_secs(ctx.stop_grace_secs() + STOP_CONFIRM_SECS + STOP_CAP_SLACK_SECS)
 }
+
+/// A lease renewal under way: when it was sent, and what came of it.
+type Renewal<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = (tokio::time::Instant, Result<bool>)> + Send + 'a>,
+>;
 
 /// One dispatch, seen through: its execution (or its teardown alone) to its
 /// end, its lease renewed meanwhile where there is a keeper, and a stop
@@ -104,15 +154,42 @@ fn stop_cap(ctx: &ExecContext) -> Duration {
 /// same holds of a stop the engine asks for from outside (its sweep of the
 /// tasks asked to stop), which reaches the execution through the same
 /// signal.
-async fn see_through(
+///
+/// With a fence (`fence`, armed only where there is a keeper), a lease that
+/// has gone half its length without a renewal that came back is given up:
+/// the work is told to stop within the fence's budget, as a lost claim's
+/// is, and the second value returned says the result is fenced, not to be
+/// recorded. A renewal runs beside the rest, never in its way: one that
+/// hangs holds up neither the fence, nor the work's end, nor the stop's cap.
+async fn see_through<'a>(
     executor: Arc<dyn Executor>,
     ctx: Arc<ExecContext>,
     teardown: bool,
-    lease: Option<(&dyn LeaseKeeper, &String, &String, i64)>,
+    lease: Option<(&'a dyn LeaseKeeper, &'a String, &'a String, i64)>,
     heartbeat_every: Duration,
-) -> Result<crate::executor::ExecOutput> {
+    mut fence: Option<fence::Clock>,
+) -> (Result<crate::executor::ExecOutput>, bool) {
+    use tokio::time::Instant;
+
+    // A claim already past its fence before the work started (the dispatch
+    // and the credentials took longer than half the lease) starts nothing:
+    // the lease may lapse at any moment, and the task be another's. Given up
+    // as a tripped fence is, without the executor ever being entered. A
+    // teardown still runs: it is what removes an earlier attempt's work.
+    if !teardown {
+        if let Some(clock) = fence.as_mut() {
+            if clock.due(Instant::now()) {
+                clock.trip();
+                tracing::warn!(
+                    "self-fenced: the claim's lease went past its fence before the work started; \
+                     not starting it, saying nothing"
+                );
+                return (Err(anyhow::Error::new(ClaimLost)), true);
+            }
+        }
+    }
+
     let stop = ctx.stop.clone();
-    let cap = stop_cap(&ctx);
     // Owned, so that it can go on in the background past the cap.
     let mut exec = Box::pin({
         let ctx = Arc::clone(&ctx);
@@ -124,18 +201,29 @@ async fn see_through(
 
     // When the stop began: a teardown is one from its start.
     let mut stopping: Option<Instant> = teardown.then(Instant::now);
-    // Whether the lease said the claim is gone.
+    // Whether the lease said the claim is gone, or the fence gave it up.
     let mut lost = false;
+    // Whether the fence gave it up: the result is not to be recorded.
+    let mut fenced = false;
+    // The renewal under way, if one is, and when it was sent.
+    let mut renewal: Option<Renewal<'a>> = None;
     loop {
-        let deadline = stopping.map(|at| tokio::time::Instant::from_std(at + cap));
+        // Read each time round: a stop within a budget cuts the task's grace.
+        let cap = stop_cap(&ctx);
+        let deadline = stopping.map(|at| at + cap);
+        let fence_at = fence.as_ref().filter(|_| !lost).map(fence::Clock::deadline);
+        // In the order written, not at random: a renewal's answer that is
+        // ready in the same poll as the fence's timer is heard first, and
+        // counts (see the fence's branch).
         tokio::select! {
+            biased;
             res = &mut exec => {
                 // Told to stop, whether or not the branch below heard it
                 // first: an execution that ends on the stop wakes with it.
                 let told = stopping.or_else(|| stop.is_requested().then(Instant::now));
-                let Some(at) = told else { return res };
+                let Some(at) = told else { return (res, fenced) };
                 let took_ms = at.elapsed().as_millis();
-                return match res {
+                let res = match res {
                     // The executor stopped, and could not see the work gone: a
                     // stop or a removal that failed or was not answered. Its
                     // word, passed on as it is; the executor has logged the
@@ -172,6 +260,7 @@ async fn see_through(
                         Err(anyhow::Error::new(ClaimLost))
                     }
                 };
+                return (res, fenced);
             }
             _ = stop.requested(), if stopping.is_none() => {
                 stopping = Some(Instant::now());
@@ -197,28 +286,103 @@ async fn see_through(
                         Ok(_) => tracing::warn!("a stop that was not confirmed in time ended with the task's own end"),
                     }
                 });
-                return Err(ClaimLost::unseen(format!(
-                    "its stop was not confirmed within {} s",
-                    cap.as_secs()
-                )));
+                return (
+                    Err(ClaimLost::unseen(format!(
+                        "its stop was not confirmed within {} s",
+                        cap.as_secs()
+                    ))),
+                    fenced,
+                );
             }
             // Renewed while the work stops too, until the claim is lost: a
             // stop may take longer than a lease (its grace and the
             // confirmation's bound), and a lease that lapsed meanwhile would
             // let another engine claim the task while its work is still here.
-            _ = heartbeat.tick(), if !lost => {
-                let Some((keeper, task_id, worker_id, fence)) = lease else { continue };
-                match keeper.renew(task_id, worker_id, fence).await {
-                    Ok(true) => {}
+            // One renewal at a time; the next tick waits for it to come back.
+            // Once the claim is lost to a plain stop, the keeper is still
+            // asked each tick whether it has fenced the claim since: a stop
+            // that began with the task's whole grace is then cut to the
+            // fence's budget, as the lease may now lapse before that grace is
+            // out.
+            _ = heartbeat.tick(),
+                if lease.is_some() && ((!lost && renewal.is_none()) || (lost && !fenced)) =>
+            {
+                let Some((keeper, task_id, worker_id, claim)) = lease else { continue };
+                if lost {
+                    if let Some(budget) = keeper.fenced(task_id, claim) {
+                        fenced = true;
+                        stop.request_within(budget);
+                    }
+                    continue;
+                }
+                let sent = Instant::now();
+                renewal = Some(Box::pin(async move {
+                    (sent, keeper.renew(task_id, worker_id, claim).await)
+                }));
+            }
+            (sent, renewed) = async {
+                match renewal.as_mut() {
+                    Some(r) => r.await,
+                    None => std::future::pending().await,
+                }
+            }, if renewal.is_some() => {
+                renewal = None;
+                let Some((keeper, task_id, _, claim)) = lease else { continue };
+                match renewed {
+                    Ok(true) => {
+                        if let Some(clock) = fence.as_mut() {
+                            clock.renewed(sent);
+                        }
+                    }
                     Ok(false) => {
                         lost = true;
-                        stop.request();
+                        // The keeper's own fence: gone within its budget,
+                        // and not to be recorded.
+                        match keeper.fenced(task_id, claim) {
+                            Some(budget) => {
+                                fenced = true;
+                                stop.request_within(budget);
+                            }
+                            None => stop.request(),
+                        }
                         stopping.get_or_insert_with(Instant::now);
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "lease heartbeat failed (transient) — task keeps running");
+                        // Tried again soon while the fence counts, so that a
+                        // blip shorter than its window does not trip it.
+                        if fence.is_some() {
+                            heartbeat.reset_after(fence::RENEW_RETRY.min(heartbeat_every));
+                        }
                     }
                 }
+            }
+            // The fence: half the lease without a renewal that came back.
+            // The lease may lapse on the other side from here on, and
+            // another holder be handed the task: the work is given up, to be
+            // gone within the budget that leaves before the lease can lapse.
+            // A renewal answered in the same poll as this timer has already
+            // been heard by the branch above and moved the deadline: the
+            // loop cannot tell which came first, and an answer means the
+            // other side extended the lease from when it was sent.
+            _ = async {
+                match fence_at {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            }, if fence_at.is_some() => {
+                let Some(clock) = fence.as_mut() else { continue };
+                clock.trip();
+                lost = true;
+                fenced = true;
+                // A renewal still under way is no longer waited for.
+                renewal = None;
+                stop.request_within(clock.budget());
+                stopping.get_or_insert_with(Instant::now);
+                tracing::warn!(
+                    budget_secs = clock.budget().as_secs(),
+                    "self-fenced: lease not renewed for half its length; stopping, saying nothing"
+                );
             }
         }
     }
@@ -272,6 +436,13 @@ pub struct TaskResult {
     /// ([`crate::executor::EndUnconfirmed`]): its next attempt could run
     /// beside it. `true` for every other result.
     pub retryable: bool,
+    /// Whether the attempt's process was not seen to go as it ended
+    /// ([`crate::executor::EndUnconfirmed`], a local task's; a runner's own
+    /// word of the same): what it started may still be running. The engine
+    /// says so in the failed task's output, which a reader that waits for the
+    /// work to be gone (an action's recovery) reads. Set by that alone, never
+    /// for an ordinary failure that is not tried again.
+    pub end_unconfirmed: bool,
     /// Per-claim fencing token (the post-claim `version`). Mutations only apply
     /// if the row still carries this version, so a stale attempt whose lease was
     /// reclaimed — even by this same process — cannot overwrite a newer attempt.
@@ -297,6 +468,17 @@ pub struct TaskResult {
     /// [`crate::executor::Confinement`]). What such a task printed is not
     /// read for how often it is tried again.
     pub confined: bool,
+    /// Whether the work was given up because its lease could not be renewed
+    /// in time ([`crate::fence`]): the lease may have lapsed and the task be
+    /// another's by now. Not to be recorded at all: the lease's own sweep
+    /// hands the task on. `false` for every other result, a stop's included.
+    pub fenced: bool,
+    /// What the executor said broke the attempt, where it knows from
+    /// something other than the task's output
+    /// ([`crate::executor::ExecOutput::fault`]): a Kubernetes end, read off
+    /// the pod's status. `None` for every other result, an executor error's
+    /// included.
+    pub fault: Option<dagron_core::fault::Classification>,
 }
 
 // ── Dispatch payload ──────────────────────────────────────────────────────────
@@ -317,6 +499,10 @@ pub struct DispatchPayload {
     pub retry_on_timeout: bool,
     /// Per-claim fencing token (post-claim `version`); echoed back in TaskResult.
     pub fence: i64,
+    /// When the request that granted this claim's lease was sent: where a
+    /// fencing pool counts the lease from until its first renewal. `None`:
+    /// from when the worker takes the dispatch up.
+    pub lease_from: Option<tokio::time::Instant>,
     /// The task's parsed spec, carried through execution and echoed back in
     /// [`TaskResult::spec`] — see there. The claim loop already paid the parse;
     /// this keeps the result path from paying a DB read plus a second parse.
@@ -353,6 +539,8 @@ struct WorkerInit {
     lease_keeper: Option<Arc<dyn LeaseKeeper>>,
     /// How often to renew a running task's lease (the engine passes lease/3).
     heartbeat: Duration,
+    /// The lease's length, where the pool fences ([`crate::fence`]).
+    self_fence: Option<Duration>,
     /// This worker's index into the pool's shared busy flags.
     slot: usize,
     busy: Arc<Vec<AtomicBool>>,
@@ -364,6 +552,7 @@ struct WorkerState {
     metrics: Arc<Metrics>,
     lease_keeper: Option<Arc<dyn LeaseKeeper>>,
     heartbeat: Duration,
+    self_fence: Option<Duration>,
     slot: usize,
     busy: Arc<Vec<AtomicBool>>,
     /// The operator's token service, which mints each attempt's checkout
@@ -398,6 +587,7 @@ impl Actor for WorkerActor {
             metrics: init.metrics,
             lease_keeper: init.lease_keeper,
             heartbeat: init.heartbeat,
+            self_fence: init.self_fence,
             slot: init.slot,
             busy: init.busy,
             checkout_tokens: init.checkout_tokens,
@@ -431,6 +621,13 @@ impl Actor for WorkerActor {
         let lease_keeper = state.lease_keeper.clone();
         let checkout_tokens = state.checkout_tokens.clone();
         let heartbeat_every = state.heartbeat;
+        // The fence counts from the claim's lease, or from here where the
+        // dispatch does not say when that was granted. Only where there is a
+        // keeper to renew the lease.
+        let fence_clock = state
+            .self_fence
+            .filter(|_| lease_keeper.is_some())
+            .map(|lease| fence::Clock::new(p.lease_from.unwrap_or_else(tokio::time::Instant::now), lease));
         // Busy flag (idle-first dispatch, LOW_LATENCY B-5): `dispatch` set it
         // before casting; this guard clears it once the task — and its result
         // send — are done, on every exit path.
@@ -557,14 +754,14 @@ impl Actor for WorkerActor {
             let confined = p.ctx.confinement.is_some();
             // A task that names no `timeout_secs` runs on the default clock,
             // and a deadline kill of it should say so (see `timed_out_on`).
-            let default_clock = p.ctx.timeout_secs.is_none();
+            let default_clock = DefaultClock::of(&p.ctx);
             let ctx = Arc::new(std::mem::replace(
                 &mut p.ctx,
                 ExecContext::new(Vec::new(), None, None),
             ));
 
-            let result = match &minted {
-                Err(e) => Err(anyhow::anyhow!("the workspace's checkout credential: {e:#}")),
+            let (result, fenced) = match &minted {
+                Err(e) => (Err(anyhow::anyhow!("the workspace's checkout credential: {e:#}")), false),
                 Ok(()) => {
                     see_through(
                         Arc::clone(&executor),
@@ -572,6 +769,7 @@ impl Actor for WorkerActor {
                         p.teardown,
                         lease_keeper.as_deref().map(|keeper| (keeper, &p.task_id, &p.worker_id, p.fence)),
                         heartbeat_every,
+                        fence_clock,
                     )
                     .await
                 }
@@ -602,9 +800,11 @@ impl Actor for WorkerActor {
             // Work that stopped because it was told to, and whether anyone
             // saw it go: the reconcile loop settles a task that was asked to
             // stop on this, not on what else the result says.
-            // A failure whose process was not seen to go is not tried again.
-            let retryable =
-                !matches!(&result, Err(e) if e.is::<crate::executor::EndUnconfirmed>());
+            // A failure whose process was not seen to go is said so, and is
+            // not tried again.
+            let end_unconfirmed =
+                matches!(&result, Err(e) if e.is::<crate::executor::EndUnconfirmed>());
+            let retryable = !end_unconfirmed;
             let stopped = match &result {
                 Err(e) if e.is::<TeardownUnseen>() => Stopped::Unseen,
                 Err(e) if e.is::<ClaimLost>() => Stopped::Gone,
@@ -618,8 +818,10 @@ impl Actor for WorkerActor {
             // any late chunk. Not where nothing ran, nor a teardown that was
             // not seen through. And a log that reached its cap is counted,
             // with what it left out.
+            // Nor where the work was fenced: its row may be another's by now,
+            // and nothing more of this attempt is said.
             if let Some(sink) = &log_sink {
-                if !backpressure && stopped != Stopped::Unseen {
+                if !backpressure && stopped != Stopped::Unseen && !fenced {
                     sink.close();
                 }
                 if let Some((bytes, lines)) = sink.omitted() {
@@ -633,8 +835,8 @@ impl Actor for WorkerActor {
                 }
             }
 
-            let (success, timed_out, output, dropped) = match result {
-                Ok(o) => {
+            let (success, timed_out, output, dropped, fault) = match result {
+                Ok(mut o) => {
                     if o.success {
                         tracing::debug!(duration_ms, "task finished ok");
                     } else {
@@ -642,9 +844,16 @@ impl Actor for WorkerActor {
                     }
                     // A clean Ok is never a timeout — every backend aborts a
                     // deadline via an Err carrying TimeoutError (handled below).
+                    // The fault's evidence is the executor's own words (a
+                    // pod's status, the scheduler's message) and is stored
+                    // beside the output: masked as the output is.
+                    let fault = o.fault.take().map(|mut c| {
+                        c.evidence = redactor.redact(&c.evidence).into_owned();
+                        c
+                    });
                     let (output, dropped) =
                         crate::executor::masked_end(&redactor, &o.output, o.dropped);
-                    (o.success, false, Some(output), dropped)
+                    (o.success, false, Some(output), dropped, fault)
                 }
                 Err(e) => {
                     // Distinguish a `timeout_secs` deadline kill from any other
@@ -666,11 +875,11 @@ impl Actor for WorkerActor {
                     // log as well, which the log views read first.
                     // As a note: a log that reached its cap still ends on
                     // why the attempt failed.
-                    if let (Some(sink), false) = (&log_sink, claim_lost) {
+                    if let (Some(sink), false) = (&log_sink, claim_lost || fenced) {
                         sink.note(&format!("{msg}
 "));
                     }
-                    (false, timed_out, Some(msg), 0)
+                    (false, timed_out, Some(msg), 0, None)
                 }
             };
 
@@ -700,12 +909,15 @@ impl Actor for WorkerActor {
                 retry_max_delay_secs: p.retry_max_delay_secs,
                 retry_on_timeout: p.retry_on_timeout,
                 retryable,
+                end_unconfirmed,
                 fence: p.fence,
                 finished: Instant::now(),
                 spec: p.spec,
                 stopped,
                 teardown: p.teardown,
                 confined,
+                fenced,
+                fault,
             }).is_err() {
                 tracing::warn!("result channel closed — reconcile loop may have exited");
             }
@@ -923,13 +1135,19 @@ impl WorkerPool {
         lease_keeper: Option<Arc<dyn LeaseKeeper>>,
         heartbeat: Duration,
     ) -> Result<Self> {
-        Self::with_checkout_tokens(size, executor, metrics, lease_keeper, heartbeat, None).await
+        Self::with_checkout_tokens(size, executor, metrics, lease_keeper, heartbeat, None, None).await
     }
 
     /// [`WorkerPool::with_lease_keeper`] with the operator's token service:
     /// each attempt of a task whose workspace has a checkout is given a
     /// credential minted for it, revoked when the attempt ends (see
     /// [`crate::checkout`]).
+    ///
+    /// `self_fence` is the lease's length where the pool fences
+    /// ([`crate::fence`]): a task whose lease goes half that long without a
+    /// renewal that came back is stopped, and its result marked
+    /// [`TaskResult::fenced`]. `None`: a failed renewal never stops a task.
+    /// It needs a keeper; without one it does nothing.
     pub async fn with_checkout_tokens(
         size: usize,
         executor: Arc<dyn Executor>,
@@ -937,6 +1155,7 @@ impl WorkerPool {
         lease_keeper: Option<Arc<dyn LeaseKeeper>>,
         heartbeat: Duration,
         checkout_tokens: Option<Arc<dyn CheckoutTokens>>,
+        self_fence: Option<Duration>,
     ) -> Result<Self> {
         if size == 0 {
             anyhow::bail!("worker pool size must be at least 1");
@@ -958,6 +1177,7 @@ impl WorkerPool {
                     metrics: Arc::clone(&metrics),
                     lease_keeper: lease_keeper.clone(),
                     heartbeat,
+                    self_fence,
                     slot: i,
                     busy: Arc::clone(&busy),
                     checkout_tokens: checkout_tokens.clone(),
@@ -1049,6 +1269,7 @@ mod tests {
                 success: true,
                 output: said,
                 dropped: 0,
+                fault: None,
             })
         }
     }
@@ -1119,6 +1340,7 @@ mod tests {
             None,
             Duration::from_secs(10),
             Some(tokens),
+            None,
         )
         .await
         .unwrap();
@@ -1133,6 +1355,7 @@ mod tests {
             retry_max_delay_secs: None,
             retry_on_timeout: true,
             fence: 1,
+            lease_from: None,
             spec: None,
             teardown: false,
             result_tx,
@@ -1415,6 +1638,7 @@ mod tests {
             retry_max_delay_secs: None,
             retry_on_timeout: true,
             fence: 1,
+            lease_from: None,
             spec: None,
             teardown: false,
             result_tx,
@@ -1554,10 +1778,22 @@ mod tests {
         stop_after: Option<Duration>,
         timeout_secs: Option<u64>,
     ) -> TaskResult {
+        dispatch_command_on_clock(executor, teardown, stop_after, vec!["sleep".into(), "600".into()], timeout_secs)
+            .await
+    }
+
+    /// [`dispatch_on_clock`], for a task whose command is `command`.
+    async fn dispatch_command_on_clock(
+        executor: Arc<dyn Executor>,
+        teardown: bool,
+        stop_after: Option<Duration>,
+        command: Vec<String>,
+        timeout_secs: Option<u64>,
+    ) -> TaskResult {
         let _one = ONE_POOL.lock().await;
         let mut pool = WorkerPool::new(1, executor, Arc::new(Metrics::new())).await.unwrap();
         let (result_tx, mut results) = tokio::sync::mpsc::unbounded_channel();
-        let ctx = ExecContext::new(vec!["sleep".into(), "600".into()], timeout_secs, None);
+        let ctx = ExecContext::new(command, timeout_secs, None);
         let stop = ctx.stop.clone();
         pool.dispatch(DispatchPayload {
             task_id: "t-1".into(),
@@ -1569,6 +1805,7 @@ mod tests {
             retry_max_delay_secs: None,
             retry_on_timeout: true,
             fence: 4,
+            lease_from: None,
             spec: None,
             teardown,
             result_tx,
@@ -1680,6 +1917,7 @@ mod tests {
                 success: true,
                 output: "deployed".into(),
                 dropped: 0,
+                fault: None,
             })
         }
     }
@@ -1752,9 +1990,35 @@ mod tests {
     #[test]
     fn only_a_kill_on_the_default_clock_names_the_field() {
         let said = |timed_out, default_clock| timed_out_on("x".into(), timed_out, default_clock);
-        assert!(said(true, true).contains("`timeout_secs`"));
-        assert_eq!(said(true, false), "x", "a clock the task named is its own choice");
-        assert_eq!(said(false, true), "x", "not a timeout");
+        assert!(said(true, Some(DefaultClock::Task)).contains("`timeout_secs`"));
+        assert!(said(true, Some(DefaultClock::McpStep)).contains("`timeout_secs`"));
+        assert_eq!(said(true, None), "x", "a clock the task named is its own choice");
+        assert_eq!(said(false, Some(DefaultClock::Task)), "x", "not a timeout");
+        assert_eq!(said(false, Some(DefaultClock::McpStep)), "x", "not a timeout");
+    }
+
+    /// An MCP step killed on its default is told that default: 15 minutes,
+    /// not the 25 s every other task gets, and is still a timeout.
+    #[tokio::test]
+    async fn a_kill_of_an_mcp_step_on_its_default_names_15_minutes() {
+        let result =
+            dispatch_command_on_clock(Arc::new(TimesOut), false, None, vec!["dagron-step-mcp".into()], None)
+                .await;
+        assert!(result.timed_out && !result.success);
+        let out = result.output.unwrap_or_default();
+        assert!(out.contains("dagron-step-mcp") && out.contains("15 minutes"), "{out}");
+
+        // Through a shell it is not seen, and is told the task's default.
+        let shelled = dispatch_command_on_clock(
+            Arc::new(TimesOut),
+            false,
+            None,
+            vec!["sh".into(), "-c".into(), "dagron-step-mcp".into()],
+            None,
+        )
+        .await;
+        let out = shelled.output.unwrap_or_default();
+        assert!(out.contains("names no `timeout_secs`") && !out.contains("15 minutes"), "{out}");
     }
 
     /// Counts its renewals, and always renews.
@@ -1805,6 +2069,7 @@ mod tests {
             retry_max_delay_secs: None,
             retry_on_timeout: true,
             fence: 1,
+            lease_from: None,
             spec: None,
             teardown: false,
             result_tx,
@@ -1878,6 +2143,7 @@ mod tests {
                         success: true,
                         output: String::new(),
                         dropped: 0,
+                        fault: None,
                     })
                 }
             }
@@ -1905,6 +2171,7 @@ mod tests {
             retry_max_delay_secs: None,
             retry_on_timeout: true,
             fence: 3,
+            lease_from: None,
             spec: None,
             teardown: false,
             result_tx,
@@ -2007,5 +2274,644 @@ mod tests {
             metrics.log_bytes_omitted.load(Ordering::Relaxed),
             bytes as u64
         );
+    }
+
+    /// A task that writes a few lines, then ends as it is told: a success, a
+    /// failure (whose reason the worker adds to its log as a note), or a
+    /// success whose executor seals its log.
+    #[derive(Clone, Copy)]
+    enum Chatty {
+        Succeeds,
+        Fails,
+        Seals,
+    }
+
+    #[async_trait]
+    impl Executor for Chatty {
+        async fn execute(&self, ctx: &ExecContext) -> Result<ExecOutput> {
+            let sink = ctx.log_sink.as_ref().expect("a log");
+            for n in 0..20 {
+                sink.append(&format!("line {n}\n"));
+            }
+            match self {
+                Chatty::Fails => anyhow::bail!("the tool gave up"),
+                Chatty::Succeeds | Chatty::Seals => {
+                    if let Chatty::Seals = self {
+                        sink.seal("sealed\n");
+                    }
+                    Ok(ExecOutput {
+                        success: true,
+                        output: String::new(),
+                        dropped: 0,
+                        fault: None,
+                    })
+                }
+            }
+        }
+    }
+
+    /// One attempt through a pool of one, with a log: its result, the chunks
+    /// sent by the time it came, and those sent after it, once the pool's
+    /// workers are gone.
+    async fn chunks_around_the_result(
+        executor: Arc<dyn Executor>,
+    ) -> (TaskResult, Vec<LogChunk>, Vec<LogChunk>) {
+        let _one = ONE_POOL.lock().await;
+        let mut pool = WorkerPool::new(1, executor, Arc::new(Metrics::new()))
+            .await
+            .unwrap();
+        let (result_tx, mut results) = tokio::sync::mpsc::unbounded_channel();
+        let (log_tx, mut logs) = tokio::sync::mpsc::unbounded_channel();
+        pool.dispatch(DispatchPayload {
+            task_id: "t-1".into(),
+            worker_id: "w-1".into(),
+            ctx: ExecContext::new(vec!["make".into()], Some(10), None),
+            attempt: 0,
+            max_attempts: 1,
+            retry_delay_secs: 0,
+            retry_max_delay_secs: None,
+            retry_on_timeout: true,
+            fence: 3,
+            lease_from: None,
+            spec: None,
+            teardown: false,
+            result_tx,
+            log_tx: Some(log_tx),
+        })
+        .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(60), results.recv())
+            .await
+            .expect("a result within 60 s")
+            .expect("a result");
+        let before = std::iter::from_fn(|| logs.try_recv().ok()).collect();
+        for worker in &pool.workers {
+            worker.stop(None);
+        }
+        for handle in std::mem::take(&mut pool._handles) {
+            let _ = handle.await;
+        }
+        let after = std::iter::from_fn(|| logs.try_recv().ok()).collect();
+        (result, before, after)
+    }
+
+    /// Every chunk of an attempt's log is sent before its result, however it
+    /// ends: a success, a failure with its note, a sealed log, and a log past
+    /// its cap, sealed or not. The engine writes what waits for a result
+    /// before it records it, and relies on this to have it all.
+    #[tokio::test]
+    async fn every_chunk_is_sent_before_the_result() {
+        let lines: String = (0..20).map(|n| format!("line {n}\n")).collect();
+        let ends: [(&str, Arc<dyn Executor>); 5] = [
+            ("a success", Arc::new(Chatty::Succeeds)),
+            ("a failure", Arc::new(Chatty::Fails)),
+            ("a sealed log", Arc::new(Chatty::Seals)),
+            ("a capped log", Arc::new(PastTheCap::Fails)),
+            ("a sealed capped log", Arc::new(PastTheCap::Seals)),
+        ];
+        for (end, executor) in ends {
+            let (result, before, after) = chunks_around_the_result(executor).await;
+            assert!(!before.is_empty(), "{end}: its log was sent");
+            assert!(
+                after.is_empty(),
+                "{end}: nothing is sent after the result: {:?}",
+                after.iter().map(|c| &c.chunk).collect::<Vec<_>>()
+            );
+            assert!(before.iter().all(|c| c.task_id == "t-1" && c.fence == 3));
+            let log = before.iter().fold(String::new(), |log, c| match c.first {
+                true => c.chunk.clone(),
+                false => log + &c.chunk,
+            });
+            match end {
+                "a success" => {
+                    assert!(result.success);
+                    assert_eq!(log, lines, "{end}");
+                }
+                "a failure" => {
+                    assert!(!result.success);
+                    assert_eq!(log, format!("{lines}the tool gave up\n"), "{end}");
+                }
+                "a sealed log" => {
+                    assert!(result.success);
+                    assert_eq!(log, "sealed\n", "{end}");
+                }
+                "a capped log" => {
+                    assert!(!result.success);
+                    assert!(log.ends_with("the tool gave up\n"), "{end}");
+                }
+                _ => {
+                    assert!(result.success);
+                    let last = &before.last().unwrap().chunk;
+                    assert!(last.contains("what follows is its end"), "{end}");
+                }
+            }
+        }
+    }
+
+    // ── Self-fencing, on tokio's paused clock ─────────────────────────────────
+
+    /// A task that works for `work` and succeeds, unless it is told to stop
+    /// first: then it notes when, and the grace it was given, and is gone
+    /// `teardown` later. Or it never goes (`hears: false`), or succeeds as it
+    /// is told (`succeeds_when_told`).
+    struct Fenceable {
+        base: tokio::time::Instant,
+        work: Duration,
+        hears: bool,
+        succeeds_when_told: bool,
+        teardown: Duration,
+        told_at: Mutex<Option<Duration>>,
+        grace: Mutex<Option<u64>>,
+    }
+
+    impl Fenceable {
+        fn new(base: tokio::time::Instant, work: Duration) -> Self {
+            Self {
+                base,
+                work,
+                hears: true,
+                succeeds_when_told: false,
+                teardown: Duration::from_secs(3),
+                told_at: Mutex::new(None),
+                grace: Mutex::new(None),
+            }
+        }
+
+        fn told_at(&self) -> Option<Duration> {
+            *self.told_at.lock().unwrap()
+        }
+    }
+
+    #[async_trait]
+    impl Executor for Fenceable {
+        async fn execute(&self, ctx: &ExecContext) -> Result<ExecOutput> {
+            tokio::select! {
+                _ = tokio::time::sleep(self.work) => {
+                    return Ok(ExecOutput { success: true, output: "done".into(), dropped: 0, fault: None });
+                }
+                _ = ctx.stop.requested() => {}
+            }
+            *self.told_at.lock().unwrap() = Some(self.base.elapsed());
+            *self.grace.lock().unwrap() = Some(ctx.stop_grace_secs());
+            if self.succeeds_when_told {
+                return Ok(ExecOutput { success: true, output: "deployed".into(), dropped: 0, fault: None });
+            }
+            if !self.hears {
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(self.teardown).await;
+            Err(anyhow::Error::new(ClaimLost))
+        }
+    }
+
+    /// A lease keeper cut off from its store from `from` to `until` (since
+    /// `base`): each renewal then fails, or hangs (`hang`). Or one whose
+    /// claim is gone (`gone`), by its own fence where it says a `budget`,
+    /// from `fenced_from` on. It notes when each renewal was asked for.
+    struct Outage {
+        base: tokio::time::Instant,
+        from: Duration,
+        until: Duration,
+        hang: bool,
+        gone: bool,
+        budget: Option<Duration>,
+        fenced_from: Duration,
+        calls: Mutex<Vec<Duration>>,
+    }
+
+    impl Outage {
+        fn new(base: tokio::time::Instant, from: Duration, until: Duration) -> Self {
+            Self {
+                base,
+                from,
+                until,
+                hang: false,
+                gone: false,
+                budget: None,
+                fenced_from: Duration::ZERO,
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<Duration> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl LeaseKeeper for Outage {
+        async fn renew(&self, _task_id: &str, _worker_id: &str, _fence: i64) -> Result<bool> {
+            let at = self.base.elapsed();
+            self.calls.lock().unwrap().push(at);
+            if self.gone {
+                return Ok(false);
+            }
+            if at >= self.from && at < self.until {
+                if self.hang {
+                    std::future::pending::<()>().await;
+                }
+                anyhow::bail!("connection refused");
+            }
+            Ok(true)
+        }
+
+        fn fenced(&self, _task_id: &str, _fence: i64) -> Option<Duration> {
+            self.budget.filter(|_| self.base.elapsed() >= self.fenced_from)
+        }
+    }
+
+    fn secs(s: f64) -> Duration {
+        Duration::from_secs_f64(s)
+    }
+
+    /// One dispatch through a pool of one that renews through `keeper` every
+    /// `heartbeat` and fences a lease of `self_fence`: the result, and when it
+    /// came (since `base`). The caller holds [`ONE_POOL`].
+    async fn fenced_run(
+        base: tokio::time::Instant,
+        executor: Arc<dyn Executor>,
+        keeper: Arc<dyn LeaseKeeper>,
+        heartbeat: Duration,
+        self_fence: Option<Duration>,
+        lease_from: Option<tokio::time::Instant>,
+        ctx: ExecContext,
+    ) -> (TaskResult, Duration) {
+        let mut pool = WorkerPool::with_checkout_tokens(
+            1,
+            executor,
+            Arc::new(Metrics::new()),
+            Some(keeper),
+            heartbeat,
+            None,
+            self_fence,
+        )
+        .await
+        .unwrap();
+        let (result_tx, mut results) = tokio::sync::mpsc::unbounded_channel();
+        pool.dispatch(DispatchPayload {
+            task_id: "t-1".into(),
+            worker_id: "w-1".into(),
+            ctx,
+            attempt: 0,
+            max_attempts: 1,
+            retry_delay_secs: 0,
+            retry_max_delay_secs: None,
+            retry_on_timeout: true,
+            fence: 1,
+            lease_from,
+            spec: None,
+            teardown: false,
+            result_tx,
+            log_tx: None,
+        })
+        .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(3600), results.recv())
+            .await
+            .expect("a result within the hour")
+            .expect("a result");
+        let came = base.elapsed();
+        for worker in &pool.workers {
+            worker.stop(None);
+        }
+        for handle in std::mem::take(&mut pool._handles) {
+            let _ = handle.await;
+        }
+        (result, came)
+    }
+
+    fn long_task() -> ExecContext {
+        ExecContext::new(vec!["sleep".into(), "600".into()], Some(600), None)
+    }
+
+    fn with_grace(mut ctx: ExecContext, grace: &str) -> ExecContext {
+        ctx.env.push(dagron_core::dag::EnvVar {
+            name: crate::executor::ENV_STEP_GRACE.into(),
+            value: grace.into(),
+            value_from: None,
+        });
+        ctx
+    }
+
+    /// A lease of 33 s: a fence at 16.5 s past the last renewal sent, a
+    /// budget of 6 s, a renewal every 5.5 s.
+    const LEASE_33: Duration = Duration::from_secs(33);
+
+    /// Cut off for good after one renewal: renewals that fail are tried
+    /// again every 2 s, and half a lease after the last one that came back
+    /// was sent the work is told to stop, within the budget. Nothing is
+    /// renewed from there on, and the result is fenced: not to be recorded.
+    #[tokio::test(start_paused = true)]
+    async fn a_lease_that_cannot_be_renewed_is_fenced_at_half_its_length() {
+        let _one = ONE_POOL.lock().await;
+        let base = tokio::time::Instant::now();
+        let executor = Arc::new(Fenceable::new(base, Duration::from_secs(600)));
+        let keeper = Arc::new(Outage::new(base, secs(7.0), Duration::MAX));
+        let every = fence::beat_every(LEASE_33, None, true);
+        assert_eq!(every, secs(5.5));
+        let (result, came) = fenced_run(
+            base,
+            executor.clone(),
+            keeper.clone(),
+            every,
+            Some(LEASE_33),
+            Some(base),
+            with_grace(long_task(), "600"),
+        )
+        .await;
+        // The renewal sent at 5.5 s came back; the fence is 16.5 s on.
+        assert_eq!(executor.told_at(), Some(secs(22.0)));
+        assert_eq!(*executor.grace.lock().unwrap(), Some(6), "the grace is cut to the budget");
+        assert_eq!(
+            keeper.calls(),
+            [5.5, 11.0, 13.0, 15.0, 17.0, 19.0, 21.0].map(secs),
+            "a failed renewal is tried again at the fence's pace, and none after the fence"
+        );
+        assert!(result.fenced);
+        assert_eq!(result.stopped, Stopped::Gone);
+        assert!(!result.success);
+        assert_eq!(came, secs(25.0), "once the work was gone");
+    }
+
+    /// A renewal that hangs does not hold the fence off, nor the work's
+    /// end: the fence trips on time, and the result comes as soon as the
+    /// work is gone.
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_renewal_does_not_hold_off_the_fence() {
+        let _one = ONE_POOL.lock().await;
+        let base = tokio::time::Instant::now();
+        let executor = Arc::new(Fenceable::new(base, Duration::from_secs(600)));
+        let keeper = Arc::new(Outage { hang: true, ..Outage::new(base, secs(7.0), Duration::MAX) });
+        let (result, came) = fenced_run(
+            base,
+            executor.clone(),
+            keeper.clone(),
+            secs(5.5),
+            Some(LEASE_33),
+            Some(base),
+            long_task(),
+        )
+        .await;
+        assert_eq!(keeper.calls(), [5.5, 11.0].map(secs), "one renewal at a time");
+        assert_eq!(executor.told_at(), Some(secs(22.0)));
+        assert!(result.fenced);
+        assert_eq!(result.stopped, Stopped::Gone);
+        assert_eq!(came, secs(25.0));
+    }
+
+    /// Nor does it hold off the stop's cap, for work that never hears the
+    /// stop.
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_renewal_does_not_hold_off_the_stop_s_cap() {
+        let _one = ONE_POOL.lock().await;
+        TEARDOWN_CAP_MS.store(4_000, Ordering::Relaxed);
+        let base = tokio::time::Instant::now();
+        let executor = Arc::new(Fenceable { hears: false, ..Fenceable::new(base, Duration::from_secs(600)) });
+        let keeper = Arc::new(Outage { hang: true, ..Outage::new(base, secs(7.0), Duration::MAX) });
+        let (result, came) = fenced_run(
+            base,
+            executor.clone(),
+            keeper,
+            secs(5.5),
+            Some(LEASE_33),
+            Some(base),
+            long_task(),
+        )
+        .await;
+        TEARDOWN_CAP_MS.store(0, Ordering::Relaxed);
+        assert!(result.fenced);
+        assert_eq!(result.stopped, Stopped::Unseen);
+        assert_eq!(came, secs(26.0), "the fence at 22 s, and the cap past it");
+    }
+
+    /// An outage shorter than the window does not fence: the renewals that
+    /// fail are tried again every 2 s, the first that comes back moves the
+    /// fence on, and the task runs to its end and is said as ever.
+    #[tokio::test(start_paused = true)]
+    async fn an_outage_shorter_than_the_window_does_not_fence() {
+        let _one = ONE_POOL.lock().await;
+        let base = tokio::time::Instant::now();
+        let executor = Arc::new(Fenceable::new(base, Duration::from_secs(40)));
+        let keeper = Arc::new(Outage::new(base, secs(7.0), secs(15.0)));
+        let (result, came) = fenced_run(
+            base,
+            executor.clone(),
+            keeper.clone(),
+            secs(5.5),
+            Some(LEASE_33),
+            Some(base),
+            long_task(),
+        )
+        .await;
+        assert!(result.success && !result.fenced);
+        assert_eq!(result.stopped, Stopped::No);
+        assert_eq!(executor.told_at(), None);
+        assert_eq!(&keeper.calls()[..4], &[5.5, 11.0, 13.0, 15.0].map(secs));
+        assert_eq!(came, secs(40.0));
+    }
+
+    /// A long grace is cut to the budget, and the worker's wait for the
+    /// stop is bounded by the cut grace, not the task's 600 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_fenced_stop_cuts_the_grace_and_the_wait_for_it() {
+        let _one = ONE_POOL.lock().await;
+        let base = tokio::time::Instant::now();
+        let executor = Arc::new(Fenceable { hears: false, ..Fenceable::new(base, Duration::from_secs(6000)) });
+        // A lease of 24 s: a fence at 12 s, a budget of 2 s.
+        let lease = Duration::from_secs(24);
+        assert_eq!(fence::budget(lease), Duration::from_secs(2));
+        let keeper = Arc::new(Outage::new(base, Duration::ZERO, Duration::MAX));
+        let (result, came) = fenced_run(
+            base,
+            executor.clone(),
+            keeper,
+            fence::beat_every(lease, None, true),
+            Some(lease),
+            Some(base),
+            with_grace(long_task(), "600"),
+        )
+        .await;
+        assert_eq!(executor.told_at(), Some(secs(12.0)));
+        assert_eq!(*executor.grace.lock().unwrap(), Some(2));
+        assert!(result.fenced);
+        assert_eq!(result.stopped, Stopped::Unseen);
+        let cap = 2 + STOP_CONFIRM_SECS + STOP_CAP_SLACK_SECS;
+        assert_eq!(came, secs(12.0) + Duration::from_secs(cap));
+    }
+
+    /// Work whose claim was taken away (a cancel), and which is still in its
+    /// long grace when the keeper fences the claim, has that grace cut to
+    /// the fence's budget, and its result is fenced.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_under_way_is_cut_when_its_claim_is_fenced_later() {
+        let _one = ONE_POOL.lock().await;
+        let base = tokio::time::Instant::now();
+        let executor = Arc::new(Fenceable { hears: false, ..Fenceable::new(base, Duration::from_secs(6000)) });
+        let keeper = Arc::new(Outage {
+            gone: true,
+            budget: Some(Duration::from_secs(2)),
+            fenced_from: Duration::from_secs(40),
+            ..Outage::new(base, Duration::MAX, Duration::MAX)
+        });
+        let (result, came) = fenced_run(
+            base,
+            executor.clone(),
+            keeper,
+            Duration::from_secs(5),
+            None,
+            None,
+            with_grace(long_task(), "600"),
+        )
+        .await;
+        // Told at the first renewal, with its whole grace.
+        assert_eq!(executor.told_at(), Some(secs(5.0)));
+        assert_eq!(*executor.grace.lock().unwrap(), Some(600));
+        assert!(result.fenced);
+        assert_eq!(result.stopped, Stopped::Unseen);
+        // Fenced at the tick at 40 s, the cut cap (2 + 15 + 10 s from 5 s)
+        // already out: waited on no longer, not for 600 s.
+        assert_eq!(came, secs(40.0));
+    }
+
+    /// Work that succeeds as the fence tells it to stop is not said as a
+    /// success: the lease may be another's by now.
+    #[tokio::test(start_paused = true)]
+    async fn a_success_at_the_fence_is_not_said() {
+        let _one = ONE_POOL.lock().await;
+        let base = tokio::time::Instant::now();
+        let executor = Arc::new(Fenceable { succeeds_when_told: true, ..Fenceable::new(base, Duration::from_secs(600)) });
+        let keeper = Arc::new(Outage::new(base, Duration::ZERO, Duration::MAX));
+        let (result, _) = fenced_run(
+            base,
+            executor,
+            keeper,
+            secs(5.5),
+            Some(LEASE_33),
+            Some(base),
+            long_task(),
+        )
+        .await;
+        assert!(result.fenced && !result.success);
+        assert_eq!(result.stopped, Stopped::Gone);
+        assert_eq!(result.output.as_deref(), Some(ClaimLost.to_string().as_str()));
+    }
+
+    /// The fence counts from when the lease was granted, which the dispatch
+    /// says: a claim that took half the lease to reach the worker is fenced
+    /// at once, before any renewal.
+    #[tokio::test(start_paused = true)]
+    async fn the_fence_counts_from_the_claim_not_the_dispatch() {
+        let _one = ONE_POOL.lock().await;
+        let base = tokio::time::Instant::now();
+        let executor = Arc::new(Fenceable::new(base, Duration::from_secs(600)));
+        let keeper = Arc::new(Outage::new(base, Duration::MAX, Duration::MAX));
+        let (result, _) = fenced_run(
+            base,
+            executor.clone(),
+            keeper.clone(),
+            secs(5.5),
+            Some(LEASE_33),
+            Some(base - fence::window(LEASE_33)),
+            long_task(),
+        )
+        .await;
+        assert_eq!(executor.told_at(), Some(Duration::ZERO));
+        assert!(keeper.calls().is_empty(), "fenced before its first renewal");
+        assert!(result.fenced);
+    }
+
+    /// An executor that notes whether it was ever entered.
+    #[derive(Default)]
+    struct Entered(std::sync::atomic::AtomicBool);
+
+    #[async_trait]
+    impl Executor for Entered {
+        async fn execute(&self, _ctx: &ExecContext) -> Result<ExecOutput> {
+            self.0.store(true, Ordering::SeqCst);
+            Ok(ExecOutput { success: true, output: "ran".into(), dropped: 0, fault: None })
+        }
+    }
+
+    /// A claim already past its fence when it reaches the worker (its
+    /// dispatch took longer than half the lease) starts nothing: the
+    /// executor is never entered, and the result is fenced, as a tripped
+    /// fence's is.
+    #[tokio::test(start_paused = true)]
+    async fn a_claim_past_its_fence_on_arrival_never_enters_the_executor() {
+        let _one = ONE_POOL.lock().await;
+        let base = tokio::time::Instant::now();
+        let executor = Arc::new(Entered::default());
+        let keeper = Arc::new(Outage::new(base, Duration::MAX, Duration::MAX));
+        let (result, came) = fenced_run(
+            base,
+            executor.clone(),
+            keeper.clone(),
+            secs(5.5),
+            Some(LEASE_33),
+            Some(base - fence::window(LEASE_33) - Duration::from_secs(1)),
+            long_task(),
+        )
+        .await;
+        assert!(!executor.0.load(Ordering::SeqCst), "the executor was never entered");
+        assert!(keeper.calls().is_empty(), "nor the lease renewed");
+        assert!(result.fenced && !result.success);
+        assert_eq!(result.stopped, Stopped::Gone);
+        assert_eq!(came, Duration::ZERO, "given up at once");
+    }
+
+    /// With the fence off, renewals that fail forever never stop the work:
+    /// as before.
+    #[tokio::test(start_paused = true)]
+    async fn with_the_fence_off_a_lease_that_cannot_be_renewed_runs_on() {
+        let _one = ONE_POOL.lock().await;
+        let base = tokio::time::Instant::now();
+        // Ends between two beats: at a beat's instant, which comes first is
+        // the select's toss.
+        let executor = Arc::new(Fenceable::new(base, Duration::from_secs(55)));
+        let keeper = Arc::new(Outage::new(base, Duration::ZERO, Duration::MAX));
+        let (result, came) = fenced_run(
+            base,
+            executor.clone(),
+            keeper.clone(),
+            Duration::from_secs(10),
+            None,
+            Some(base),
+            long_task(),
+        )
+        .await;
+        assert!(result.success && !result.fenced);
+        assert_eq!(executor.told_at(), None);
+        assert_eq!(came, Duration::from_secs(55));
+        assert_eq!(
+            keeper.calls(),
+            [10, 20, 30, 40, 50].map(Duration::from_secs),
+            "at the old pace, with no retries"
+        );
+    }
+
+    /// A keeper that fenced the claim itself (its `Ok(false)` with a budget)
+    /// has the work gone within that budget, and the result marked fenced;
+    /// a pool that does not fence of its own still hears it.
+    #[tokio::test(start_paused = true)]
+    async fn a_keeper_s_own_fence_cuts_the_grace_and_marks_the_result() {
+        let _one = ONE_POOL.lock().await;
+        let base = tokio::time::Instant::now();
+        let executor = Arc::new(Fenceable::new(base, Duration::from_secs(600)));
+        let keeper = Arc::new(Outage {
+            gone: true,
+            budget: Some(Duration::from_secs(1)),
+            ..Outage::new(base, Duration::MAX, Duration::MAX)
+        });
+        let (result, _) = fenced_run(
+            base,
+            executor.clone(),
+            keeper,
+            Duration::from_secs(1),
+            None,
+            None,
+            with_grace(long_task(), "600"),
+        )
+        .await;
+        assert_eq!(*executor.grace.lock().unwrap(), Some(1));
+        assert!(result.fenced);
+        assert_eq!(result.stopped, Stopped::Gone);
     }
 }

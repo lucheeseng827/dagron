@@ -1,0 +1,44 @@
+# An action workflow: cordon a node and drain it, as an agent may propose it
+# and dagron runs it. Compiled like k8s_scale.yaml into a plan run and an
+# apply run of `step: kube-action` tasks; never run as written.
+#
+# A drain evicts, through the Eviction API, the pods the approved plan named
+# and no other; each eviction is held by the pods' PodDisruptionBudgets and
+# bound to the uid of the pod the drain judged. It refuses a pod no
+# controller owns, and a pod with an emptyDir or a generic ephemeral volume
+# (storage that goes with the pod) unless allow_local_storage is true. It
+# leaves kube-system's pods, as it leaves DaemonSet pods. Rolled back, the node is uncordoned; evicted pods are not put back.
+#
+# What the tasks need from the operator: the class's ServiceAccount (the
+# chart's actions.rbac, with k8s.cordon-drain in actions.classes; it is
+# cluster-wide), and the network allowlist `dagron-action`.
+#
+# Check it offline with `dagron validate examples/actions/k8s_cordon_drain.yaml`.
+name: k8s-cordon-drain
+tags: [kubernetes]
+action:
+  class: k8s.cordon-drain
+  inputs:
+    node: { type: string, pattern: "[a-z0-9]([a-z0-9.-]{0,61}[a-z0-9])?", description: The node to drain }
+    # Evict a pod with an emptyDir or a generic ephemeral volume, whose
+    # data is lost. Left out of a run, it is false.
+    allow_local_storage: { type: bool, default: false, description: Evict pods with an emptyDir or a generic ephemeral volume }
+  target: "k8s:node/{{ node }}"
+  preconditions:
+    - object_exists
+    - pdbs_allow_eviction      # required for k8s.cordon-drain
+    - not_last_ready_node      # required for k8s.cordon-drain
+  blast_radius:
+    scope: node
+    reversible: true
+    data_loss: true            # allow_local_storage can lose a pod's emptyDir or ephemeral volume: required with that input
+    limits:
+      max_pods: 30             # required for k8s.cordon-drain
+  verify:
+    timeout: 10m               # the drain waits on evictions about as long
+    checks: [node_unschedulable, no_evictable_pods]
+  rollback: restore_snapshot   # uncordon
+  service_account: dagron-action-k8s-cordon-drain
+  approval:
+    approvers: ["group:sre-oncall"]
+    timeout: 15m

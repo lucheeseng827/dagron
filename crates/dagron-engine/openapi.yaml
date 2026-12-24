@@ -436,7 +436,21 @@ paths:
         `task=`/`status=` choose which task output is read at all; the filter
         params then choose which of those lines survive. `total` and `matched`
         are counted **before** the line cap, so a truncated view always says how
-        much it hid.
+        much it hid. They count only what the view read, though: each selected
+        task's log is read to at most its last 1 Mi characters (the cap is per
+        task, so a view of N selected tasks sends up to N Mi; an unselected
+        task's log is not read), and for a task with `cut: true` the lines
+        before its `offset` are neither counted nor searched — `q=`/`regex=`
+        find nothing there. Its whole log is the task view's, a `?window=` at a
+        time.
+
+
+        A line's `n` counts from the start of what was read: for a `cut` task,
+        from that response's `offset`, which moves on as the log grows, so the
+        same line has another `n` in the next poll. Its stable key is
+        (`task_id`, `attempt`, `at`), `at` being where the line starts in the
+        task's whole log; for a task not cut, (`task_id`, `attempt`, `n`) is
+        one too.
       operationId: runLogs
       parameters:
         - $ref: "#/components/parameters/RunId"
@@ -465,7 +479,7 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [run_id, tasks, lines, total, matched, truncated, eof, filtered, limit]
+                required: [run_id, tasks, lines, total, matched, truncated, cut, eof, filtered, limit]
                 properties:
                   run_id: { type: string, format: uuid }
                   tasks:
@@ -483,6 +497,27 @@ paths:
                         selected: { type: boolean, description: inside the request's task/status scope }
                         total: { type: integer, description: raw lines (0 for an unselected task) }
                         matched: { type: integer, description: lines the filter matched in this task }
+                        cut:
+                          type: boolean
+                          description: >
+                            This task's log was read from past its start: only its last
+                            1 Mi characters or fewer, from a line's start, are in this
+                            view, and its lines' `n` count from `offset` (relative to
+                            this response's `offset`, which moves on as the log grows;
+                            a line's stable key is its `at`). Its `total` and `matched`
+                            count only those lines. The whole of it is the task's own
+                            view.
+                        offset:
+                          type: integer
+                          description: >
+                            Where this view's read of the task's log began, in
+                            characters. Absent for an unselected task, and for the end
+                            of a log the log store keeps.
+                        size:
+                          type: integer
+                          description: >
+                            The task's whole log's length in characters. Absent as
+                            `offset` is.
                         started_at:
                           type: string
                           description: >
@@ -502,6 +537,7 @@ paths:
                   total: { type: integer, description: raw lines across the selected tasks }
                   matched: { type: integer, description: matched lines, before the line cap }
                   truncated: { type: boolean, description: the cap dropped lines that matched }
+                  cut: { type: boolean, description: "a selected task's log was read from past its start (its `cut`)" }
                   eof: { type: boolean, description: every selected task is terminal }
                   filtered: { type: boolean, description: any filter grammar was in effect }
                   limit: { type: integer, description: the effective line cap }
@@ -787,7 +823,9 @@ paths:
         "409":
           description: >
             Run is not in a rerunnable state: failed/cancelled, or with
-            `from: all` succeeded/failed/cancelled
+            `from: all` succeeded/failed/cancelled. Or the run is compiled
+            from an action workflow (`action-plan`, `action-apply`), which
+            its intent alone runs again: the error starts `action_run:`.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -834,7 +872,9 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "409":
-          description: Task is not in a retryable (failed/cancelled) state
+          description: >
+            Task is not in a retryable (failed/cancelled) state, or its run is
+            compiled from an action workflow (the error starts `action_run:`)
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -882,7 +922,9 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "409":
-          description: Task is not in a clearable (completed) state
+          description: >
+            Task is not in a clearable (completed) state, or its run is
+            compiled from an action workflow (the error starts `action_run:`)
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -934,7 +976,10 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "409":
-          description: Task is not awaiting approval
+          description: >
+            Task is not awaiting approval, or its run is compiled from an action
+            workflow (the error starts `action_run:`; its gate is answered
+            through its intent)
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -978,7 +1023,10 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "409":
-          description: Task is not awaiting approval
+          description: >
+            Task is not awaiting approval, or its run is compiled from an action
+            workflow (the error starts `action_run:`; its gate is answered
+            through its intent)
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -1094,7 +1142,10 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "409":
-          description: A concurrent redrive, or a discard, took the dead letter first
+          description: >
+            A concurrent redrive, or a discard, took the dead letter first; or
+            its payload is a run compiled from an action workflow (the error
+            starts `action_run:`; the dead letter stays)
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -1414,6 +1465,20 @@ components:
             task_id: { type: string, format: uuid }
             task: { type: string, description: Task name (ids are opaque to humans) }
             attempt: { type: integer, format: int64 }
+            n:
+              type: integer
+              description: >
+                1-based line number in what the view read of the task's log,
+                unfiltered: from its start, or for a task read from past it
+                (its `cut`), from that response's `offset`, which moves on as
+                the log grows. Not a stable key for a cut task's line; `at` is.
+            at:
+              type: integer
+              description: >
+                Where the line starts in the task's whole log, in characters.
+                With `task_id` and `attempt`, a key for the line that holds from
+                one poll to the next as the log grows. Absent where the task's
+                `offset` is (the end of a log the log store keeps).
 
     DeadLetter:
       type: object
@@ -1663,18 +1728,22 @@ components:
           format: date-time
           nullable: true
           description: >-
-            Quota wait — when the Kubernetes namespace ResourceQuota first
-            refused this task's pod. These three fields are set only while the
-            task is `ready` and waiting on that quota: it is back in the queue,
-            `scheduled_at` is its next probe, and the refusals consumed no
-            attempt.
+            Quota wait (the name is historical: any hand-back) — when the
+            executor first handed this task back unstarted: a full Kubernetes
+            namespace ResourceQuota, the namespace's network sentinel, or the
+            executor's API. These three fields are set only while the task is
+            `ready` and waiting so: it is back in the queue, `scheduled_at` is
+            its next probe, and the refusals consumed no attempt.
         quota_wait_detail:
           type: string
           nullable: true
           description: >-
-            Quota wait — the last refusal: which quota, and what was requested,
-            used and limited. Set only while the task is `ready` and waiting on
-            a Kubernetes namespace ResourceQuota.
+            Quota wait — the last refusal, which says what the task waits on.
+            It begins `not started: `, then `waiting on the namespace's network
+            sentinel` or `waiting on the executor's API` where it waits on
+            those; otherwise it is a quota's refusal (which quota, and what was
+            requested, used and limited). Set only while the task is `ready`
+            and waiting.
         quota_waits:
           type: integer
           format: int64

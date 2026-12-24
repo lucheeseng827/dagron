@@ -46,7 +46,7 @@ The same spec runs as an ordinary task too, as YAML text in `HTTP_EXTRACT`:
 
 ```yaml
   - name: extract
-    docker_image: mancube/dagron-step-http:0.12
+    docker_image: mancube/dagron-step-http:0.13
     command: ["dagron-step-http"]
     env:
       - { name: SHOP_API_TOKEN, value_from: { secret: SHOP_API_TOKEN } }

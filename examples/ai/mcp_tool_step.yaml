@@ -10,7 +10,7 @@
 # so must whatever MCP server it spawns.
 #
 #   # log in first — docs/HOWTO.md §2 writes the session to cookies.txt
-#   curl -fsS -b cookies.txt -X POST localhost:8080/api/runs \
+#   curl -fsS -b cookies.txt -H 'Origin: http://localhost:8080' -X POST localhost:8080/api/runs \
 #     -H 'content-type: application/json' \
 #     --data "$(jq -Rn --rawfile s examples/ai/mcp_tool_step.yaml '{yaml:$s, parameters:{doc:"/data/report.md"}}')"
 name: mcp-tool-step
@@ -40,9 +40,10 @@ tasks:
       # tool a second time.
       - { name: DAGRON_MCP_STEP_OUTPUT, value: "/artifacts/doc.txt" }
       - { name: DAGRON_MCP_STEP_TIMEOUT_SECS, value: "60" }
-    # The task's own clock, above the step's: without it the engine's 25 s
-    # default kills the task before the 60 s above can apply. The step ends
-    # its call inside this clock either way, and says which one ran out.
+    # The task's own clock, above the step's. Its command is `dagron-step-mcp`,
+    # so without it the engine would give it 15 minutes; 90 s is set to bound a
+    # server that hangs. The step ends its call inside this clock either way,
+    # and says which one ran out.
     timeout_secs: 90
     # An MCP server can be slow, flaky, or rate-limited. This is exactly what a
     # task gets for free and an in-loop tool call does not.
@@ -71,7 +72,9 @@ tasks:
         "$(cat /artifacts/count.txt)" > /artifacts/args.json
         && dagron-step-mcp
     depends_on: [word_count]
-    # `npx -y` may download the server first: longer than the 25 s default.
+    # Run through `sh -c`, so the engine does not see `dagron-step-mcp` and its
+    # 15-minute default does not apply: hence `timeout_secs`. `npx -y` may
+    # download the server first, longer than the 25 s default.
     timeout_secs: 120
     env:
       - { name: DAGRON_MCP_STEP_SERVER, value: "npx" }

@@ -527,6 +527,27 @@ pub struct Report {
     /// an added field an older end may ignore is no new version.
     #[serde(default = "retryable_unless_said")]
     pub retryable: bool,
+    /// Whether the task's process was not seen to go as it ended
+    /// (dagron-executor's `EndUnconfirmed`, or a stop not seen through):
+    /// what it started may still be running, and the engine says so in its
+    /// output, which an action's recovery waits on. Said apart from
+    /// `retryable`, which a failure not to be tried again for another reason
+    /// may set too; `Some(false)` is a runner's word that its end was seen.
+    /// A runner that predates the field says nothing: read as such a runner
+    /// meant it, failing closed ([`Report::unconfirmed_end`]). Protocol 0, as
+    /// `retryable` is.
+    #[serde(default)]
+    pub end_unconfirmed: Option<bool>,
+}
+
+impl Report {
+    /// Whether the task's process was not seen to go, as kept: the runner's
+    /// word, or, where it says none (one that predates the field), its
+    /// `retryable: false`, which such a runner said only of an end it could
+    /// not see. A failure it says may be tried again had its end seen.
+    pub fn unconfirmed_end(&self) -> bool {
+        self.end_unconfirmed.unwrap_or(!self.retryable)
+    }
 }
 
 /// What [`Report::retryable`] is where a runner does not say it.
@@ -694,6 +715,30 @@ mod tests {
         assert!(back.services.is_empty() && !back.docker_daemon);
     }
 
+    /// A result's `end_unconfirmed`: a runner's word is kept; one that says
+    /// none (it predates the field) and says its failure is not to be tried
+    /// again is read as an end not seen, as such a runner meant it, failing
+    /// closed; `Some(false)` is an end seen, whatever `retryable` says.
+    #[test]
+    fn a_report_s_unconfirmed_end_fails_closed_where_it_is_not_said() {
+        let word = |retryable: bool, said: Option<bool>| {
+            let mut v = serde_json::json!({
+                "session_id": "s1", "fence": 3, "outcome": "timed_out",
+                "output": "timed out", "retryable": retryable,
+            });
+            if let Some(said) = said {
+                v["end_unconfirmed"] = serde_json::json!(said);
+            }
+            serde_json::from_value::<Report>(v)
+                .unwrap()
+                .unconfirmed_end()
+        };
+        assert!(word(false, None), "an older runner's not-retryable end");
+        assert!(!word(true, None), "an older runner's retryable failure");
+        assert!(!word(false, Some(false)), "said seen");
+        assert!(word(true, Some(true)), "said not seen");
+    }
+
     /// A result's `retryable` crosses the wire both ways: a runner's word is
     /// kept, a runner that predates it is read as `true` (a retry as ever),
     /// and a dagron-api that predates it reads the new word, field and all.
@@ -706,8 +751,10 @@ mod tests {
             exit_code: None,
             output: "timed out".into(),
             retryable: false,
+            end_unconfirmed: Some(true),
         };
         let json = serde_json::to_value(&held).unwrap();
+        assert_eq!(json["end_unconfirmed"], true);
         assert_eq!(json["retryable"], false);
         let back: Report = serde_json::from_value(json.clone()).unwrap();
         assert!(!back.retryable);
@@ -722,6 +769,12 @@ mod tests {
             old.retryable,
             "a runner that does not say is retried as before"
         );
+        assert_eq!(old.end_unconfirmed, None);
+        assert!(
+            !old.unconfirmed_end(),
+            "a runner that does not say, of a failure it retries, saw its end"
+        );
+        assert!(back.unconfirmed_end());
 
         // The report as a dagron-api of before reads it: unknown fields are
         // passed over, not refused.

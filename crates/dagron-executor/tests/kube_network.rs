@@ -28,6 +28,13 @@
 //! where that names one already in the namespace (tests/k3s.sh has the
 //! chart make it, and it has to allow the pods labelled
 //! `dagron-test/allowed=yes` on 8080), and otherwise one this test applies.
+//! Its gate asks the namespace's network sentinel (the chart's, where
+//! tests/k3s.sh applied it, and otherwise one these tests make), and a list
+//! that allows the API server, as an action's must, is held and starts:
+//! the blocker the sentinel was made for, and is cleared by the engine once
+//! its gate has passed. An engine told of an allowlist with no sentinel up,
+//! or one its list takes in, does not start; and a sentinel restarted while
+//! a task's pod is on its way fails the task, its command never run.
 //!
 //! What these leave on the cluster: the standing policy in the namespace
 //! named (it selects only pods labelled for it), and namespaces of their own
@@ -47,10 +54,11 @@ use dagron_core::workspace::{CheckoutSpec, WorkspaceSpec};
 use dagron_executor::executor::{ExecContext, Executor, TaskIdentity, LABEL_TASK_ID};
 use dagron_executor::kube_executor::{
     allowlist_policy, allowlist_policy_name, no_network_policy, KubeExecutor, ALLOWLIST_GATE_NAME,
-    GATE_NAME, NETWORK_LABEL, NO_NETWORK_POLICY,
+    CLEARED_NAME, GATE_NAME, NETWORK_LABEL, NO_NETWORK_POLICY,
 };
+use dagron_executor::kube_sentinel::{self, SENTINEL_SERVICE};
 use dagron_executor::workspace::KubeWorkspaces;
-use k8s_openapi::api::core::v1::{Namespace, Pod};
+use k8s_openapi::api::core::v1::{Endpoints, Namespace, Pod, Service};
 use k8s_openapi::api::networking::v1::NetworkPolicy;
 use kube::api::{Api, DeleteParams, ListParams, LogParams, PostParams};
 
@@ -684,6 +692,7 @@ fn reaches(other: &str, allowed: &str) -> String {
 async fn a_task_held_to_an_allowlist_reaches_what_its_list_names_and_nothing_else() {
     let Some(c) = cluster().await else { return };
     apply_the_policy(&c, &c.namespace).await;
+    a_sentinel(&c, &c.namespace).await;
     let unique = uuid::Uuid::new_v4().simple().to_string();
     let unique = &unique[..8];
     // The chart's allowlist where the script that brought the cluster up had
@@ -763,11 +772,646 @@ async fn a_task_held_to_an_allowlist_reaches_what_its_list_names_and_nothing_els
     assert_eq!(code, 0, "{said}");
     assert!(
         said.contains("this pod is held: nothing answered at")
-            && said.contains("the cluster's API server")
+            && said.contains("the namespace's network sentinel")
+            && !said.contains("API server")
             && !said.contains("name server"),
-        "the allowlist's gate asks the API server alone: {said}"
+        "the allowlist's gate asks the sentinel alone: {said}"
     );
     eprintln!("the allowlist's gate: {}", said.trim());
+}
+
+/// The pod of a sentinel of these tests' own, as the chart makes one.
+fn sentinel_pod(c: &Cluster) -> Pod {
+    serde_json::from_value(serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": "dagron-test-sentinel", "labels": {"dagron-test/sentinel": "yes"}},
+        "spec": {
+            "terminationGracePeriodSeconds": 1,
+            "containers": [{
+                "name": "sentinel",
+                "image": c.exec_image,
+                "imagePullPolicy": "IfNotPresent",
+                "args": ["sentinel", "8080"],
+                "ports": [{"name": "sentinel", "containerPort": 8080}],
+                "readinessProbe": {"tcpSocket": {"port": "sentinel"}, "periodSeconds": 1},
+            }],
+        },
+    }))
+    .unwrap()
+}
+
+/// Every pod carrying the task id `id` in `namespace` that was there, or was
+/// made, changed or deleted, while `during` ran: by a watch begun before it,
+/// so that a pod made and deleted inside it is seen, and kept a second after
+/// it for events on their way. A watch that cannot be begun, fails, or ends
+/// early fails the test: nothing seen is not taken for nothing made.
+async fn pods_made_during<T>(
+    c: &Cluster,
+    namespace: &str,
+    id: &str,
+    during: impl std::future::Future<Output = T>,
+) -> (T, Vec<String>) {
+    use futures_util::StreamExt;
+    use kube::api::{WatchEvent, WatchParams};
+    let pods: Api<Pod> = Api::namespaced(c.client.clone(), namespace);
+    let selector = format!("{LABEL_TASK_ID}={id}");
+    let listed = pods
+        .list(&ListParams::default().labels(&selector))
+        .await
+        .expect("list the task's pods before it is dispatched");
+    let mut seen: Vec<String> = listed
+        .items
+        .into_iter()
+        .filter_map(|p| p.metadata.name)
+        .collect();
+    let version = listed
+        .metadata
+        .resource_version
+        .expect("a list's resourceVersion to watch from");
+    let mut events = Box::pin(
+        pods.watch(
+            &WatchParams::default().labels(&selector).timeout(290),
+            &version,
+        )
+        .await
+        .expect("watch the task's pods"),
+    );
+    let mut note = |event: Option<kube::Result<WatchEvent<Pod>>>| match event {
+        Some(Ok(WatchEvent::Added(pod) | WatchEvent::Modified(pod) | WatchEvent::Deleted(pod))) => {
+            if let Some(name) = pod.metadata.name {
+                if !seen.contains(&name) {
+                    seen.push(name);
+                }
+            }
+        }
+        Some(Ok(WatchEvent::Bookmark(_))) => {}
+        Some(Ok(WatchEvent::Error(e))) => panic!("the watch of the task's pods failed: {e:?}"),
+        Some(Err(e)) => panic!("the watch of the task's pods failed: {e}"),
+        None => panic!("the watch of the task's pods ended early"),
+    };
+    let mut during = Box::pin(during);
+    let out = loop {
+        tokio::select! {
+            out = &mut during => break out,
+            event = events.next() => note(event),
+        }
+    };
+    let after = tokio::time::sleep(std::time::Duration::from_secs(1));
+    tokio::pin!(after);
+    loop {
+        tokio::select! {
+            _ = &mut after => break,
+            event = events.next() => note(event),
+        }
+    }
+    (out, seen)
+}
+
+/// The Service of a sentinel of these tests' own, in front of
+/// [`sentinel_pod`].
+fn sentinel_service() -> Service {
+    serde_json::from_value(serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": {"name": SENTINEL_SERVICE},
+        "spec": {
+            "selector": {"dagron-test/sentinel": "yes"},
+            "ports": [{"name": "sentinel", "port": 8080, "targetPort": "sentinel"}],
+        },
+    }))
+    .unwrap()
+}
+
+/// The network sentinel in `namespace`, up: the Service the chart makes
+/// where it is there already (tests/k3s.sh applies it), and otherwise one of
+/// this test's own, as the chart makes it, in front of one pod. Returns once
+/// the engine would read it to be up.
+async fn a_sentinel(c: &Cluster, namespace: &str) {
+    let services: Api<Service> = Api::namespaced(c.client.clone(), namespace);
+    let pods: Api<Pod> = Api::namespaced(c.client.clone(), namespace);
+    if services
+        .get_opt(SENTINEL_SERVICE)
+        .await
+        .expect("read the sentinel's Service")
+        .is_none()
+    {
+        match services
+            .create(&PostParams::default(), &sentinel_service())
+            .await
+        {
+            Ok(_) => {}
+            Err(kube::Error::Api(status)) if status.code == 409 => {}
+            Err(e) => panic!("the sentinel's Service: {e}"),
+        }
+        let pod = sentinel_pod(c);
+        // A namespace just made has its default ServiceAccount a moment
+        // later, and admission refuses a pod until it has.
+        let mut made = Err(String::new());
+        for _ in 0..20 {
+            made = match pods.create(&PostParams::default(), &pod).await {
+                Ok(_) => Ok(()),
+                Err(kube::Error::Api(status)) if status.code == 409 => Ok(()),
+                Err(e) => Err(e.to_string()),
+            };
+            if made.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        made.unwrap_or_else(|e| panic!("the sentinel's pod: {e}"));
+    }
+    let mut last = String::new();
+    for _ in 0..120 {
+        let service = services.get_opt(SENTINEL_SERVICE).await.ok().flatten();
+        let selector = service
+            .as_ref()
+            .and_then(|s| kube_sentinel::selector_of(s).ok())
+            .map(|s| kube_sentinel::selector_string(&s))
+            .unwrap_or_default();
+        let found = pods
+            .list(&ListParams::default().labels(&selector))
+            .await
+            .map(|l| l.items)
+            .unwrap_or_default();
+        match kube_sentinel::sentinel_of(service.as_ref(), &found) {
+            Ok(_) => return,
+            Err(why) => last = why.to_string(),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    panic!("the network sentinel in {namespace} was not up within a minute: {last}");
+}
+
+/// The API server as a pod reaches it: its Service's address on 443, and
+/// the address and port that Service sends to. An allowlist that lets a pod
+/// reach the API server allows both: a CNI may judge the connection by
+/// either.
+async fn api_server_rules(c: &Cluster) -> serde_json::Value {
+    let services: Api<Service> = Api::namespaced(c.client.clone(), "default");
+    let service = services
+        .get("kubernetes")
+        .await
+        .expect("the API server's Service");
+    let spec = service.spec.expect("its spec");
+    let cluster_ip = spec.cluster_ip.expect("its address");
+    let port = spec.ports.unwrap_or_default()[0].port;
+    let endpoints: Api<Endpoints> = Api::namespaced(c.client.clone(), "default");
+    let endpoints = endpoints
+        .get("kubernetes")
+        .await
+        .expect("the API server's endpoints");
+    let subset = &endpoints.subsets.expect("its subsets")[0];
+    let ip = subset.addresses.as_ref().expect("its addresses")[0]
+        .ip
+        .clone();
+    let target = subset.ports.as_ref().expect("its ports")[0].port;
+    serde_json::json!([
+        {"to": [{"ipBlock": {"cidr": format!("{cluster_ip}/32")}}], "ports": [{"protocol": "TCP", "port": port}]},
+        {"to": [{"ipBlock": {"cidr": format!("{ip}/32")}}], "ports": [{"protocol": "TCP", "port": target}]},
+    ])
+}
+
+/// The blocker this gate was rebuilt for: an allowlist that lets a pod reach
+/// the API server (as an action's must). The pod is still seen to be held,
+/// at the network sentinel, and its task starts: it reaches the API server
+/// and the pod its list names, and not a pod beside it.
+#[tokio::test]
+async fn a_task_held_to_an_allowlist_that_allows_the_api_server_is_held_and_starts() {
+    let Some(c) = cluster().await else { return };
+    apply_the_policy(&c, &c.namespace).await;
+    a_sentinel(&c, &c.namespace).await;
+    let unique = uuid::Uuid::new_v4().simple().to_string();
+    let unique = &unique[..8];
+    let name = format!("api-{unique}");
+    let mut rules = api_server_rules(&c).await;
+    rules.as_array_mut().unwrap().push(serde_json::json!({
+        "to": [{"podSelector": {"matchLabels": {ALLOWED_LABEL: "yes"}}}],
+        "ports": [{"protocol": "TCP", "port": LISTENS_ON}],
+    }));
+    let policies: Api<NetworkPolicy> = Api::namespaced(c.client.clone(), &c.namespace);
+    policies
+        .create(&PostParams::default(), &allowlist_policy(&name, rules))
+        .await
+        .unwrap_or_else(|e| panic!("applying {}: {e}", allowlist_policy_name(&name)));
+
+    let (allowed_pod, other_pod) = (format!("allowed-{unique}"), format!("other-{unique}"));
+    let allowed = a_listener(&c, &allowed_pod, serde_json::json!({ALLOWED_LABEL: "yes"})).await;
+    let other = a_listener(
+        &c,
+        &other_pod,
+        serde_json::json!({"dagron-test/role": "other"}),
+    )
+    .await;
+    let exec = executor(&c, &c.namespace)
+        .await
+        .with_network_policy(true)
+        .await
+        .expect("the standing policy is there")
+        .with_network_allowlists(vec![name.clone()])
+        .await;
+    let ran = match &exec {
+        Ok(exec) => {
+            let mut held = task(&reaches(&other, &allowed));
+            held.isolation = Some(IsolationSpec {
+                network: Some(Network::Allow(name.clone())),
+                ..Default::default()
+            });
+            let (out, gate, cleared) = tokio::join!(
+                exec.execute(&held),
+                what_a_gate_said(&c, &held, ALLOWLIST_GATE_NAME),
+                what_a_gate_said(&c, &held, CLEARED_NAME)
+            );
+            Some((out, gate, cleared))
+        }
+        Err(_) => None,
+    };
+    let pods: Api<Pod> = Api::namespaced(c.client.clone(), &c.namespace);
+    for pod in [&allowed_pod, &other_pod] {
+        let _ = pods.delete(pod, &DeleteParams::default()).await;
+    }
+    let _ = policies
+        .delete(&allowlist_policy_name(&name), &DeleteParams::default())
+        .await;
+
+    exec.expect("an allowlist that allows the API server and leaves out the sentinel is one");
+    let (out, gate, cleared) = ran.expect("the engine started");
+    let (code, said) = cleared.expect("the task's pod was seen, cleared by the engine");
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("the engine cleared this pod"), "{said}");
+    eprintln!("the engine's word: {}", said.trim());
+    let out = out.expect("the task ran");
+    assert!(out.success, "{}", out.output);
+    assert_eq!(
+        out.output, "other: unreachable\napi: reached\nallowed: reached\n",
+        "a task held to an allowlist that allows the API server"
+    );
+    let (code, said) = gate.expect("the task's pod was seen, with a gate that had ended");
+    assert_eq!(code, 0, "{said}");
+    assert!(
+        said.contains("this pod is held: nothing answered at")
+            && said.contains("the namespace's network sentinel"),
+        "{said}"
+    );
+    eprintln!(
+        "the gate of an allowlist that allows the API server: {}",
+        said.trim()
+    );
+}
+
+/// Where there is no sentinel the gate could ask and have its silence mean
+/// a held pod, an engine told of an allowlist does not start, and says why:
+/// a namespace with none, and an allowlist that takes it in. Nothing is let
+/// through unheld for want of one. One whose pods are not up yet (as after
+/// a cluster restart) does not stop the engine: a task held to the list is
+/// handed back to wait, nothing of it made.
+#[tokio::test]
+async fn an_allowlist_with_no_sentinel_it_leaves_out_stops_the_engine() {
+    let Some(c) = cluster().await else { return };
+    let namespace = a_namespace(&c).await;
+    apply_the_policy(&c, &namespace).await;
+    let policies: Api<NetworkPolicy> = Api::namespaced(c.client.clone(), &namespace);
+    let narrow = allowlist_policy(
+        "narrow",
+        serde_json::json!([{"to": [{"podSelector": {"matchLabels": {ALLOWED_LABEL: "yes"}}}],
+                            "ports": [{"protocol": "TCP", "port": LISTENS_ON}]}]),
+    );
+    let wide = allowlist_policy("wide", serde_json::json!([{"to": [{"podSelector": {}}]}]));
+    for policy in [&narrow, &wide] {
+        policies
+            .create(&PostParams::default(), policy)
+            .await
+            .expect("an allowlist's policy");
+    }
+    let start = |names: Vec<&str>| {
+        let c = &c;
+        let namespace = namespace.clone();
+        let names: Vec<String> = names.into_iter().map(str::to_string).collect();
+        async move {
+            executor(c, &namespace)
+                .await
+                .with_network_policy(true)
+                .await
+                .expect("the standing policy is there")
+                .with_network_allowlists(names)
+                .await
+                .err()
+                .map(|e| e.to_string())
+        }
+    };
+    let none = start(vec!["narrow"]).await;
+    // Its Service, and no pod of it up yet, as after a cluster restart: the
+    // engine starts, and a task held to the list is handed back to wait,
+    // with nothing of it made.
+    let services: Api<Service> = Api::namespaced(c.client.clone(), &namespace);
+    services
+        .create(&PostParams::default(), &sentinel_service())
+        .await
+        .expect("the sentinel's Service");
+    let coming = executor(&c, &namespace)
+        .await
+        .with_network_policy(true)
+        .await
+        .expect("the standing policy is there")
+        .with_network_allowlists(vec!["narrow".into()])
+        .await;
+    let (waited, made_while_down) = match &coming {
+        Ok(exec) => {
+            let mut held = task("echo the-task-ran");
+            held.isolation = Some(IsolationSpec {
+                network: Some(Network::Allow("narrow".into())),
+                ..Default::default()
+            });
+            let id = held.identity.as_ref().unwrap().task_id.clone();
+            let (out, made) = pods_made_during(&c, &namespace, &id, exec.execute(&held)).await;
+            (Some(out), made)
+        }
+        Err(_) => (None, Vec::new()),
+    };
+    let pods: Api<Pod> = Api::namespaced(c.client.clone(), &namespace);
+    for _ in 0..20 {
+        if pods
+            .create(&PostParams::default(), &sentinel_pod(&c))
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    a_sentinel(&c, &namespace).await;
+    let taken_in = start(vec!["narrow", "wide"]).await;
+    let fine = start(vec!["narrow"]).await;
+    delete_namespace(&c, &namespace).await;
+
+    coming.expect("a sentinel whose pods are not up yet does not stop the engine");
+    let waited = waited
+        .expect("the engine started")
+        .expect_err("no sentinel pod is up");
+    assert!(
+        waited
+            .downcast_ref::<dagron_executor::executor::Backpressure>()
+            .is_some()
+            && waited
+                .to_string()
+                .contains("no sentinel behind it that is up")
+            && waited.to_string().contains("tried again later")
+            && waited
+                .to_string()
+                .contains(dagron_core::quota_wait::SENTINEL_WAIT),
+        "handed back, not failed: {waited}"
+    );
+    assert!(
+        made_while_down.is_empty(),
+        "nothing of the task was made, watched as it was dispatched: {made_while_down:?}"
+    );
+
+    let none = none.expect("no sentinel in the namespace");
+    assert!(
+        none.contains("names 'narrow'")
+            && none.contains(&format!("the Service '{SENTINEL_SERVICE}' is not there")),
+        "{none}"
+    );
+    let taken_in = taken_in.expect("an allowlist that takes the sentinel in");
+    assert!(
+        taken_in.contains("names 'wide'")
+            && taken_in.contains("does not leave out the network sentinel"),
+        "{taken_in}"
+    );
+    assert_eq!(
+        fine, None,
+        "with a sentinel up and left out, the engine starts"
+    );
+}
+
+/// A sentinel that restarts while a task's pod is on its way (made, then
+/// started, then gated) leaves the gate silence that is the sentinel's, not
+/// the policy's. The engine reads the sentinel again once the gate has let
+/// the pod through, sees it moved, and deletes the pod: the task fails, its
+/// command never run, saying what moved.
+#[tokio::test]
+async fn a_sentinel_that_restarts_while_a_gate_asks_fails_the_task_unstarted() {
+    let Some(c) = cluster().await else { return };
+    let namespace = a_namespace(&c).await;
+    apply_the_policy(&c, &namespace).await;
+    let policies: Api<NetworkPolicy> = Api::namespaced(c.client.clone(), &namespace);
+    policies
+        .create(
+            &PostParams::default(),
+            &allowlist_policy(
+                "narrow",
+                serde_json::json!([{"to": [{"podSelector": {"matchLabels": {ALLOWED_LABEL: "yes"}}}],
+                                    "ports": [{"protocol": "TCP", "port": LISTENS_ON}]}]),
+            ),
+        )
+        .await
+        .expect("an allowlist's policy");
+    a_sentinel(&c, &namespace).await;
+    let exec = executor(&c, &namespace)
+        .await
+        .with_network_policy(true)
+        .await
+        .expect("the standing policy is there")
+        .with_network_allowlists(vec!["narrow".into()])
+        .await
+        .expect("a sentinel up and left out");
+    let mut held = task("echo the-task-ran");
+    held.isolation = Some(IsolationSpec {
+        network: Some(Network::Allow("narrow".into())),
+        ..Default::default()
+    });
+    let id = held.identity.as_ref().unwrap().task_id.clone();
+    let pods: Api<Pod> = Api::namespaced(c.client.clone(), &namespace);
+    // Once the task's gate is running, asking the sentinel: the sentinel's
+    // pod deleted and made again, as a restart of its node or a rollout
+    // would, while the gate asks.
+    let restart = async {
+        for _ in 0..1200 {
+            let gate_running = pods
+                .list(&ListParams::default().labels(&format!("{LABEL_TASK_ID}={id}")))
+                .await
+                .map(|l| {
+                    l.items.iter().any(|p| {
+                        p.status
+                            .as_ref()
+                            .and_then(|s| s.init_container_statuses.as_ref())
+                            .into_iter()
+                            .flatten()
+                            .any(|c| {
+                                c.name == ALLOWLIST_GATE_NAME
+                                    && c.state.as_ref().is_some_and(|s| s.running.is_some())
+                            })
+                    })
+                })
+                .unwrap_or(false);
+            if gate_running {
+                let _ = pods
+                    .delete(
+                        "dagron-test-sentinel",
+                        &DeleteParams {
+                            grace_period_seconds: Some(0),
+                            ..DeleteParams::default()
+                        },
+                    )
+                    .await;
+                let again = sentinel_pod(&c);
+                for _ in 0..100 {
+                    match pods.create(&PostParams::default(), &again).await {
+                        Ok(_) => return true,
+                        // The old one is still going.
+                        Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+                    }
+                }
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        false
+    };
+    let (out, restarted) = tokio::join!(exec.execute(&held), restart);
+    let left = pods
+        .list(&ListParams::default().labels(&format!("{LABEL_TASK_ID}={id}")))
+        .await
+        .map(|l| {
+            l.items
+                .into_iter()
+                .filter(|p| p.metadata.deletion_timestamp.is_none())
+                .count()
+        })
+        .unwrap_or(0);
+    delete_namespace(&c, &namespace).await;
+
+    assert!(
+        restarted,
+        "the sentinel was restarted while the task's pod was on its way"
+    );
+    let err = match out {
+        Ok(out) => panic!(
+            "the task ran behind a gate whose sentinel restarted: {}",
+            out.output
+        ),
+        // Handed back to be tried again: nothing of it ran.
+        Err(e) => {
+            assert!(
+                e.downcast_ref::<dagron_executor::executor::Backpressure>()
+                    .is_some(),
+                "back-pressure, not a failed attempt: {e}"
+            );
+            e.to_string()
+        }
+    };
+    assert!(
+        err.contains("isolation.network: allow:narrow")
+            && err.contains(dagron_core::quota_wait::SENTINEL_WAIT)
+            && err.contains("the network sentinel did not stand still while the gate asked it")
+            && err.contains("The task was not started")
+            && !err.contains("the-task-ran"),
+        "{err}"
+    );
+    assert_eq!(left, 0, "the pod was deleted");
+    eprintln!("a sentinel restarted under a gate: {err}");
+}
+
+/// The task's timeout covers its pod's start, an allowlist's gate and the
+/// engine's clearing of it after included: a task held to a list with a
+/// tight timeout is cleared and runs within it, and says how long the
+/// clearing took.
+#[tokio::test]
+async fn a_task_held_to_an_allowlist_with_a_tight_timeout_is_cleared_within_it() {
+    let Some(c) = cluster().await else { return };
+    let namespace = a_namespace(&c).await;
+    apply_the_policy(&c, &namespace).await;
+    let policies: Api<NetworkPolicy> = Api::namespaced(c.client.clone(), &namespace);
+    policies
+        .create(
+            &PostParams::default(),
+            &allowlist_policy(
+                "narrow",
+                serde_json::json!([{"to": [{"podSelector": {"matchLabels": {ALLOWED_LABEL: "yes"}}}],
+                                    "ports": [{"protocol": "TCP", "port": LISTENS_ON}]}]),
+            ),
+        )
+        .await
+        .expect("an allowlist's policy");
+    a_sentinel(&c, &namespace).await;
+    let exec = executor(&c, &namespace)
+        .await
+        .with_network_policy(true)
+        .await
+        .expect("the standing policy is there")
+        .with_network_allowlists(vec!["narrow".into()])
+        .await
+        .expect("a sentinel up and left out");
+    const TIGHT: u64 = 20;
+    // Its task stays up 8 s after it starts, so that the word the cleared
+    // container left, read every 100 ms from the moment it ends, is read
+    // well before the engine deletes the pod.
+    let mut held = ExecContext::new(
+        vec![
+            "sh".into(),
+            "-c".into(),
+            "echo the-task-ran; sleep 8".into(),
+        ],
+        Some(TIGHT),
+        None,
+    );
+    held.identity = task("").identity;
+    held.isolation = Some(IsolationSpec {
+        network: Some(Network::Allow("narrow".into())),
+        ..Default::default()
+    });
+    let id = held.identity.as_ref().unwrap().task_id.clone();
+    let pods: Api<Pod> = Api::namespaced(c.client.clone(), &namespace);
+    // The cleared container's word, read from the pod while the task runs.
+    let word = async {
+        for _ in 0..(TIGHT * 10) {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let Ok(found) = pods
+                .list(&ListParams::default().labels(&format!("{LABEL_TASK_ID}={id}")))
+                .await
+            else {
+                continue;
+            };
+            for pod in found.items {
+                let ended = pod
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.init_container_statuses.as_ref())
+                    .into_iter()
+                    .flatten()
+                    .any(|i| {
+                        i.name == CLEARED_NAME
+                            && i.state.as_ref().is_some_and(|s| s.terminated.is_some())
+                    });
+                let Some(name) = pod.metadata.name.filter(|_| ended) else {
+                    continue;
+                };
+                let params = LogParams {
+                    container: Some(CLEARED_NAME.to_string()),
+                    ..LogParams::default()
+                };
+                if let Ok(said) = pods.logs(&name, &params).await {
+                    return Some(said);
+                }
+            }
+        }
+        None
+    };
+    let began = std::time::Instant::now();
+    let (out, word) = tokio::join!(exec.execute(&held), word);
+    let took = began.elapsed();
+    delete_namespace(&c, &namespace).await;
+
+    let out = out.expect("the task ran within its timeout");
+    assert!(out.success, "{}", out.output);
+    assert_eq!(out.output, "the-task-ran\n");
+    let word = word.expect("the engine's word was read from the pod");
+    assert!(word.contains("the engine cleared this pod"), "{word}");
+    eprintln!(
+        "a task with a {TIGHT} s timeout, held to an allowlist, ran in {:.1} s; {}",
+        took.as_secs_f64(),
+        word.trim()
+    );
 }
 
 /// An allowlist is one the operator named, with a policy that is there. A

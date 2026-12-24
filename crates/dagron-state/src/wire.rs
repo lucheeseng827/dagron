@@ -38,12 +38,33 @@
 //! * **v7** — adds `costs` to the planner's request and `cost.measured`, the effort
 //!   map priced in the team's own unit from the runs it records. This crate does not
 //!   mirror `cost`, so a v7 plan parses exactly as a v6 one did, as at v5.
+//! * **v8** — adds [`PlanResponse::warnings`]: a table one edit from a model or
+//!   source, planned as external. A plan with one waits for a person whatever the
+//!   target's `auto_approve`, and the explanation says each before the table. A v7
+//!   plan parses with none, and compiles as it did.
+//! * **v9** — adds `volatile_functions` to the planner's request: the project's own
+//!   functions whose result changes on every call. The response is v8's, so a v9 plan
+//!   parses exactly as a v8 one did; the version moves so the two ends name the same
+//!   revision.
+//! * **v10** — adds `set_returning_functions` to the planner's request: the project's
+//!   own functions that return rows. The response is v8's still, so a v10 plan parses
+//!   exactly as a v8 one did.
+//! * **v11** — adds `changed_columns` (every column of a model the plan moves) and
+//!   `owed` (rebuilt because the ledger owes it partitions) to each model. This crate
+//!   does not mirror them, so a v11 plan parses, compiles and explains as a v10 one
+//!   did.
+//! * **v12** — adds `scalar_functions` and `schema` (the schema the models are built
+//!   in) to the planner's request, and a second kind of warning, `unknown_function`:
+//!   a call in a select list to a function the planner neither has built in nor was
+//!   told about, read as returning one value. It names the function in
+//!   [`PlanWarning::function`]. A plan with one waits for a person, as a plan with any
+//!   warning does; a v11 plan parses with none.
 
 use serde::{Deserialize, Serialize};
 
 /// The contract revision this crate reads. Bump when a field or variant changes,
 /// and update the golden fixture in the same commit.
-pub const WIRE_CONTRACT_VERSION: &str = "planner-embed/7";
+pub const WIRE_CONTRACT_VERSION: &str = "planner-embed/12";
 
 /// A planner result: the minimal, topologically-ordered set of models to rebuild.
 ///
@@ -70,6 +91,54 @@ pub struct PlanResponse {
     /// warm plan, or one from a planner before v6 — it is `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cold: bool,
+    /// What the planner warns of in the project (contract v8): each table a model
+    /// reads that is one edit from a model or source, planned as external because
+    /// nothing declared it. Most likely a typo, which cost that model its edge to the
+    /// one it meant.
+    ///
+    /// A warning can be about a model this plan does not rebuild, and that is the
+    /// case that matters most: the model that should have rebuilt with its upstream
+    /// is missing from the plan, which nothing in the plan's models shows. So a
+    /// warning holds a plan for a reviewer whatever the target's `auto_approve`
+    /// ([`crate::verdict::decide`]; a plan that rebuilds nothing applies nothing, and
+    /// only says them), and the explanation says each one before the table. Absent — no warning, or a planner before v8 — it is empty, and is not
+    /// written back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<PlanWarning>,
+}
+
+/// One of the planner's warnings (contract v8). Mirrors the planner's `WireWarning`.
+///
+/// A warning is there to be shown, so one of a kind this crate does not know is held
+/// and explained like the rest, not refused: `code` is a string, not an enum, and
+/// only `code` and `message` are required. `message` is the sentence to show (see
+/// [`Self::sentence`]). `model` is the model it is about. `table` and `candidates`
+/// are `undeclared_table`'s: the table as the model's SQL writes it, and the models
+/// and sources one edit from it, closest first. `function` is `unknown_function`'s
+/// (contract v12): the function as the SQL calls it. A field a kind does not have
+/// reads as empty and is not written back.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PlanWarning {
+    pub code: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub table: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub function: String,
+}
+
+impl PlanWarning {
+    /// The message on one line, its whitespace collapsed. It quotes a table as the
+    /// model's SQL writes it, and a quoted name can hold a newline: shown as it is, it
+    /// would end the line it is said on (the explanation's blockquote, a job's log)
+    /// and start one of its own.
+    pub fn sentence(&self) -> String {
+        self.message.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
 }
 
 /// One model in the plan: what to rebuild, why, at what granularity, and what it

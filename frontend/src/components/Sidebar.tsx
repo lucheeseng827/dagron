@@ -24,6 +24,7 @@ type IconName =
   | "dead"
   | "metrics"
   | "approvals"
+  | "actions"
   | "backfills"
   | "state"
   | "datasets"
@@ -51,6 +52,7 @@ const MAIN: NavItem[] = [
   { href: "/runs", label: "Runs", icon: "runs" },
   { href: "/repos", label: "Repositories", icon: "repos" },
   { href: "/approvals", label: "Approvals", icon: "approvals", badge: "approvalCount" },
+  { href: "/actions", label: "Actions", icon: "actions" },
   { href: "/submit", label: "Submit", icon: "submit" },
   { href: "/gitops", label: "GitOps", icon: "gitops", badge: "dot" },
 ];
@@ -66,6 +68,7 @@ const OPS: NavItem[] = [
 // here because the stored webhook URLs are secrets and rerouting them affects
 // every run (the API enforces the same admin gate).
 const ADMIN: NavItem[] = [
+  { href: "/actions/quarantine", label: "Quarantine", icon: "actions" },
   { href: "/settings/notifications", label: "Notifications", icon: "bell" },
   { href: "/settings/users", label: "Users", icon: "users" },
 ];
@@ -424,6 +427,12 @@ function NavIcon({ name }: { name: IconName }) {
           <line x1="18" y1="20" x2="18" y2="10" />
           <line x1="12" y1="20" x2="12" y2="4" />
           <line x1="6" y1="20" x2="6" y2="14" />
+        </svg>
+      );
+    case "actions":
+      return (
+        <svg {...p}>
+          <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
         </svg>
       );
     case "approvals":

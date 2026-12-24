@@ -44,11 +44,11 @@ The pipeline names none. An admin makes an environment that says where it
 is:
 
 ```console
-curl -sS -b cookies.txt -X POST localhost:8080/api/environments \
+curl -sS -b cookies.txt -H 'Origin: http://localhost:8080' -X POST localhost:8080/api/environments \
   -H 'content-type: application/json' \
   -d '{"name":"agent-review","variables":{"MODEL_URL":"https://models.example.com/v1","MODEL":"reviewer-large"}}'
 # -> {"id":"<env-id>", ...}
-curl -sS -b cookies.txt -X PUT localhost:8080/api/environments/<env-id>/secrets/model_api_key \
+curl -sS -b cookies.txt -H 'Origin: http://localhost:8080' -X PUT localhost:8080/api/environments/<env-id>/secrets/model_api_key \
   -H 'content-type: application/json' -d '{"value":"<the endpoint key>"}'
 ```
 
@@ -140,7 +140,7 @@ with a token of its own:
    your groups less `admin` and `ci:trigger`.
 
    ```console
-   curl -sS -b cookies.txt -X POST localhost:8080/api/tokens \
+   curl -sS -b cookies.txt -H 'Origin: http://localhost:8080' -X POST localhost:8080/api/tokens \
      -H 'content-type: application/json' \
      -d '{"name":"fixer","expires_in_days":7,"agent":"fixer"}'
    ```
@@ -252,12 +252,12 @@ commit that failed. Its three jobs:
   failure raises one.
 
   ```console
-  curl -sS -b cookies.txt -X POST localhost:8080/api/environments \
+  curl -sS -b cookies.txt -H 'Origin: http://localhost:8080' -X POST localhost:8080/api/environments \
     -H 'content-type: application/json' \
     -d '{"name":"agent-fix","variables":{"MODEL_URL":"https://models.example.com/v1","MODEL":"fixer-large","DAGRON_CI_URL":"https://dagron-ci.example.com"}}'
-  curl -sS -b cookies.txt -X PUT localhost:8080/api/environments/<env-id>/secrets/model_api_key \
+  curl -sS -b cookies.txt -H 'Origin: http://localhost:8080' -X PUT localhost:8080/api/environments/<env-id>/secrets/model_api_key \
     -H 'content-type: application/json' -d '{"value":"<the endpoint key>"}'
-  curl -sS -b cookies.txt -X PUT localhost:8080/api/environments/<env-id>/secrets/agent_token \
+  curl -sS -b cookies.txt -H 'Origin: http://localhost:8080' -X PUT localhost:8080/api/environments/<env-id>/secrets/agent_token \
     -H 'content-type: application/json' -d '{"value":"<the agent token>"}'
   ```
 - **The agent's runs run** (`CI_AGENT_RUNS=untrusted`), and bundles are

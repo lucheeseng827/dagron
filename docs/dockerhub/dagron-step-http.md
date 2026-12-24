@@ -7,6 +7,12 @@
 - **Runtime:** fetches every page, lands one file and exits · **no ports**
 - **Website:** dagron.dev · **Source / full docs:** github.com/lucheeseng827/dagron (`crates/dagron-step-http`) · Apache-2.0
 
+## Where it fits
+
+This image is one of the steps inside a task: it pages through a JSON API and lands the records as a file.
+
+![Where each dagron image runs. Browsers and scripts use dagron-api. An AI agent drives it through dagron-mcp. dagron-ci turns a Git forge's events into runs through dagron-api and reports statuses back; dagron-gitops syncs workflow files from Git into Postgres. dagron-api and dagron-engine share that Postgres. The engine runs each task as a subprocess, container or pod, and dagron-runner takes tasks for other machines by dialling dagron-api. Inside tasks, dagron-ci-exec runs a CI job's steps and the dagron-step images do one job each: sql, spark, mcp, http, fetch, csv and tf.](https://mancube.net/assets/dockerhub/dagron-images.svg)
+
 ## Use it
 
 As a step dagron knows, `step: http-extract`: dagron supplies this image and the command, and checks the spec in `with:` when the workflow is saved. The credential comes from a dagron secret:
@@ -29,7 +35,7 @@ Or name the image as an ordinary task's `docker_image`, with the spec as YAML in
 
 ```yaml
 - name: extract
-  docker_image: mancube/dagron-step-http:0.12
+  docker_image: mancube/dagron-step-http:0.13
   command: ["dagron-step-http"]
   env:
     - { name: SHOP_API_TOKEN, value_from: { secret: SHOP_API_TOKEN } }

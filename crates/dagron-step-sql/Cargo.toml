@@ -41,6 +41,18 @@ anyhow = "1"
 # A `step: sql-export` task's `with:`, read by the rules dagron checks it by
 # when the workflow is saved; no I/O, no driver.
 dagron-extract = { path = "../dagron-extract" }
+# The parity check's rules: the families, the canonical text of each, the cell
+# and the digest.
+dagron-digest = { path = "../dagron-digest" }
+# With `PARITY_KEY`, the walk that finds the keys that differ. No I/O and no
+# dependency but dagron-digest.
+dagron-bisect = { path = "../dagron-bisect" }
+# With `receipt: true`, the evidence of a check: what ran and what each side
+# answered, in a file that `dagron-step-sql receipt` checks with no database.
+# ring, which signs one, is the TLS stack's already.
+dagron-receipt = { path = "../dagron-receipt" }
+# When a receipt was made, in RFC 3339. The clock and the calendar, no time zones.
+chrono = { version = "0.4", default-features = false, features = ["now"] }
 tracing = "0.1"
 dagron-logging = { path = "../dagron-logging" }
 # The house feature set, matching the mirrored crates that already use it — a

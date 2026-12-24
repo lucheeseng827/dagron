@@ -4,9 +4,11 @@
 //!   dagron-state plan    <plan.json>     # the dagron workflow YAML
 //!   dagron-state contract                # the wire contract revision this build reads
 //!   dagron-state move    <move.json>     # a `freshet move` document → workflow YAML
+//!   dagron-state check   <check.json>    # a `freshet plan --check` document → workflow YAML
 //!   dagron-state validate [manifest|dir]...       # check deploy-target manifests
 //!   dagron-state envelope <manifest> <plan.json>  # a target's manifest + a plan → one envelope
 //!   dagron-state verdict  <manifest> <envelope>   # nothing | small | rebuilds, for a `when:`
+//!   dagron-state costs    <envelope> <run.json>   # what a rebuild's models took, for costs.json
 //!
 //! A **target manifest** (`.dagron/state/<target>.yaml`) is the setup half of an
 //! envelope — command, env, secret names, ordering, graph — written once per deploy
@@ -33,7 +35,9 @@
 
 use std::process::ExitCode;
 
+use dagron_state::checks::{compile_check, CheckEnvelope, CheckOptions};
 use dagron_state::compile::{compile, CompileError, CompileOptions, Ordering, PlanEnvelope};
+use dagron_state::costs;
 use dagron_state::explain::explain;
 use dagron_state::moves::{compile_move, MoveEnvelope, MoveOptions};
 use dagron_state::target;
@@ -52,17 +56,21 @@ const USAGE: &str = "usage:\n  \
     dagron-state plan    <plan.json|-> [--command '<shell>']\n  \
     dagron-state contract\n  \
     dagron-state move    <move.json|->   (a bare `freshet move --json`, or {\"move\": …, \"options\": …})\n  \
+    dagron-state check   <check.json|->  (what `freshet plan --check` wrote, or {\"check\": …, \"options\": …})\n  \
     dagron-state validate [<manifest.yaml|dir>...]   (default: .dagron/state)\n  \
     dagron-state envelope <manifest.yaml> <plan.json|-> [--commit <sha>] [--repo <host/owner/name>]\n                          \
-    [--ci-run <id>] [--restate] [--tag <tag>]... [--env <NAME=value>]...\n  \
-    dagron-state verdict  <manifest.yaml> <envelope.json|->   (prints nothing, small or rebuilds)\n\
+    [--ci-run <id>] [--restate] [--tag <tag>]... [--env <NAME=value>]...\n                          \
+    [--links <links.json>]\n  \
+    dagron-state verdict  <manifest.yaml> <envelope.json|->   (prints nothing, small or rebuilds)\n  \
+    dagron-state costs    <envelope.json|-> <run.json|->   (the envelope a rebuild was submitted\n                          \
+    as, and its run's detail: what each model took, for `freshet cost record`)\n\
     \noptions:\n  \
     --command <shell>  per-model argv as `sh -c <shell>`; `{{ model }}`,\n                     \
     `{{ unit }}` and `{{ partitions }}` substitute. `plan` needs this\n                     \
     unless the envelope carries `options.command_template`.\n  \
     --sequential       chain the plan instead of deriving parallel edges\n  \
     --mermaid          print only the Mermaid graph (explain)\n  \
-    --json             print the explanation as JSON (explain), or the spec (move)\n  \
+    --json             print the explanation as JSON (explain), or the spec (move, check)\n  \
     --exit-code        return 2 (not 0) when the plan is non-empty\n  \
     --commit <sha>     (envelope) the commit the plan was made at: its provenance\n  \
     --repo <h/o/n>     (envelope) the repository, `host/owner/name`\n  \
@@ -72,6 +80,9 @@ const USAGE: &str = "usage:\n  \
     dagron's tags are [A-Za-z0-9_.-], 1-64 characters\n  \
     --env <NAME=value> (envelope) env for this plan only, e.g. the commit a dbt\n                     \
     command checks out; repeatable. One the manifest sets is refused\n  \
+    --links <file>     (envelope) where the plan is shown, as `freshet submit --links`\n                     \
+    wrote it: each task carries its model's place in it as\n                     \
+    FRESHET_PLAN_URL, and the explanation links the plan\n  \
     -h, --help         this help";
 
 fn main() -> ExitCode {
@@ -108,6 +119,7 @@ fn run(args: &[String]) -> anyhow::Result<ExitCode> {
     // Where the plan came from (`envelope`): each flag sets one provenance field.
     let mut provenance = dagron_state::compile::Provenance::default();
     let mut provenance_given = false;
+    let mut links: Option<String> = None;
 
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -127,6 +139,12 @@ fn run(args: &[String]) -> anyhow::Result<ExitCode> {
             "--env" => envs.push(
                 it.next().ok_or_else(|| anyhow::anyhow!("--env needs NAME=value\n{USAGE}"))?.clone(),
             ),
+            "--links" => {
+                let file = it.next().ok_or_else(|| anyhow::anyhow!("--links needs a file\n{USAGE}"))?;
+                if links.replace(file.clone()).is_some() {
+                    anyhow::bail!("--links given twice: a plan is shown in one place\n{USAGE}");
+                }
+            }
             flag @ ("--commit" | "--repo" | "--ci-run") => {
                 let value = it
                     .next()
@@ -166,12 +184,14 @@ fn run(args: &[String]) -> anyhow::Result<ExitCode> {
     // `plan` reads as though the run were tagged, and `--command` on `envelope` as
     // though it overrode the manifest — which is exactly the per-submission drift a
     // manifest exists to end.
-    if subcommand != "envelope" && !(tags.is_empty() && envs.is_empty() && !provenance_given) {
+    if subcommand != "envelope"
+        && !(tags.is_empty() && envs.is_empty() && !provenance_given && links.is_none())
+    {
         anyhow::bail!(
-            "--tag, --env, --commit, --repo, --ci-run and --restate are for `envelope`\n{USAGE}"
+            "--tag, --env, --commit, --repo, --ci-run, --restate and --links are for `envelope`\n{USAGE}"
         );
     }
-    if matches!(subcommand, "envelope" | "validate" | "verdict") {
+    if matches!(subcommand, "envelope" | "validate" | "verdict" | "costs") {
         let given = [
             ("--command", command.is_some()),
             ("--sequential", sequential),
@@ -180,10 +200,25 @@ fn run(args: &[String]) -> anyhow::Result<ExitCode> {
             ("--exit-code", exit_code),
         ];
         if let Some((flag, _)) = given.iter().find(|(_, set)| *set) {
+            if subcommand == "costs" {
+                anyhow::bail!("`costs` takes no {flag}: it reads a run, and prints JSON\n{USAGE}");
+            }
             anyhow::bail!(
                 "`{subcommand}` takes no {flag}: a target's command and ordering are its \
                  manifest's to say\n{USAGE}"
             );
+        }
+    }
+
+    if subcommand == "check" {
+        let given = [
+            ("--command", command.is_some()),
+            ("--sequential", sequential),
+            ("--mermaid", mermaid_only),
+            ("--exit-code", exit_code),
+        ];
+        if let Some((flag, _)) = given.iter().find(|(_, set)| *set) {
+            anyhow::bail!("`check` takes no {flag}: its tasks are `options.parity_command`, and wait on nothing\n{USAGE}");
         }
     }
 
@@ -193,13 +228,19 @@ fn run(args: &[String]) -> anyhow::Result<ExitCode> {
             let [manifest, plan] = rest else {
                 anyhow::bail!("`envelope` takes a manifest and a plan file (or `-`)\n{USAGE}");
             };
-            envelope(manifest, plan, &tags, &envs, provenance)
+            envelope(manifest, plan, &tags, &envs, provenance, links.as_deref())
         }
         "verdict" => {
             let [manifest, envelope] = rest else {
                 anyhow::bail!("`verdict` takes a manifest and an envelope file (or `-`)\n{USAGE}");
             };
             decide(manifest, envelope)
+        }
+        "costs" => {
+            let [envelope, run] = rest else {
+                anyhow::bail!("`costs` takes an envelope and a run's detail (either may be `-`)\n{USAGE}");
+            };
+            run_costs(envelope, run)
         }
         "contract" => {
             println!("{WIRE_CONTRACT_VERSION}");
@@ -234,6 +275,12 @@ fn run(args: &[String]) -> anyhow::Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        "check" => {
+            let [path] = rest else {
+                anyhow::bail!("`check` takes exactly one check file (or `-`)\n{USAGE}");
+            };
+            check(path, as_json)
+        }
         "explain" | "plan" => {
             let [path] = rest else {
                 anyhow::bail!("`{subcommand}` takes exactly one plan file (or `-`)\n{USAGE}");
@@ -260,6 +307,65 @@ fn run(args: &[String]) -> anyhow::Result<ExitCode> {
         }
         other => anyhow::bail!("unknown subcommand '{other}'\n{USAGE}"),
     }
+}
+
+/// `check`: the workflow that compares what a plan rebuilt with its models' SQL, run
+/// again. Each model it leaves out is a line on stderr, whatever stdout is piped to.
+fn check(path: &str, as_json: bool) -> anyhow::Result<ExitCode> {
+    let raw = if path == "-" {
+        std::io::read_to_string(std::io::stdin())?
+    } else {
+        std::fs::read_to_string(path).map_err(|e| anyhow::anyhow!("reading {path}: {e}"))?
+    };
+    let value: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| anyhow::anyhow!("{path} is not valid JSON: {e}"))?;
+    // An envelope has a `check`; the document Freshet writes does not.
+    let envelope: CheckEnvelope = if value.get("check").is_some() {
+        serde_json::from_value(value).map_err(|e| anyhow::anyhow!("{path} is not a check envelope: {e}"))?
+    } else {
+        let check = serde_json::from_value(value)
+            .map_err(|e| anyhow::anyhow!("{path} is not a `freshet plan --check` document: {e}"))?;
+        CheckEnvelope { check, options: CheckOptions::default() }
+    };
+    let spec = compile_check(&envelope)?;
+    for n in &envelope.check.not_checked {
+        eprintln!("not checked: {}: {}", n.model, n.reason);
+    }
+    // `--json` is read by a script, which finds no task in it: the words are for a person.
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&spec)?);
+    } else if spec.tasks.is_empty() {
+        println!("Nothing to check.");
+    } else {
+        print!("{}", spec.to_yaml()?);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `costs`: what each model of a finished rebuild took, for `freshet cost
+/// record`. The envelope is the one the rebuild was submitted as (a bare plan
+/// names its tasks the same), and the run is its detail, `GET /api/runs/{id}`.
+/// Prints [`costs::RunCosts`] as JSON; each model it does not record is a line
+/// on stderr too, for the job's log. Exit 1 when the run is not the
+/// envelope's, or has not succeeded.
+fn run_costs(envelope: &str, run: &str) -> anyhow::Result<ExitCode> {
+    if envelope == "-" && run == "-" {
+        anyhow::bail!("`costs` reads one of its two inputs from stdin, not both\n{USAGE}");
+    }
+    let envelope = read_envelope(envelope, None, false)?;
+    let raw = if run == "-" {
+        std::io::read_to_string(std::io::stdin())?
+    } else {
+        std::fs::read_to_string(run).map_err(|e| anyhow::anyhow!("reading {run}: {e}"))?
+    };
+    let detail: costs::RunDetail = serde_json::from_str(&raw)
+        .map_err(|e| anyhow::anyhow!("{run} is not a dagron run's detail (GET /api/runs/{{id}}): {e}"))?;
+    let read = costs::run_costs(&envelope, &detail)?;
+    for n in &read.not_recorded {
+        eprintln!("not recorded: {} (task {}): {}", n.model, n.task, n.why);
+    }
+    println!("{}", serde_json::to_string_pretty(&read)?);
+    Ok(ExitCode::SUCCESS)
 }
 
 /// `validate`: check each manifest named, or each in a directory named; with no
@@ -328,8 +434,18 @@ fn envelope(
     tags: &[String],
     envs: &[String],
     provenance: dagron_state::compile::Provenance,
+    links: Option<&str>,
 ) -> anyhow::Result<ExitCode> {
     let loaded = usable_manifest(manifest)?;
+    // Read before the plan, so a missing or malformed file says so first.
+    let links = links
+        .map(|path| -> anyhow::Result<dagron_state::compile::PlanLinks> {
+            let raw = std::fs::read_to_string(path).map_err(|e| anyhow::anyhow!("reading {path}: {e}"))?;
+            serde_json::from_str(&raw).map_err(|e| {
+                anyhow::anyhow!("{path} is not `freshet submit --links`'s {{\"url\", \"model_url\"}}: {e}")
+            })
+        })
+        .transpose()?;
     let env = envs
         .iter()
         .map(|pair| {
@@ -347,7 +463,7 @@ fn envelope(
     let value: serde_json::Value =
         serde_json::from_str(&raw).map_err(|e| anyhow::anyhow!("{plan} is not valid JSON: {e}"))?;
 
-    let out = target::assemble(&loaded.manifest, loaded.graph.as_ref(), value, tags, &env, provenance)
+    let out = target::assemble(&loaded.manifest, loaded.graph.as_ref(), value, tags, &env, provenance, links)
         .map_err(|e| anyhow::anyhow!("{plan}: {e}"))?;
     println!("{}", serde_json::to_string_pretty(&out)?);
     Ok(ExitCode::SUCCESS)

@@ -126,5 +126,6 @@ task `input` JSON must match `dag::TaskSpec`).
 | `DATABASE_URL` | Postgres connection string (same DB the schedulers use; a read replica may be wired into the read path later); in the `sqlite` build, the engine's file (`sqlite://<path>` or the path) |
 | `DAGRON_JWT_SECRET` | HS256 secret dagron-api uses to sign + validate its own session JWT (≥ 32 bytes) |
 | `DAGRON_COOKIE_SECURE` | set the session cookie's `Secure` attribute (enable behind HTTPS/TLS termination) |
-| `PORT` | listen port (default 8080) |
+| `PORT` | listen port, on every interface (default 8080) |
+| `DAGRON_API_ADDR` | the socket address to listen on instead, such as `127.0.0.1:8080` to keep the API on this machine; one that does not parse stops the start |
 | `DAGRON_CONSOLE_DIR` | where the exported console lives (default `/usr/share/dagron/console`), served at `/` beneath the API routes. Absent directory = API only, which is what a `cargo run` on a dev box gets without a Node build. |

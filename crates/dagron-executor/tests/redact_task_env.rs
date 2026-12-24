@@ -68,6 +68,7 @@ async fn dispatch(script: &str, env: &[(&str, &str)]) -> (TaskResult, String) {
         retry_max_delay_secs: None,
         retry_on_timeout: true,
         fence: 1,
+        lease_from: None,
         spec: None,
         teardown: false,
         result_tx,

@@ -68,6 +68,37 @@ so operator access keeps working — gate it with RBAC.
   keep it from those pods (`{key: dagron.dev/network, operator: DoesNotExist}` in its `podSelector`): a pod
   has what any policy that selects it allows, and the engine refuses to start beside one that gives a labelled pod
   something back.
+- **Who may patch pods in the task namespace may clear a pod held to an allowlist.** A task held to one starts
+  once the engine has set the annotation `dagron.dev/network-cleared` on its pod, after reading that the network
+  sentinel stood still while the pod's gate asked it (`docs/FAMILIES.md`). The chart gives the engine `patch` on
+  `pods` for that (with `engine.taskNetworkAllowlists`), and a Role cannot narrow it to pods not yet named. Any
+  other principal with `patch` (or `update`) on pods in that namespace can set the annotation on a pod whose gate
+  has passed and start its task without the engine's second reading: its gate's silence is then all that held it.
+  Each pod's word is its own: `cleared-` and a random value the engine names in its `wait-cleared` container's
+  args, and only that value clears it, so setting `cleared`, or another pod's word, does nothing. That raises the
+  bar, and no more: anyone who can `get` the pod reads its word from its spec. A forger who sets the right word is
+  seen only afterwards, and only where it was set before the engine sent its own patch: the engine reads the pod
+  before it writes, and one that already carries its word is refused as forged (deleted, the attempt counted, a
+  warning naming the annotation). By then `wait-cleared` may have read the word and the task started: it is
+  deleted, not kept from running. One set after the engine's checks and before its own write lands is not told
+  apart from the engine's at all. So none of this replaces keeping pod `patch` in the task namespace to the
+  engine.
+  Nothing of the task runs before it is cleared, so a task cannot clear itself; but a task whose ServiceAccount
+  may patch pods there can clear another task's pod, so give no task's ServiceAccount that. Keep pod
+  `patch`/`update` in the task namespace to the engine: run tasks in a namespace of their own, find who is bound
+  there (`kubectl get rolebindings -n <ns> -o wide` and `kubectl get clusterrolebindings -o wide`, which list
+  each binding's users, groups and service accounts), and for each subject ask both, separately:
+
+  ```bash
+  kubectl auth can-i patch  pods -n <ns> --as=<subject> --as-group=<each of its groups>
+  kubectl auth can-i update pods -n <ns> --as=<subject> --as-group=<each of its groups>
+  ```
+
+  A ServiceAccount is `--as=system:serviceaccount:<its-ns>:<name>`, with its groups
+  `--as-group=system:serviceaccounts --as-group=system:serviceaccounts:<its-ns>` (and
+  `--as-group=system:authenticated`); a group bound by itself is asked as `--as=probe --as-group=<group>`.
+  Without its groups a subject's group bindings are not counted, and a `yes` through one of them is missed.
+  `kubectl auth can-i --list -n <ns> --as=<subject> --as-group=…` shows all it may do.
 - **The API is still unauthenticated for the peers you allow.** A NetworkPolicy filters by address and port, not
   by path: the monitoring namespace can reach `/metrics` **and** `POST /runs` on the same port, so treat that
   namespace as trusted, or set `monitoringNamespace: ""` and scrape another way.

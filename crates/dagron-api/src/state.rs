@@ -93,6 +93,14 @@ pub struct AppState {
     /// SCALE_ROADMAP 1.5), as the engine's `POST /runs` holds it: asked of a
     /// run once it is built and its team known.
     pub team_caps: Arc<dagron_core::inflight::TeamCaps>,
+    /// Who may propose an action (`DAGRON_ACTIONS_PROPOSE`,
+    /// `DAGRON_ACTIONS_PROPOSERS`): nobody unless set.
+    pub action_proposers: crate::auth::ActionProposers,
+    /// How many open intents a proposer and a target may hold at once.
+    pub action_limits: crate::auth::ActionLimits,
+    /// How long an action's plan may be executed after it was proposed
+    /// (`DAGRON_ACTION_PLAN_TTL_SECS`), read and checked once, at the start.
+    pub action_plan_ttl_secs: u64,
     /// `GET /api/metrics`'s counts in two tiers, each cached on
     /// its own: what has not finished, and the history. Per replica.
     #[cfg(feature = "postgres")]

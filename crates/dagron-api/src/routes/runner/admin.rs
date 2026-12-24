@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 use dagron_core::runner as proto;
 
 use crate::auth::{AuthUser, SessionAuth, SessionClaims};
+use crate::db::{items, list, list_col, ListCol};
 use crate::state::AppState;
 
 type ApiError = (StatusCode, Json<Value>);
@@ -122,7 +123,7 @@ pub async fn create_join_token(
     .bind(&id)
     .bind(&prefix)
     .bind(&hash)
-    .bind(&labels)
+    .bind(list(&labels))
     .bind(max_uses)
     .bind(&created_by)
     .bind(&created_at)
@@ -157,17 +158,18 @@ pub async fn list_join_tokens(
     #[allow(clippy::type_complexity)]
     let rows: Vec<(
         String,
-        Vec<String>,
+        ListCol,
         i32,
         i32,
         String,
         String,
         String,
         Option<String>,
-    )> = sqlx::query_as(
-        "SELECT id, labels, max_uses, uses, created_by, created_at, expires_at, revoked_at
+    )> = sqlx::query_as(&format!(
+        "SELECT id, {}, max_uses, uses, created_by, created_at, expires_at, revoked_at
              FROM runner_join_tokens ORDER BY created_at DESC LIMIT 500",
-    )
+        list_col("labels")
+    ))
     .fetch_all(&state.read_pool)
     .await
     .map_err(internal)?;
@@ -177,7 +179,7 @@ pub async fn list_join_tokens(
                 |(id, labels, max_uses, uses, created_by, created_at, expires_at, revoked_at)| {
                     JoinTokenView {
                         id,
-                        labels,
+                        labels: items(labels),
                         max_uses,
                         uses,
                         created_by,
@@ -254,7 +256,7 @@ pub async fn list_runners(
     let runners: Vec<(
         String,
         String,
-        Vec<String>,
+        ListCol,
         Option<String>,
         Option<String>,
         i32,
@@ -262,10 +264,11 @@ pub async fn list_runners(
         String,
         Option<String>,
         Option<String>,
-    )> = sqlx::query_as(
-        "SELECT id, name, labels, os, arch, capacity, version, created_at, last_seen_at, revoked_at
+    )> = sqlx::query_as(&format!(
+        "SELECT id, name, {}, os, arch, capacity, version, created_at, last_seen_at, revoked_at
          FROM runners ORDER BY created_at DESC LIMIT 1000",
-    )
+        list_col("labels")
+    ))
     .fetch_all(&state.read_pool)
     .await
     .map_err(internal)?;
@@ -273,7 +276,7 @@ pub async fn list_runners(
     let sessions: Vec<(
         String,
         String,
-        Vec<String>,
+        ListCol,
         i32,
         i32,
         String,
@@ -282,13 +285,14 @@ pub async fn list_runners(
         String,
         Option<String>,
         i64,
-    )> = sqlx::query_as(
-        "SELECT s.runner_id, s.id, s.labels, s.capacity, s.protocol, s.secrets, s.version,
+    )> = sqlx::query_as(&format!(
+        "SELECT s.runner_id, s.id, {}, s.capacity, s.protocol, s.secrets, s.version,
                 s.lease_expires_at, s.started_at, s.draining_at,
                 (SELECT COUNT(*) FROM task_runs t
                  WHERE t.session_id = s.id AND t.status = 'running' AND t.claimed_by = s.holder)
          FROM runner_sessions s ORDER BY s.started_at",
-    )
+        list_col("s.labels")
+    ))
     .fetch_all(&state.read_pool)
     .await
     .map_err(internal)?;
@@ -311,7 +315,7 @@ pub async fn list_runners(
                 RunnerView {
                     id,
                     name,
-                    labels,
+                    labels: items(labels),
                     os,
                     arch,
                     capacity,
@@ -341,7 +345,7 @@ pub async fn list_runners(
         if let Some(r) = out.iter_mut().find(|r| r.id == runner_id) {
             r.sessions.push(SessionView {
                 id,
-                labels,
+                labels: items(labels),
                 capacity,
                 protocol,
                 secrets,
@@ -453,13 +457,10 @@ pub async fn queue(
         .map(str::to_string)
         .collect();
     let labels: Vec<String> = if asked.is_empty() {
-        sqlx::query_scalar(
-            "SELECT DISTINCT unnest(labels) AS label FROM runners
-             WHERE revoked_at IS NULL ORDER BY label",
-        )
-        .fetch_all(&state.read_pool)
-        .await
-        .map_err(internal)?
+        dagron_core::db::runner_labels(&state.read_pool).await.map_err(|e| {
+            tracing::error!(error = %e, "runners: their labels could not be read");
+            err(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+        })?
     } else {
         super::valid_labels(&asked, &[]).map_err(|e| err(StatusCode::BAD_REQUEST, e))?
     };

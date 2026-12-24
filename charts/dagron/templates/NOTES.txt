@@ -1,21 +1,21 @@
 dagron {{ .Chart.AppVersion }} installed as release "{{ .Release.Name }}" in namespace "{{ .Release.Namespace }}".
 
 Components:
-  engine      {{ .Values.engine.image }}   (executor={{ .Values.engine.executor }}, {{ .Values.engine.replicas }} replica/s)
+  engine      {{ include "dagron.image" (dict "image" .Values.engine.image "tag" true "root" $) }}   (executor={{ .Values.engine.executor }}, {{ .Values.engine.replicas }} replica/s)
 {{- if .Values.dagronApi.enabled }}
-  dagron-api  {{ .Values.dagronApi.image }}
+  dagron-api  {{ include "dagron.image" (dict "image" .Values.dagronApi.image "tag" true "root" $) }}
 {{- end }}
 {{- if .Values.frontend.enabled }}
-  frontend    {{ .Values.frontend.image }}
+  frontend    {{ include "dagron.image" (dict "image" .Values.frontend.image "root" $) }}
 {{- end }}
 {{- if .Values.operator }}
-  operator    {{ .Values.operator.image }}
+  operator    {{ include "dagron.image" (dict "image" .Values.operator.image "tag" true "root" $) }}
 {{- end }}
 {{- if .Values.gitops.enabled }}
-  gitops      {{ .Values.gitops.image }}   (polls every {{ .Values.gitops.pollSecs }}s)
+  gitops      {{ include "dagron.image" (dict "image" .Values.gitops.image "tag" true "root" $) }}   (polls every {{ .Values.gitops.pollSecs }}s)
 {{- end }}
 {{- if .Values.ci.enabled }}
-  dagron-ci   {{ .Values.ci.image }}{{ if eq (include "dagron.ci.inEnginePod" .) "true" }}   (in the engine's pod){{ end }}
+  dagron-ci   {{ include "dagron.image" (dict "image" .Values.ci.image "tag" true "root" $) }}{{ if eq (include "dagron.ci.inEnginePod" .) "true" }}   (in the engine's pod){{ end }}
 {{- end }}
 {{- if .Values.postgres.enabled }}
   postgres    in-cluster (throwaway — do NOT use for real data)

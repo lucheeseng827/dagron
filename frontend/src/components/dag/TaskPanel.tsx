@@ -211,9 +211,15 @@ export default function TaskPanel({
                 </span>
               )}
               <span style={{ color: "var(--dim)", fontSize: 11 }}>
-                {/* A quota wait is not a park: the row is `ready`, not `running`. */}
-                {waiting.label === "Waiting on quota"
-                  ? "Back in the queue — the pod never started, so no attempt was used. Retried as the quota frees up."
+                {/* A hand-back is not a park: the row is `ready`, not `running`. */}
+                {waiting.queued
+                  ? `Back in the queue — the pod never started, so no attempt was used. Retried ${
+                      waiting.queued === "quota"
+                        ? "as the quota frees up"
+                        : waiting.queued === "sentinel"
+                          ? "once the network sentinel has a pod up and stands still"
+                          : "once the executor's API answers and any earlier attempt is gone"
+                    }.`
                   : "Parked — holds no worker slot. It stays “running” until this resolves."}
               </span>
             </div>

@@ -4,7 +4,7 @@
 # own Postgres, and the S3 keys the s3-compatible library reads. Not a
 # production values file: the passwords here are throwaway.
 engine:
-  image: docker.io/mancube/dagron-engine:0.11.1
+  image: docker.io/mancube/dagron-engine:0.13.0
   # What `value_from: { secret: S3_… }` resolves to when no dagron environment
   # holds it: the engine's own DAGRON_SECRET_<NAME>, here from minio.yaml's
   # Secret. On a real cluster, keep keys in a dagron environment instead, or
@@ -20,7 +20,7 @@ postgres:
   storage: 1Gi
 dagronApi:
   enabled: true
-  image: docker.io/mancube/dagron-api:0.11.1
+  image: docker.io/mancube/dagron-api:0.13.0
   cookieSecure: false            # reached by port-forward, plain HTTP
   jwtSecret: "kind-only-jwt-signing-key-0123456789abcdef"
   admin: { email: admin@local, name: Administrator, password: dagron-admin }

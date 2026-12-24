@@ -10,16 +10,26 @@
 //!   ([`State::cancel`]), and makes no call: a task told to stop is stopped
 //!   within a second of the heartbeat that said so.
 //! - **Logs and results** go up from the uplink ([`uplink`]): a task's log in
-//!   segments, a second at a time, and its result once its log is up.
+//!   segments, a second at a time, and its result once its log is up. The end
+//!   of its log is held for its answer while dagron-api cannot be reached,
+//!   within the result's own give-up; one dagron-api refuses for good is
+//!   dropped, and the result goes at once.
 //! - **A session that is gone** (its lease lapsed while this host was cut
 //!   off) has its tasks stopped: dagron-api has taken them back already. The
 //!   runner opens another and goes on.
+//! - **A session cut off** (no heartbeat answered for half its lease, with
+//!   [`Config::self_fence`] on) is fenced: its tasks are stopped within a
+//!   budget that has them gone before the lease can lapse, and nothing more
+//!   is said of them. dagron-api's sweep hands them on once the lease has
+//!   lapsed, so that a task never runs here and elsewhere at once. A result
+//!   whose work ended before the fence is still said, also one that was
+//!   still waiting for the uplink when the fence came.
 //! - **Drain**: on a signal, or when dagron-api says so, the runner takes
 //!   nothing more, lets what it runs finish, closes its session and exits. A
 //!   second signal stops the tasks now.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,6 +37,7 @@ use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use dagron_core::runner::{Held, Job, LogSegment, OpenSession, Outcome, RegisterRequest, Report};
 use dagron_executor::executor::LogChunk;
+use dagron_executor::fence;
 use dagron_executor::worker::{DispatchPayload, LeaseKeeper, Stopped, TaskResult, WorkerPool};
 use tokio::sync::{mpsc, watch, Notify};
 
@@ -50,8 +61,9 @@ const LOG_SEGMENT_MAX: usize = 1024 * 1024;
 /// The most of a task's output a result carries: its end.
 const OUTPUT_MAX: usize = 4 * 1024 * 1024;
 
-/// How long a result is tried before it is given up: by then the session has
-/// lapsed, and the task been taken back.
+/// How long a result is tried before it is given up, from when it reaches the
+/// uplink, the end of its log held for its answer first: by then the session
+/// has lapsed, and the task been taken back.
 const RESULT_GIVE_UP: Duration = Duration::from_secs(15 * 60);
 
 /// Whether, and how, the runner is asked to stop.
@@ -115,12 +127,28 @@ pub(crate) struct State {
     held: HashMap<String, Holding>,
     /// Each `(task, fence)` whose work is to stop.
     cancel: HashSet<(String, i64)>,
+    /// Each session's fence, where the runner fences: from when the last
+    /// heartbeat that was answered (or the open) was sent.
+    sessions: HashMap<String, SessionLease>,
+    /// Each `(task, fence)` given up on its session's fence, with the budget
+    /// its work is to be gone within: stopped, and nothing more said of it.
+    fenced: HashMap<(String, i64), Duration>,
+}
+
+struct SessionLease {
+    clock: fence::Clock,
+    /// The session's run loop is over: its clock goes once it holds nothing.
+    over: bool,
 }
 
 #[derive(Debug, Clone)]
 struct Holding {
     fence: i64,
     session_id: String,
+    /// Its result reached the uplink and is being said: a fence after that
+    /// does not take it back. It ended before the fence, and dagron-api
+    /// refuses it anyway if the task is no longer the session's.
+    saying: bool,
 }
 
 #[derive(Default)]
@@ -129,6 +157,10 @@ pub(crate) struct Shared {
     /// A task's result was said: a full runner may claim again, and a
     /// draining one may be done.
     freed: Notify,
+    /// [`Config::self_fence`].
+    self_fence: bool,
+    /// How many tasks this runner gave up on a fence.
+    self_fenced: AtomicU64,
 }
 
 impl Shared {
@@ -187,23 +219,210 @@ impl Shared {
     /// The task's result was said, or will never be: it holds nothing now.
     fn forget(&self, task_id: &str, fence: i64) {
         let mut state = self.lock();
-        if state.held.get(task_id).is_some_and(|h| h.fence == fence) {
-            state.held.remove(task_id);
+        let session = match state.held.get(task_id) {
+            Some(h) if h.fence == fence => state.held.remove(task_id).map(|h| h.session_id),
+            _ => None,
+        };
+        let pair = (task_id.to_string(), fence);
+        state.cancel.remove(&pair);
+        state.fenced.remove(&pair);
+        if let Some(sid) = session {
+            state.drop_clock_if_done(&sid);
         }
-        state.cancel.remove(&(task_id.to_string(), fence));
         drop(state);
         self.freed.notify_waiters();
+    }
+
+    /// A session was opened, by a request sent at `sent`, for `lease`: its
+    /// fence counts from there.
+    fn lease_opened(&self, session_id: &str, sent: tokio::time::Instant, lease: Duration) {
+        if !self.self_fence {
+            return;
+        }
+        self.lock().sessions.insert(
+            session_id.to_string(),
+            SessionLease {
+                clock: fence::Clock::new(sent, lease),
+                over: false,
+            },
+        );
+    }
+
+    /// A heartbeat sent at `sent` was answered: the session's lease runs
+    /// from there.
+    fn renewed(&self, session_id: &str, sent: tokio::time::Instant) {
+        if let Some(lease) = self.lock().sessions.get_mut(session_id) {
+            lease.clock.renewed(sent);
+        }
+    }
+
+    /// When the session's fence trips, if no heartbeat is answered before
+    /// then: now, where it has no clock.
+    fn fence_deadline(&self, session_id: &str) -> tokio::time::Instant {
+        self.lock()
+            .sessions
+            .get(session_id)
+            .map(|l| l.clock.deadline())
+            .unwrap_or_else(tokio::time::Instant::now)
+    }
+
+    /// Whether the session is fenced, or is due to be: its fence tripped,
+    /// or half its lease went by without a heartbeat answered, or it has no
+    /// clock (fail closed). Never where the runner does not fence.
+    fn session_fenced(&self, session_id: &str) -> bool {
+        self.self_fence && self.lock().session_fenced(session_id)
+    }
+
+    /// Fence the session: its clock tripped for good, and each task it holds
+    /// whose result is not on its way up stopped within the fence's budget
+    /// and said nothing more of. Asking again fences only what was not yet.
+    /// How many tasks were fenced now.
+    fn fence_session(&self, session_id: &str) -> usize {
+        let mut state = self.lock();
+        let (budget, first) = match state.sessions.get_mut(session_id) {
+            Some(lease) => {
+                let first = !lease.clock.tripped();
+                lease.clock.trip();
+                (lease.clock.budget(), first)
+            }
+            None => (Duration::ZERO, false),
+        };
+        let pairs: Vec<(String, i64)> = state
+            .held
+            .iter()
+            .filter(|(_, h)| h.session_id == session_id && !h.saying)
+            .map(|(id, h)| (id.clone(), h.fence))
+            .filter(|pair| !state.fenced.contains_key(pair))
+            .collect();
+        for pair in &pairs {
+            state.fenced.insert(pair.clone(), budget);
+            state.cancel.insert(pair.clone());
+        }
+        state.drop_clock_if_done(session_id);
+        drop(state);
+        if first || !pairs.is_empty() {
+            tracing::warn!(
+                session_id = %session_id, tasks = ?pairs.iter().map(|(t, _)| t).collect::<Vec<_>>(),
+                budget_secs = budget.as_secs(),
+                "self-fenced: no heartbeat answered for half the session's lease; \
+                 stopping its tasks, saying nothing more of them"
+            );
+        }
+        self.self_fenced
+            .fetch_add(pairs.len() as u64, Ordering::Relaxed);
+        self.freed.notify_waiters();
+        pairs.len()
+    }
+
+    fn is_fenced(&self, task_id: &str, fence: i64) -> bool {
+        self.lock()
+            .fenced
+            .contains_key(&(task_id.to_string(), fence))
+    }
+
+    /// A task's result (`fenced` where its worker gave it up on the fence)
+    /// reached the uplink: the session to say it in, or `None` where it is
+    /// not to be said, for a task that is not held, or whose work was given
+    /// up on the fence. Once taken up, a fence no longer takes it back.
+    ///
+    /// Only the worker's word decides whether a result is fenced: one whose
+    /// work ended by itself is said, even where the session's fence tripped
+    /// while it waited here (the uplink held up by a slow call). It ended
+    /// before the fence stopped anything, and dagron-api refuses it anyway
+    /// if the task is no longer the session's. Its task is then no longer
+    /// counted as fenced.
+    ///
+    /// Where the runner fences, a result of an attempt that is no longer the
+    /// one held (the task was claimed again, under another fence) is not
+    /// said either, and leaves the attempt held as it is: marked as being
+    /// said, that one would no longer be fenced. Where it does not, it is
+    /// said as it always was, and refused.
+    fn take_up(&self, task_id: &str, fence: i64, fenced: bool) -> Option<Holding> {
+        let mut state = self.lock();
+        let holding = state.held.get_mut(task_id)?;
+        if holding.fence != fence {
+            return (!self.self_fence).then(|| holding.clone());
+        }
+        if fenced {
+            return None;
+        }
+        holding.saying = true;
+        let holding = holding.clone();
+        let pair = (task_id.to_string(), fence);
+        if state.fenced.remove(&pair).is_some() {
+            state.cancel.remove(&pair);
+            self.self_fenced.fetch_sub(1, Ordering::Relaxed);
+        }
+        Some(holding)
+    }
+
+    /// The session's run loop is over: its clock goes once it holds nothing.
+    fn session_over(&self, session_id: &str) {
+        let mut state = self.lock();
+        if let Some(lease) = state.sessions.get_mut(session_id) {
+            lease.over = true;
+        }
+        state.drop_clock_if_done(session_id);
+    }
+}
+
+impl State {
+    fn session_fenced(&self, session_id: &str) -> bool {
+        self.sessions.get(session_id).is_none_or(|l| {
+            l.clock.tripped() || l.clock.due(tokio::time::Instant::now())
+        })
+    }
+
+    /// A session's clock is kept while the session runs, and after while it
+    /// holds a task: a tripped or ended session that holds nothing has no
+    /// more use for it (and one with no clock reads as fenced).
+    fn drop_clock_if_done(&mut self, session_id: &str) {
+        let done = self
+            .sessions
+            .get(session_id)
+            .is_some_and(|l| l.over || l.clock.tripped());
+        if done && !self.held.values().any(|h| h.session_id == session_id) {
+            self.sessions.remove(session_id);
+        }
     }
 }
 
 /// The pool's per-task lease renewal, answered from what the session's
-/// heartbeat said: no call is made for it.
+/// heartbeat said: no call is made for it. Where the runner fences, it is
+/// also where a session whose heartbeats have gone unanswered too long is
+/// fenced, a second at a time, whatever its heartbeat is doing.
 struct Keeper(Arc<Shared>);
 
 #[async_trait]
 impl LeaseKeeper for Keeper {
     async fn renew(&self, task_id: &str, _worker_id: &str, fence: i64) -> Result<bool> {
-        Ok(!self.0.lock().cancel.contains(&(task_id.to_string(), fence)))
+        let pair = (task_id.to_string(), fence);
+        if self.0.self_fence {
+            let due = {
+                let state = self.0.lock();
+                state
+                    .held
+                    .get(task_id)
+                    .filter(|h| h.fence == fence && !h.saying && !state.fenced.contains_key(&pair))
+                    .filter(|h| state.session_fenced(&h.session_id))
+                    .map(|h| h.session_id.clone())
+            };
+            if let Some(sid) = due {
+                self.0.fence_session(&sid);
+            }
+        }
+        let state = self.0.lock();
+        Ok(!(state.cancel.contains(&pair) || state.fenced.contains_key(&pair)))
+    }
+
+    /// A task fenced here: gone within the fence's budget, and its result
+    /// marked so, to be dropped by the uplink.
+    fn fenced(&self, task_id: &str, fence: i64) -> Option<Duration> {
+        self.0
+            .lock()
+            .fenced
+            .get(&(task_id.to_string(), fence))
+            .copied()
     }
 }
 
@@ -220,6 +439,9 @@ enum SessionEnd {
     Drained,
     /// Gone (its lease lapsed): open another.
     Lost,
+    /// Fenced (no heartbeat answered for half its lease): its tasks are
+    /// stopping; open another.
+    Fenced,
 }
 
 pub struct Runner {
@@ -240,7 +462,16 @@ impl Runner {
     /// A runner of `host`, speaking to dagron-api with `client` (which holds
     /// the runner's credential). Starts its uplink.
     pub async fn new(cfg: Config, client: Client, host: Host) -> Result<Runner> {
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared {
+            self_fence: cfg.self_fence,
+            ..Shared::default()
+        });
+        if cfg.self_fence {
+            tracing::info!(
+                "self-fencing on ({}): a session whose heartbeats go unanswered for half its lease has its tasks stopped",
+                crate::config::ENV_SELF_FENCE
+            );
+        }
         let pool = WorkerPool::with_lease_keeper(
             cfg.capacity as usize,
             Arc::clone(&host.executor),
@@ -309,6 +540,9 @@ impl Runner {
                 // conversations.
                 agents: Vec::new(),
             };
+            // Taken before the request: dagron-api stamps the lease somewhere
+            // between it and its answer, so the fence counts from no later.
+            let opened = tokio::time::Instant::now();
             let session = match self.client.open_session(&request).await {
                 Ok(s) => s,
                 Err(CallError::Unauthorized(d)) => {
@@ -331,9 +565,16 @@ impl Runner {
                 executor = ?self.host.kind, secrets = self.cfg.secrets.as_str(),
                 "session open"
             );
-            match self.serve(&session, &mut shutdown).await? {
+            self.shared.lease_opened(
+                &session.session_id,
+                opened,
+                Duration::from_secs(session.lease_secs.max(1) as u64),
+            );
+            let end = self.serve(&session, &mut shutdown).await;
+            self.shared.session_over(&session.session_id);
+            match end? {
                 SessionEnd::Drained => return Ok(()),
-                SessionEnd::Lost => continue,
+                SessionEnd::Lost | SessionEnd::Fenced => continue,
             }
         }
     }
@@ -347,6 +588,7 @@ impl Runner {
         let sid = session.session_id.clone();
         let draining = Arc::new(AtomicBool::new(false));
         let lost = Arc::new(AtomicBool::new(false));
+        let fenced = Arc::new(AtomicBool::new(false));
         let changed = Arc::new(Notify::new());
         let (stop_beat, beat_stopped) = watch::channel(false);
         let beat = tokio::spawn(heartbeat_loop(
@@ -354,8 +596,10 @@ impl Runner {
             Arc::clone(&self.shared),
             sid.clone(),
             Duration::from_secs(session.heartbeat_secs.max(1) as u64),
+            Duration::from_secs(session.lease_secs.max(1) as u64),
             Arc::clone(&draining),
             Arc::clone(&lost),
+            Arc::clone(&fenced),
             Arc::clone(&self.revoked),
             Arc::clone(&changed),
             beat_stopped,
@@ -368,6 +612,15 @@ impl Runner {
                 let _ = stop_beat.send(true);
                 self.shared.cancel_all(None);
                 bail!("dagron-api refused this runner's credential: it was revoked");
+            }
+            // Fenced: its tasks are stopping already (`fence_session`), and
+            // are not to be said. Before `lost`: a session cut off for long
+            // enough is both, and the fence says the less.
+            if fenced.load(Ordering::SeqCst) || self.shared.session_fenced(&sid) {
+                self.shared.fence_session(&sid);
+                tracing::warn!(session_id = %sid, "the session is fenced: opening another");
+                let _ = stop_beat.send(true);
+                return Ok(SessionEnd::Fenced);
             }
             if lost.load(Ordering::SeqCst) {
                 tracing::warn!(session_id = %sid, "the session is gone: stopping its tasks, and opening another");
@@ -443,6 +696,8 @@ impl Runner {
     /// the drain timeout or a second signal, when it is stopped. A draining
     /// session's tasks are stopped too once the session is `lost`: dagron-api
     /// has given them to other runners, so they are no longer this one's.
+    /// A session fenced while it drains needs nothing here: its fence has
+    /// stopped its tasks already, and their results are dropped as they come.
     async fn wind_down(
         &self,
         shutdown: &mut watch::Receiver<Shutdown>,
@@ -485,11 +740,20 @@ impl Runner {
         let task_id = job.task_id.clone();
         let fence = job.fence;
         let attempt = job.attempt;
+        // A claim answered after the session's fence: the lease may lapse
+        // before the work could be stopped, so it does not start. Nothing is
+        // said of it; dagron-api's sweep hands it on with the session's other
+        // tasks.
+        if self.shared.session_fenced(session_id) {
+            tracing::warn!(%task_id, fence, session_id, "self-fenced: a task claimed after the session's fence is not run");
+            return;
+        }
         self.shared.lock().held.insert(
             task_id.clone(),
             Holding {
                 fence,
                 session_id: session_id.to_string(),
+                saying: false,
             },
         );
         let refuse = |why: String| {
@@ -519,6 +783,7 @@ impl Runner {
                     retry_max_delay_secs: None,
                     retry_on_timeout: true,
                     fence,
+                    lease_from: None,
                     spec: None,
                     teardown: false,
                     result_tx: self.results_tx.clone(),
@@ -533,26 +798,67 @@ impl Runner {
     }
 }
 
+/// A session's heartbeat, every `told` (what dagron-api asked for), until
+/// told to stop or the session is gone.
+///
+/// Where the runner fences, the beat is no slower than a sixth of the lease
+/// (`lease`), a call is given up after a few seconds, and one that failed is
+/// tried again in [`fence::RENEW_RETRY`]: a blip shorter than the fence's
+/// window does not trip it. The fence itself is raced against the beat, so
+/// that a call that hangs does not hold it off: half the lease after the
+/// last heartbeat answered was sent, the session is fenced and the loop
+/// ends.
 #[allow(clippy::too_many_arguments)]
 async fn heartbeat_loop(
     client: Client,
     shared: Arc<Shared>,
     sid: String,
-    every: Duration,
+    told: Duration,
+    lease: Duration,
     draining: Arc<AtomicBool>,
     lost: Arc<AtomicBool>,
+    fenced: Arc<AtomicBool>,
     revoked: Arc<AtomicBool>,
     changed: Arc<Notify>,
     mut stop: watch::Receiver<bool>,
 ) {
+    let on = shared.self_fence;
+    let every = fence::beat_every(lease, Some(told), on);
+    let call_timeout = every.min(Duration::from_secs(5));
+    let mut next_wait = every;
+    let fence_now = || {
+        shared.fence_session(&sid);
+        fenced.store(true, Ordering::SeqCst);
+        changed.notify_waiters();
+    };
     loop {
         tokio::select! {
-            _ = tokio::time::sleep(every) => {}
+            biased;
+            _ = tokio::time::sleep_until(shared.fence_deadline(&sid)), if on => {
+                fence_now();
+                return;
+            }
             _ = stop.changed() => return,
+            _ = tokio::time::sleep(next_wait) => {}
         }
         let running = shared.held_by(&sid);
-        match client.heartbeat(&sid, running).await {
+        let sent = tokio::time::Instant::now();
+        let answered = if on {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(shared.fence_deadline(&sid)) => {
+                    fence_now();
+                    return;
+                }
+                answered = client.heartbeat_within(&sid, running, call_timeout) => answered,
+            }
+        } else {
+            client.heartbeat(&sid, running).await
+        };
+        next_wait = every;
+        match answered {
             Ok(ack) => {
+                shared.renewed(&sid, sent);
                 if !ack.cancel.is_empty() {
                     tracing::info!(session_id = %sid, tasks = ?ack.cancel, "stopping tasks dagron-api says are to stop");
                     shared.cancel(&sid, &ack.cancel);
@@ -572,8 +878,13 @@ async fn heartbeat_loop(
                 changed.notify_waiters();
                 return;
             }
-            // The lease is three heartbeats long: one that is lost is not one
-            // that lapses it.
+            // Off, the lease is three heartbeats long: one that is lost is
+            // not one that lapses it, and the next goes at its time. On, the
+            // fence counts from the last one answered: tried again soon.
+            Err(e) if on => {
+                tracing::warn!(error = %e, "heartbeat failed; trying again shortly");
+                next_wait = fence::RENEW_RETRY;
+            }
             Err(e) => tracing::warn!(error = %e, "heartbeat failed; trying at the next"),
         }
     }
@@ -600,7 +911,10 @@ struct LogBuf {
 }
 
 /// Logs and results, on their way up. A task's result goes once its log is
-/// up, since dagron-api keeps no log of a task an engine has ended.
+/// up, since dagron-api keeps no log of a task an engine has ended: the end of
+/// its log is held for its answer through a passing failure, within
+/// [`RESULT_GIVE_UP`]. A log dagron-api keeps no more of, or will not take,
+/// does not hold it.
 async fn uplink(
     client: Client,
     shared: Arc<Shared>,
@@ -623,35 +937,72 @@ async fn uplink(
                 while let Ok(chunk) = logs.try_recv() {
                     keep(&mut bufs, chunk);
                 }
+                // Fenced: its work was given up on the session's fence, and
+                // the task may be another runner's by now. Neither its log
+                // nor its result goes up; dagron-api's sweep hands it on.
+                // The worker's word: a result whose work ended by itself
+                // before the fence is said, whenever the fence came.
+                let fenced = result.fenced;
+                let Some(holding) = shared.take_up(&result.task_id, result.fence, fenced) else {
+                    if fenced {
+                        tracing::info!(task_id = %result.task_id, fence = result.fence, "self-fenced: the task's result is not said");
+                    }
+                    // Fenced, or an attempt no longer held where the runner
+                    // fences: its log goes no further, and it holds nothing.
+                    // A log of the attempt now held is kept.
+                    if fenced || shared.self_fence {
+                        if bufs.get(&result.task_id).is_some_and(|b| b.fence == result.fence) {
+                            bufs.remove(&result.task_id);
+                        }
+                        shared.forget(&result.task_id, result.fence);
+                    }
+                    continue;
+                };
                 // What waits of its log goes up, then its result, from a task
                 // of their own: a log's end comes at once, and a large one
                 // would hold up every other task's log and result here.
-                if let Some(holding) = shared.session_of(&result.task_id) {
-                    let buf = bufs.remove(&result.task_id);
-                    let (task_id, report) = report_of(&holding.session_id, result);
-                    let (client, shared, revoked) = (client.clone(), Arc::clone(&shared), Arc::clone(&revoked));
-                    tokio::spawn(async move {
-                        if let Some(mut buf) = buf {
-                            flush_last(&client, &holding.session_id, &task_id, &mut buf).await;
-                        }
-                        say(client, shared, revoked, task_id, report).await;
-                    });
-                }
+                let buf = bufs.remove(&result.task_id);
+                let (task_id, report) = report_of(&holding.session_id, result);
+                let (client, shared, revoked) = (client.clone(), Arc::clone(&shared), Arc::clone(&revoked));
+                // One give-up for the two: the log's end is held for as long
+                // as the result would be tried, and the result has what is
+                // left of it.
+                let until = Instant::now() + RESULT_GIVE_UP;
+                tokio::spawn(async move {
+                    if let Some(mut buf) = buf {
+                        flush_last(&client, &holding.session_id, &task_id, &mut buf, until).await;
+                    }
+                    say(client, shared, revoked, task_id, report, until).await;
+                });
             }
             r = refused.recv() => {
                 let Some(r) = r else { return };
-                if let Some(holding) = shared.session_of(&r.task_id) {
-                    let report = Report {
-                        session_id: holding.session_id,
-                        fence: r.fence,
-                        outcome: Outcome::Failed,
-                        exit_code: None,
-                        output: r.why,
-                        // Nothing ran, so nothing is left to run beside.
-                        retryable: true,
-                    };
-                    tokio::spawn(say(client.clone(), Arc::clone(&shared), Arc::clone(&revoked), r.task_id, report));
-                }
+                // A fenced task's refusal is not said either.
+                let fenced = shared.is_fenced(&r.task_id, r.fence);
+                let Some(holding) = shared.take_up(&r.task_id, r.fence, fenced) else {
+                    if shared.self_fence {
+                        shared.forget(&r.task_id, r.fence);
+                    }
+                    continue;
+                };
+                let report = Report {
+                    session_id: holding.session_id,
+                    fence: r.fence,
+                    outcome: Outcome::Failed,
+                    exit_code: None,
+                    output: r.why,
+                    // Nothing ran, so nothing is left to run beside.
+                    retryable: true,
+                    end_unconfirmed: Some(false),
+                };
+                tokio::spawn(say(
+                    client.clone(),
+                    Arc::clone(&shared),
+                    Arc::clone(&revoked),
+                    r.task_id,
+                    report,
+                    Instant::now() + RESULT_GIVE_UP,
+                ));
             }
             _ = tick.tick() => {
                 let due: Vec<String> = bufs
@@ -664,6 +1015,14 @@ async fn uplink(
                         bufs.remove(&task_id);
                         continue;
                     };
+                    // A fenced task's log goes no further for now. It is
+                    // kept, not dropped: its result may be on its way, one
+                    // that ended by itself before the fence, and that goes
+                    // up with its log. Its result drops it where it is not
+                    // said.
+                    if bufs.get(&task_id).is_some_and(|b| shared.is_fenced(&task_id, b.fence)) {
+                        continue;
+                    }
                     // A segment a task each tick: a log's end comes in one
                     // piece, many segments long, and goes up with its result,
                     // from a task of its own, holding up no other here.
@@ -717,10 +1076,19 @@ fn keep(bufs: &mut HashMap<String, LogBuf>, chunk: LogChunk) {
 
 /// Send what of a task's log waits, in segments numbered on from the last,
 /// up to `most` of them; what is left waits for the next. What could not be
-/// sent waits too, and goes then as the same segment, number and text; a
-/// log dagron-api keeps no more of is dropped.
-async fn flush(client: &Client, session_id: &str, task_id: &str, buf: &mut LogBuf, most: usize) {
+/// sent for a passing reason (no answer, a 5xx, 429 or 408) waits too, and
+/// goes then as the same segment, number and text: that reason is returned.
+/// A log dagron-api keeps no more of (409, 410, 401), or will not take at
+/// all (any other refusal, such as 400, 413, 422 or 426), is dropped.
+async fn flush(
+    client: &Client,
+    session_id: &str,
+    task_id: &str,
+    buf: &mut LogBuf,
+    most: usize,
+) -> Option<CallError> {
     let mut sent = 0;
+    let mut failed = None;
     while !buf.dead && !buf.pending.is_empty() && sent < most {
         let cut = match buf.unanswered {
             // `pending` has only grown at its end since.
@@ -755,50 +1123,103 @@ async fn flush(client: &Client, session_id: &str, task_id: &str, buf: &mut LogBu
                 buf.pending.clear();
                 buf.unanswered = None;
             }
+            // Asking again would be answered the same: held for it, a
+            // result would wait for nothing.
+            Err(e) if !e.is_transient() => {
+                tracing::warn!(
+                    %task_id, fence = buf.fence, error = %e,
+                    "dagron-api will not take the task's log; its result goes without the rest"
+                );
+                buf.dead = true;
+                buf.pending.clear();
+                buf.unanswered = None;
+            }
             Err(e) => {
                 tracing::debug!(%task_id, error = %e, "a log segment could not be sent; trying again");
                 buf.unanswered = Some(cut);
-                return;
+                failed = Some(e);
+                break;
             }
         }
     }
     if buf.dead || buf.pending.is_empty() {
         buf.since = None;
     }
+    failed
 }
 
-/// How long the last of a task's log waits between tries, where an answer
-/// was lost: about four seconds in all.
-const LAST_FLUSH_WAITS: [Duration; 4] = [
-    Duration::from_millis(250),
-    Duration::from_millis(500),
-    Duration::from_millis(1000),
-    Duration::from_millis(2000),
-];
+/// How long the end of a task's log is held for its answer before that is
+/// said, at info: a quick recovery goes unremarked.
+const LAST_FLUSH_TOLD: Duration = Duration::from_secs(4);
+
+/// How often a hold that goes on is said again, at warn.
+const LAST_FLUSH_TOLD_AGAIN: Duration = Duration::from_secs(60);
+
+/// The longest wait between two tries of the end of a task's log.
+const LAST_FLUSH_WAIT_MOST: Duration = Duration::from_secs(60);
 
 /// Send what waits of a task's log once its attempt is over, before its
-/// result: tried again where an answer was lost, as [`flush`] tries a
-/// segment again, for [`LAST_FLUSH_WAITS`]. A log dagron-api keeps no more of
-/// ends it at once. Past that it is given up, and the result goes without it.
-async fn flush_last(client: &Client, session_id: &str, task_id: &str, buf: &mut LogBuf) {
-    flush(client, session_id, task_id, buf, usize::MAX).await;
-    for wait in LAST_FLUSH_WAITS {
-        if buf.dead || buf.pending.is_empty() {
+/// result: tried again where it could not be sent for a passing reason, as
+/// [`flush`] tries a segment again, after 250 ms and then twice as long each
+/// time, up to a minute, until `until`. A log dagron-api keeps no more of, or
+/// will not take, ends it at once. At `until` it is given up, and the result
+/// goes without it. A call already made when `until` comes is let finish, so
+/// it may run past `until` by a call's timeout.
+async fn flush_last(
+    client: &Client,
+    session_id: &str,
+    task_id: &str,
+    buf: &mut LogBuf,
+    until: Instant,
+) {
+    let held = Instant::now();
+    let mut told: Option<Instant> = None;
+    let mut wait = Duration::from_millis(250);
+    let mut failed = flush(client, session_id, task_id, buf, usize::MAX).await;
+    while !buf.dead && !buf.pending.is_empty() {
+        let now = Instant::now();
+        let error = failed.as_ref().map(ToString::to_string).unwrap_or_default();
+        if now >= until {
+            tracing::warn!(
+                %task_id, fence = buf.fence, pending_bytes = buf.pending.len(), %error,
+                "the end of a task's log was not taken before its result was given up; its result is said without it"
+            );
             return;
         }
-        tokio::time::sleep(wait).await;
-        flush(client, session_id, task_id, buf, usize::MAX).await;
-    }
-    if !buf.dead && !buf.pending.is_empty() {
-        tracing::warn!(%task_id, "the end of a task's log could not be sent; its result is said without it");
+        if now.duration_since(held) >= LAST_FLUSH_TOLD {
+            match told {
+                None => {
+                    tracing::info!(
+                        %task_id, fence = buf.fence, pending_bytes = buf.pending.len(), %error,
+                        "the end of a task's log is held for its answer"
+                    );
+                    told = Some(now);
+                }
+                Some(at) if now.duration_since(at) >= LAST_FLUSH_TOLD_AGAIN => {
+                    tracing::warn!(
+                        %task_id, fence = buf.fence, pending_bytes = buf.pending.len(), %error,
+                        held_secs = now.duration_since(held).as_secs(),
+                        "the end of a task's log is still held for its answer"
+                    );
+                    told = Some(now);
+                }
+                Some(_) => {}
+            }
+        }
+        tokio::time::sleep(wait.min(until - now)).await;
+        wait = (wait * 2).min(LAST_FLUSH_WAIT_MOST);
+        failed = flush(client, session_id, task_id, buf, usize::MAX).await;
     }
 }
 
 /// A task's result, as the protocol says it. Whether a failure may be tried
 /// again is the worker's word ([`TaskResult::retryable`]), as the engine's
 /// own workers give it: `false` for a timeout or a failure whose process was
-/// not seen to go.
+/// not seen to go. A process not seen to go, a stop not seen through
+/// (`Stopped::Unseen`) too, is said in `end_unconfirmed`, and is never to be
+/// tried again: the engine says so in the task's output.
 fn report_of(session_id: &str, r: TaskResult) -> (String, Report) {
+    let end_unconfirmed = r.end_unconfirmed || r.stopped == Stopped::Unseen;
     let outcome = match r.stopped {
         Stopped::Gone => Outcome::Cancelled,
         Stopped::Unseen => {
@@ -819,20 +1240,23 @@ fn report_of(session_id: &str, r: TaskResult) -> (String, Report) {
             outcome,
             exit_code: None,
             output,
-            retryable: r.retryable,
+            retryable: r.retryable && !end_unconfirmed,
+            end_unconfirmed: Some(end_unconfirmed),
         },
     )
 }
 
-/// Say how a task came out, until dagron-api has it, or says it is too late.
+/// Say how a task came out, until dagron-api has it, or says it is too late,
+/// or `until` has passed. It is tried once whatever `until` says: a result
+/// whose log took all the time there was still has that try.
 async fn say(
     client: Client,
     shared: Arc<Shared>,
     revoked: Arc<AtomicBool>,
     task_id: String,
     report: Report,
+    until: Instant,
 ) {
-    let started = Instant::now();
     let mut backoff = Backoff::default();
     loop {
         match client.result(&task_id, &report).await {
@@ -848,12 +1272,17 @@ async fn say(
                 revoked.store(true, Ordering::SeqCst);
                 break;
             }
-            Err(e) if e.is_transient() && started.elapsed() < RESULT_GIVE_UP => {
+            Err(e) if e.is_transient() && Instant::now() < until => {
                 tracing::warn!(%task_id, error = %e, "the result could not be said; trying again");
                 backoff.wait().await;
             }
             Err(e) => {
-                tracing::error!(%task_id, error = %e, "the result could not be said; giving it up");
+                // `until` is the give-up from when the result reached the
+                // uplink.
+                let waited_secs = until
+                    .checked_sub(RESULT_GIVE_UP)
+                    .map(|at| at.elapsed().as_secs());
+                tracing::error!(%task_id, error = %e, ?waited_secs, "the result could not be said; giving it up");
                 break;
             }
         }

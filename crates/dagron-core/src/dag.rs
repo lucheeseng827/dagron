@@ -232,7 +232,9 @@ pub struct TaskSpec {
     /// was the last one.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub retry_budgets: std::collections::BTreeMap<String, u32>,
-    /// Per-task subprocess timeout in seconds. Falls back to the 25 s hard limit when absent.
+    /// Per-task subprocess timeout in seconds. Falls back to the 25 s hard limit when absent
+    /// (15 minutes, [`LONG_CALL_TIMEOUT_SECS`], for a `dagron-step-mcp` command and for a
+    /// `type: agent` task's wait for its answer).
     pub timeout_secs: Option<u64>,
     /// Docker image for this task. Used by DockerExecutor; ignored by LocalExecutor.
     /// If absent, DockerExecutor falls back to its configured default image.
@@ -412,6 +414,12 @@ pub struct TaskSpec {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub artifact_api: bool,
 }
+
+/// The wall clock of a task that waits on a model or a tool where it names
+/// no `timeout_secs` of its own: a `type: agent` task's wait for its answer,
+/// and a task whose command is `dagron-step-mcp`. 15 minutes, under
+/// DAGRON_MAX_TASK_TIMEOUT_SECS as every default is.
+pub const LONG_CALL_TIMEOUT_SECS: u64 = 900;
 
 /// `gang:` — all-or-nothing co-scheduling for one task (see [`TaskSpec::gang`]).
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1443,18 +1451,69 @@ pub struct ParamRule {
     /// Shown to whoever triggers the run; the engine ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// What the value is read as: `string` (the default, and what every
+    /// parameter was before this field), `int` or `bool`. A parameter is
+    /// still text where it is substituted; this says which text is allowed.
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ParamType>,
+    /// For `type: int`: the smallest value allowed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<i64>,
+    /// For `type: int`: the largest value allowed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<i64>,
+}
+
+/// What a parameter's value is read as ([`ParamRule::kind`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ParamType {
+    String,
+    /// A whole number, in `i64`, written in decimal (`-3`, `40`) with no `+`
+    /// and no leading zeros (`05` and `+5` are refused, `0` is not).
+    Int,
+    /// `true` or `false`, and nothing else.
+    Bool,
 }
 
 impl ParamRule {
     /// Whether `value` satisfies `enum` and `pattern`. `enforce_required` adds the
     /// non-empty check. `Err` is the reason, phrased to follow the parameter name.
-    fn check(&self, value: &str, enforce_required: bool) -> std::result::Result<(), String> {
+    pub(crate) fn check(
+        &self,
+        value: &str,
+        enforce_required: bool,
+    ) -> std::result::Result<(), String> {
         if value.is_empty() {
             return if self.required && enforce_required {
                 Err("is required".to_string())
             } else {
                 Ok(())
             };
+        }
+        match self.kind {
+            Some(ParamType::Int) => {
+                let n: i64 = value
+                    .parse()
+                    .map_err(|_| "must be a whole number".to_string())?;
+                // Decimal as written once: no `+`, no leading zeros, no
+                // `-0`. What a task is given is then the one text of the
+                // number, so `05` and `5` are never two values (two lock
+                // keys, two cache keys) of one.
+                if n.to_string() != value {
+                    return Err(format!("must be written as {n}"));
+                }
+                if let Some(min) = self.min.filter(|min| n < *min) {
+                    return Err(format!("must be at least {min}"));
+                }
+                if let Some(max) = self.max.filter(|max| n > *max) {
+                    return Err(format!("must be at most {max}"));
+                }
+            }
+            Some(ParamType::Bool) if value != "true" && value != "false" => {
+                return Err("must be true or false".to_string());
+            }
+            _ => {}
         }
         if !self.choices.is_empty() && !self.choices.iter().any(|c| c == value) {
             return Err(format!("must be one of: {}", self.choices.join(", ")));
@@ -1467,10 +1526,227 @@ impl ParamRule {
         }
         Ok(())
     }
+
+    /// The rule as a JSON Schema for one property, for a client that builds a
+    /// form or a tool's input from it (an MCP tool's `inputSchema`). An
+    /// `int` is an `integer` there, a `bool` a `boolean`; the client sends the
+    /// value as text, which [`Self::check`] then reads.
+    pub fn json_schema(&self) -> serde_json::Value {
+        let mut s = serde_json::Map::new();
+        let kind = match self.kind {
+            Some(ParamType::Int) => "integer",
+            Some(ParamType::Bool) => "boolean",
+            Some(ParamType::String) | None => "string",
+        };
+        s.insert("type".into(), kind.into());
+        if !self.choices.is_empty() {
+            let values = self
+                .choices
+                .iter()
+                .map(|c| match self.kind {
+                    Some(ParamType::Int) => c
+                        .parse::<i64>()
+                        .map_or_else(|_| c.as_str().into(), Into::into),
+                    _ => c.as_str().into(),
+                })
+                .collect();
+            s.insert("enum".into(), serde_json::Value::Array(values));
+        }
+        if let Some(p) = &self.pattern {
+            // JSON Schema's pattern is a search; ours matches the whole value.
+            // And it is an ECMAScript regex, ours a Rust one: a pattern that
+            // ECMAScript would not read, or would read otherwise, is left out
+            // (dagron still checks it), and kept as written under
+            // `x-dagron-pattern` for a client that reads Rust's syntax.
+            if ecmascript_pattern(p) {
+                s.insert("pattern".into(), format!("^(?:{p})$").into());
+            } else {
+                s.insert("x-dagron-pattern".into(), p.as_str().into());
+            }
+        }
+        if let Some(min) = self.min {
+            s.insert("minimum".into(), min.into());
+        }
+        if let Some(max) = self.max {
+            s.insert("maximum".into(), max.into());
+        }
+        if let Some(d) = &self.description {
+            s.insert("description".into(), d.as_str().into());
+        }
+        serde_json::Value::Object(s)
+    }
+
+    /// The rule's own consistency, apart from any value: what [`DagSpec::check_params`]
+    /// refuses as an authoring error. `Err` follows `param_schema.<name>`.
+    pub(crate) fn validate(&self) -> std::result::Result<(), String> {
+        if self.choices.is_empty()
+            && self.pattern.is_none()
+            && !self.required
+            && self.description.is_none()
+            && self.kind.is_none()
+            && self.min.is_none()
+            && self.max.is_none()
+        {
+            return Err(" sets no rule (use required, enum, pattern or type)".to_string());
+        }
+        let mut seen = std::collections::HashSet::new();
+        if let Some(dup) = self.choices.iter().find(|c| !seen.insert(c.as_str())) {
+            return Err(format!(".enum lists '{dup}' twice"));
+        }
+        if self.choices.iter().any(String::is_empty) {
+            return Err(".enum has an empty entry; use required for that".to_string());
+        }
+        if let Some(p) = &self.pattern {
+            compile_param_pattern(p).map_err(|e| format!(".pattern is not a valid regex: {e}"))?;
+        }
+        let int = self.kind == Some(ParamType::Int);
+        if !int && (self.min.is_some() || self.max.is_some()) {
+            return Err(" sets min/max, which only a `type: int` has".to_string());
+        }
+        if let (Some(min), Some(max)) = (self.min, self.max) {
+            if min > max {
+                return Err(format!(" has min {min} above max {max}"));
+            }
+        }
+        match self.kind {
+            Some(ParamType::Int) | Some(ParamType::Bool) if self.pattern.is_some() => {
+                return Err(" sets a pattern, which only a string has".to_string());
+            }
+            Some(ParamType::Bool) if !self.choices.is_empty() => {
+                return Err(" sets enum on a bool, which is true or false already".to_string());
+            }
+            Some(ParamType::Int) => {
+                for c in &self.choices {
+                    let Ok(n) = c.parse::<i64>() else {
+                        return Err(format!(".enum lists '{c}', which is not a whole number"));
+                    };
+                    // As a value given is read ([`Self::check`]): a choice
+                    // written `05` could never be chosen, as `05` is refused
+                    // as not canonical and `5` is not the choice.
+                    if n.to_string() != *c {
+                        return Err(format!(".enum lists '{c}', which is written {n}"));
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
 fn compile_param_pattern(p: &str) -> std::result::Result<regex::Regex, regex::Error> {
     regex::Regex::new(&format!(r"\A(?:{p})\z"))
+}
+
+/// Whether `p`, a Rust regex, is written in what ECMAScript reads the same
+/// way (with or without its `u` flag), so a JSON Schema `pattern` can carry
+/// it. Conservative: only literals, `.`, bracketed classes of literals and
+/// ranges, alternation, plain and non-capturing groups, the repetitions both
+/// have, `^`/`$`, and `\d`, `\w`, `\s`. Anything else (inline flags, named
+/// groups, `\A`, `\z`, `\b`, `\p{…}`, `[[:alpha:]]`, class set operations,
+/// escapes ECMAScript does not have) is not.
+///
+/// Where both read it, a value ECMAScript matches is one dagron's check
+/// matches, but for a few characters no form should hold: `.`, which
+/// ECMAScript does not let match `\r`, U+2028 or U+2029 either; `\d` and
+/// `\w`, which are Unicode in Rust and ASCII in ECMAScript; and `\s`, which
+/// in ECMAScript also matches U+FEFF. The schema is a client's guide; the
+/// server's check is the rule.
+pub(crate) fn ecmascript_pattern(p: &str) -> bool {
+    use regex_syntax::ast::{
+        AssertionKind, Ast, ClassSet, ClassSetItem, GroupKind, HexLiteralKind, Literal,
+        LiteralKind, SpecialLiteralKind,
+    };
+    // What ECMAScript lets be escaped with a `u` flag (its syntax
+    // characters and `/`); in a class, `-` too.
+    fn literal(l: &Literal, in_class: bool) -> bool {
+        match &l.kind {
+            LiteralKind::Verbatim => {
+                if in_class {
+                    // `]` first in a Rust class is a literal, and closes an
+                    // empty class in ECMAScript.
+                    !matches!(l.c, ']' | '[' | '\\')
+                } else {
+                    !matches!(l.c, ']' | '{' | '}')
+                }
+            }
+            // `\/` is a superfluous escape in Rust, and one ECMAScript has.
+            LiteralKind::Meta | LiteralKind::Superfluous => {
+                "^$\\.*+?()[]{}|/".contains(l.c) || (in_class && l.c == '-')
+            }
+            LiteralKind::HexFixed(HexLiteralKind::X | HexLiteralKind::UnicodeShort) => true,
+            LiteralKind::Special(
+                SpecialLiteralKind::Tab
+                | SpecialLiteralKind::LineFeed
+                | SpecialLiteralKind::CarriageReturn
+                | SpecialLiteralKind::VerticalTab
+                | SpecialLiteralKind::FormFeed,
+            ) => true,
+            _ => false,
+        }
+    }
+    fn perl(c: &regex_syntax::ast::ClassPerl) -> bool {
+        // Negated, ECMAScript's ASCII `\D` and `\W` match more than Rust's.
+        !c.negated
+    }
+    fn class_item(item: &ClassSetItem) -> bool {
+        match item {
+            ClassSetItem::Empty(_) => true,
+            ClassSetItem::Literal(l) => literal(l, true),
+            ClassSetItem::Range(r) => literal(&r.start, true) && literal(&r.end, true),
+            ClassSetItem::Perl(c) => perl(c),
+            ClassSetItem::Union(u) => u.items.iter().all(class_item),
+            _ => false,
+        }
+    }
+    fn walk(ast: &Ast, p: &str) -> bool {
+        match ast {
+            Ast::Empty(_) | Ast::Dot(_) => true,
+            Ast::Literal(l) => literal(l, false),
+            Ast::Assertion(a) => {
+                matches!(a.kind, AssertionKind::StartLine | AssertionKind::EndLine)
+            }
+            Ast::ClassPerl(c) => perl(c),
+            Ast::ClassBracketed(c) => match &c.kind {
+                ClassSet::Item(item) => class_item(item),
+                ClassSet::BinaryOp(_) => false,
+            },
+            Ast::Repetition(r) => {
+                // `{,n}` and `{ 1, 3 }` are Rust's, not ECMAScript's.
+                let op = &p[r.op.span.start.offset..r.op.span.end.offset];
+                // Lazy (`*?`, `{1,3}?`), as ECMAScript writes it too.
+                let op = if r.greedy {
+                    op
+                } else {
+                    op.strip_suffix('?').unwrap_or(op)
+                };
+                let counted = op
+                    .strip_prefix('{')
+                    .and_then(|o| o.strip_suffix('}'))
+                    .is_some_and(|o| {
+                        let (lo, hi) = o.split_once(',').unwrap_or((o, ""));
+                        !lo.is_empty()
+                            && lo.bytes().all(|b| b.is_ascii_digit())
+                            && hi.bytes().all(|b| b.is_ascii_digit())
+                    });
+                (matches!(op, "*" | "+" | "?") || counted) && walk(&r.ast, p)
+            }
+            Ast::Group(g) => {
+                let plain = match &g.kind {
+                    GroupKind::CaptureIndex(_) => true,
+                    GroupKind::NonCapturing(flags) => flags.items.is_empty(),
+                    GroupKind::CaptureName { .. } => false,
+                };
+                plain && walk(&g.ast, p)
+            }
+            Ast::Alternation(a) => a.asts.iter().all(|a| walk(a, p)),
+            Ast::Concat(c) => c.asts.iter().all(|a| walk(a, p)),
+            Ast::Flags(_) | Ast::ClassUnicode(_) => false,
+        }
+    }
+    regex_syntax::ast::parse::Parser::new()
+        .parse(p)
+        .is_ok_and(|ast| walk(&ast, p))
 }
 
 /// What becomes of a run that arrives while its workflow has
@@ -1833,22 +2109,8 @@ impl DagSpec {
                      (declare it, with \"\" as the default if there is none)"
                 );
             }
-            if rule.choices.is_empty() && rule.pattern.is_none() && !rule.required
-                && rule.description.is_none()
-            {
-                bail!("param_schema.{name} sets no rule (use required, enum or pattern)");
-            }
-            let mut seen = std::collections::HashSet::new();
-            if let Some(dup) = rule.choices.iter().find(|c| !seen.insert(c.as_str())) {
-                bail!("param_schema.{name}.enum lists '{dup}' twice");
-            }
-            if rule.choices.iter().any(String::is_empty) {
-                bail!("param_schema.{name}.enum has an empty entry; use required for that");
-            }
-            if let Some(p) = &rule.pattern {
-                compile_param_pattern(p)
-                    .map_err(|e| anyhow::anyhow!("param_schema.{name}.pattern is not a valid regex: {e}"))?;
-            }
+            rule.validate()
+                .map_err(|e| anyhow::anyhow!("param_schema.{name}{e}"))?;
             let value = self.parameters.get(name).map(String::as_str).unwrap_or("");
             rule.check(value, enforce_required).map_err(|reason| {
                 anyhow::Error::new(crate::models::ParameterInvalid { name: name.clone(), reason })
@@ -1875,6 +2137,10 @@ pub struct DagGraph {
     /// `max_active_runs` is: concurrent submits of one team cannot then each
     /// count a place free and all take it. `None` for no team's cap.
     team_caps: Option<std::sync::Arc<crate::inflight::TeamCaps>>,
+    /// Built as a run compiled from an action workflow
+    /// ([`Self::from_compiled_yaml_with_params`]): the one graph that may
+    /// bear a name [`crate::action::refuse_reserved_name`] refuses.
+    compiled_action: bool,
     graph: DiGraph<String, ()>,
     node_index: HashMap<String, petgraph::graph::NodeIndex>,
 }
@@ -1895,7 +2161,37 @@ impl DagGraph {
     pub fn from_yaml_within(yaml: &str, room: Option<usize>) -> Result<Self> {
         // A UTF-8 byte-order mark (a Windows editor's) is not part of the first key.
         let yaml = yaml.strip_prefix('\u{FEFF}').unwrap_or(yaml);
+        crate::action::refuse_as_run(yaml)?;
         let spec: DagSpec = serde_yaml::from_str(yaml)?;
+        crate::action::refuse_reserved_name(&spec.name)?;
+        Self::authored_within(spec, room)
+    }
+
+    /// [`from_yaml`](Self::from_yaml) for a workflow compiled from an action
+    /// workflow, as its check builds one (no run, so `required` parameters
+    /// may be missing): the authoring kin of
+    /// [`from_compiled_yaml_with_params`](Self::from_compiled_yaml_with_params),
+    /// and like it the only way to a graph of a compiled run's name. It takes
+    /// a [`crate::action::CompiledRun`], which only the compiler makes: no
+    /// YAML a caller sends reaches it.
+    pub fn from_compiled_yaml(run: &crate::action::CompiledRun) -> Result<Self> {
+        let spec = Self::compiled_spec(run)?;
+        Ok(Self {
+            compiled_action: true,
+            ..Self::authored_within(spec, None)?
+        })
+    }
+
+    fn compiled_spec(run: &crate::action::CompiledRun) -> Result<DagSpec> {
+        let spec: DagSpec = serde_yaml::from_str(run.yaml())?;
+        // The compiler names every run it makes so; said, not assumed.
+        if !crate::action::is_reserved(&spec.name) {
+            bail!("workflow '{}' is not a run compiled from an action workflow", spec.name);
+        }
+        Ok(spec)
+    }
+
+    fn authored_within(spec: DagSpec, room: Option<usize>) -> Result<Self> {
         // Authoring path: no run is being triggered, so `required` is not
         // enforced, but a rule that is malformed or contradicts its own default
         // is still an error.
@@ -1930,7 +2226,46 @@ impl DagGraph {
         room: Option<usize>,
     ) -> Result<Self> {
         let yaml = yaml.strip_prefix('\u{FEFF}').unwrap_or(yaml);
-        let mut spec: DagSpec = serde_yaml::from_str(yaml)?;
+        crate::action::refuse_as_run(yaml)?;
+        let spec: DagSpec = serde_yaml::from_str(yaml)?;
+        crate::action::refuse_reserved_name(&spec.name)?;
+        Self::with_params_within(spec, overrides, room)
+    }
+
+    /// [`from_yaml_with_params`](Self::from_yaml_with_params) for a run
+    /// compiled from an action workflow (`crate::action`'s `compile_plan` and
+    /// `compile_apply`, written out as YAML): the one way to a graph named
+    /// [`crate::action::PLAN_DAG`] or [`crate::action::APPLY_DAG`], which
+    /// every other way refuses. It takes a [`crate::action::CompiledRun`],
+    /// which only the compiler makes: no YAML a caller sends reaches it.
+    pub fn from_compiled_yaml_with_params(
+        run: &crate::action::CompiledRun,
+        overrides: &BTreeMap<String, String>,
+    ) -> Result<Self> {
+        Self::from_compiled_yaml_with_params_within(run, overrides, None)
+    }
+
+    /// [`from_compiled_yaml_with_params`](Self::from_compiled_yaml_with_params)
+    /// within `room`, as [`from_yaml_within`](Self::from_yaml_within) is: what
+    /// a gateway that holds runs to the in-flight caps builds an intent's run
+    /// with.
+    pub fn from_compiled_yaml_with_params_within(
+        run: &crate::action::CompiledRun,
+        overrides: &BTreeMap<String, String>,
+        room: Option<usize>,
+    ) -> Result<Self> {
+        let spec = Self::compiled_spec(run)?;
+        Ok(Self {
+            compiled_action: true,
+            ..Self::with_params_within(spec, overrides, room)?
+        })
+    }
+
+    fn with_params_within(
+        mut spec: DagSpec,
+        overrides: &BTreeMap<String, String>,
+        room: Option<usize>,
+    ) -> Result<Self> {
         for (k, v) in overrides {
             spec.parameters.insert(k.clone(), v.clone());
         }
@@ -3189,6 +3524,7 @@ impl DagGraph {
             spec,
             parameters: BTreeMap::new(),
             team_caps: None,
+            compiled_action: false,
             graph,
             node_index,
         })
@@ -3201,8 +3537,25 @@ impl DagGraph {
         Ok(Self {
             parameters: self.parameters.clone(),
             team_caps: self.team_caps.clone(),
+            compiled_action: self.compiled_action,
             ..Self::from_spec(spec)?
         })
+    }
+
+    /// Whether this graph was built as a run compiled from an action
+    /// workflow ([`Self::from_compiled_yaml_with_params`]).
+    pub fn is_compiled_action(&self) -> bool {
+        self.compiled_action
+    }
+
+    /// Refuse a run of this graph under a name reserved for compiled action
+    /// runs ([`crate::action::refuse_reserved_name`]), unless it was built
+    /// as one. Asked where every run is made.
+    pub fn refuse_reserved_name(&self) -> Result<()> {
+        if self.compiled_action {
+            return Ok(());
+        }
+        crate::action::refuse_reserved_name(&self.spec.name)
     }
 
     /// This graph, to be made within `caps`, which the transaction that
@@ -5091,6 +5444,138 @@ tasks:
         assert!(bad("a: {}").contains("sets no rule"));
         // A default that breaks its own rule is caught at save time too.
         assert!(bad("a: { enum: [y, z] }").contains("must be one of"));
+        // Types, and the rules that go with them.
+        assert!(
+            bad("a: { type: int }").contains("must be a whole number"),
+            "the default x is no int"
+        );
+        assert!(bad("a: { type: float }").contains("unknown variant"));
+        assert!(bad("a: { min: 1 }").contains("only a `type: int` has"));
+        assert!(bad("a: { type: bool, enum: [x] }").contains("true or false already"));
+        assert!(bad("a: { type: int, pattern: \"[0-9]+\" }").contains("only a string has"));
+        assert!(bad("a: { type: int, enum: [x] }").contains("not a whole number"));
+        // An int's choice is written as a value given must be: `05` could
+        // never be chosen (`05` is not canonical, `5` not the choice).
+        for (choice, n) in [("05", "5"), ("+5", "5"), ("-0", "0")] {
+            let e = bad(&format!("a: {{ type: int, enum: [\"{choice}\"] }}"));
+            assert!(
+                e.contains(&format!("lists '{choice}', which is written {n}")),
+                "{e}"
+            );
+        }
+        let y = "name: w\nparameters: { a: \"5\" }\nparam_schema:\n  a: { type: int, enum: [\"5\", \"-3\", \"0\"] }\ntasks:\n  - { name: t, command: [\"echo\", \"{{ a }}\"] }\n";
+        DagGraph::from_yaml(y).unwrap();
+        let rule: ParamRule = serde_yaml::from_str("{ type: int, enum: [\"5\", \"-3\"] }").unwrap();
+        rule.check("5", true).unwrap();
+        rule.check("-3", true).unwrap();
+        assert!(rule.check("05", true).is_err());
+        assert_eq!(rule.json_schema()["enum"], serde_json::json!([5, -3]));
+    }
+
+    /// A pattern goes into JSON Schema only where ECMAScript reads it as
+    /// dagron does; otherwise it is left out, and kept as `x-dagron-pattern`.
+    #[test]
+    fn a_json_schema_pattern_is_one_ecmascript_reads() {
+        for p in [
+            "[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?",
+            "[a-z]+",
+            "\\d{3}-\\d{4}",
+            "(?:ab|cd)*?x",
+            "a.b\\.c\\/d",
+            "[^\\s,]{1,}",
+            "[\\]\\-a]",
+            "^v[0-9]+$",
+            "\\x41\\u0042\\t",
+            "",
+        ] {
+            assert!(ecmascript_pattern(p), "{p}");
+            let rule = ParamRule {
+                pattern: Some(p.to_string()),
+                ..ParamRule::default()
+            };
+            assert_eq!(rule.json_schema()["pattern"], format!("^(?:{p})$"), "{p}");
+        }
+        for p in [
+            "(?i)abc",
+            "(?x) a b c",
+            "(?i:a)b",
+            "(?P<name>a)",
+            "(?<name>a)",
+            "\\Aabc\\z",
+            "\\bword\\b",
+            "\\pL+",
+            "\\p{Greek}",
+            "[[:alpha:]]+",
+            "[a-z&&[^x]]",
+            "[a[bc]]",
+            "\\D+",
+            "\\W",
+            "a{,3}",
+            "\\x{41}",
+            "\\U00000041",
+            "\\a",
+            "\\#",
+            "a]",
+            "[]a]",
+        ] {
+            assert!(!ecmascript_pattern(p), "{p}");
+            let rule = ParamRule {
+                pattern: Some(p.to_string()),
+                ..ParamRule::default()
+            };
+            let s = rule.json_schema();
+            assert!(s.get("pattern").is_none(), "{p}: {s}");
+            assert_eq!(s["x-dagron-pattern"], p, "{p}");
+        }
+    }
+
+    #[test]
+    fn typed_parameters_are_read_as_their_type() {
+        let y = "name: w\n\
+            parameters: { n: \"3\", on: \"false\" }\n\
+            param_schema:\n\
+            \x20 n: { type: int, min: 1, max: 10 }\n\
+            \x20 on: { type: bool }\n\
+            tasks:\n  - { name: a, command: [\"echo\", \"{{ n }}\", \"{{ on }}\"] }\n";
+        DagGraph::from_yaml(y).unwrap();
+        let g = trigger(y, &[("n", "10"), ("on", "true")]).unwrap();
+        assert_eq!(g.spec.tasks[0].command, ["echo", "10", "true"]);
+        for (kv, want) in [
+            (("n", "11"), "parameter 'n' must be at most 10"),
+            (("n", "0"), "parameter 'n' must be at least 1"),
+            (("n", "3; rm -rf /"), "parameter 'n' must be a whole number"),
+            (("on", "yes"), "parameter 'on' must be true or false"),
+            // One text per number: what a task is given is canonical.
+            (("n", "+5"), "parameter 'n' must be written as 5"),
+            (("n", "05"), "parameter 'n' must be written as 5"),
+            (("n", "-0"), "parameter 'n' must be written as 0"),
+            (("n", " 5"), "parameter 'n' must be a whole number"),
+        ] {
+            assert_eq!(refusal(trigger(y, &[kv])), want);
+        }
+        assert_eq!(
+            trigger(y, &[("n", "5")]).unwrap().spec.tasks[0].command[1],
+            "5"
+        );
+        // As JSON Schema, for a client that builds a form or a tool from it.
+        let rule: ParamRule =
+            serde_yaml::from_str("{ type: int, min: 1, max: 10, enum: [\"2\", \"4\"] }").unwrap();
+        assert_eq!(
+            rule.json_schema(),
+            serde_json::json!({ "type": "integer", "enum": [2, 4], "minimum": 1, "maximum": 10 })
+        );
+        let rule: ParamRule =
+            serde_yaml::from_str("{ pattern: \"[a-z]+\", description: d }").unwrap();
+        assert_eq!(
+            rule.json_schema(),
+            serde_json::json!({ "type": "string", "pattern": "^(?:[a-z]+)$", "description": "d" })
+        );
+        // What it was before the field, it still is: a string, and no `type` key written.
+        let old: ParamRule = serde_yaml::from_str("{ required: true }").unwrap();
+        assert_eq!(
+            serde_json::to_value(&old).unwrap(),
+            serde_json::json!({ "required": true })
+        );
     }
 
     #[test]

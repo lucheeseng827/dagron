@@ -1,0 +1,106 @@
+name: action-plan
+parameters:
+  allow_local_storage: 'false'
+  intent_id: ''
+  node: ''
+param_schema:
+  allow_local_storage:
+    required: true
+    description: Evict pods with an emptyDir or a generic ephemeral volume
+    type: bool
+  intent_id:
+    required: true
+    pattern: '[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}'
+    description: The intent this run is for
+  node:
+    required: true
+    pattern: '[a-z0-9]([a-z0-9.-]{0,61}[a-z0-9])?'
+    description: The node to drain
+templates: []
+tags:
+- action
+- k8s.cordon-drain
+- kubernetes
+run_timeout_secs: 540
+tasks:
+- name: snapshot
+  depends_on: []
+  input: null
+  step: kube-action@1
+  with:
+    class: k8s.cordon-drain
+    inputs:
+      allow_local_storage: '{{ allow_local_storage }}'
+      node: '{{ node }}'
+    intent: '{{ intent_id }}'
+    op: snapshot
+    target: k8s:node/{{ node }}
+  max_attempts: 1
+  retry_delay_secs: 0
+  timeout_secs: 120
+  docker_image: null
+  env: []
+  resources: null
+  service_account: dagron-action-k8s-cordon-drain
+  priority: 0
+  isolation:
+    network: allow:dagron-action
+  artifact_api: true
+- name: preconditions
+  depends_on:
+  - snapshot
+  input: null
+  step: kube-action@1
+  with:
+    class: k8s.cordon-drain
+    inputs:
+      allow_local_storage: '{{ allow_local_storage }}'
+      node: '{{ node }}'
+    intent: '{{ intent_id }}'
+    op: check
+    preconditions:
+    - object_exists
+    - pdbs_allow_eviction
+    - not_last_ready_node
+    target: k8s:node/{{ node }}
+  max_attempts: 1
+  retry_delay_secs: 0
+  timeout_secs: 120
+  docker_image: null
+  env: []
+  resources: null
+  service_account: dagron-action-k8s-cordon-drain
+  priority: 0
+  isolation:
+    network: allow:dagron-action
+  artifact_api: true
+- name: plan
+  depends_on:
+  - preconditions
+  input: null
+  step: kube-action@1
+  with:
+    blast_radius:
+      data_loss: true
+      limits:
+        max_pods: 30
+      reversible: true
+      scope: node
+    class: k8s.cordon-drain
+    inputs:
+      allow_local_storage: '{{ allow_local_storage }}'
+      node: '{{ node }}'
+    intent: '{{ intent_id }}'
+    op: plan
+    target: k8s:node/{{ node }}
+  max_attempts: 1
+  retry_delay_secs: 0
+  timeout_secs: 120
+  docker_image: null
+  env: []
+  resources: null
+  service_account: dagron-action-k8s-cordon-drain
+  priority: 0
+  isolation:
+    network: allow:dagron-action
+  artifact_api: true

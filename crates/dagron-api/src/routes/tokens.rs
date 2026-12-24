@@ -551,6 +551,7 @@ mod agent_live_tests {
         );
         let claims = authenticate(&headers, &state)
             .await
+            .expect("the datastore answers")
             .expect("the token is good");
         assert_eq!(claims.sub, format!("agent:{agent}"));
         assert_eq!(claims.email, "");

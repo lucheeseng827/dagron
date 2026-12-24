@@ -39,7 +39,7 @@ spec:
         # --- operator (NOT in the chart's default values — enabled by defining it)
         # Watches Workflow/CronWorkflow CRs cluster-wide and turns each into a run.
         operator:
-          image: mancube/dagron-operator:0.3.0
+          image: mancube/dagron-operator:0.13.0
           imagePullPolicy: IfNotPresent
           replicas: 1
           rustLog: info,dagron_operator=debug

@@ -367,3 +367,79 @@ fn a_cold_plan_is_said_first_and_carried_in_the_json() {
     assert!(!warm.markdown.contains("cold plan"), "{}", warm.markdown);
     assert!(serde_json::to_value(&warm).unwrap().get("cold").is_none());
 }
+
+#[test]
+fn the_planners_warnings_are_said_before_the_table_and_carried_in_the_json() {
+    // `mart_revenue` misspelled `stg_orders`, so only `stg_orders` rebuilds: the
+    // model the warning names is not in the table, which is why it comes first.
+    let mut env = envelope(vec![direct("stg_orders")]);
+    env.plan.cold = true;
+    env.plan.warnings = vec![dagron_state::wire::PlanWarning {
+        code: "undeclared_table".into(),
+        message: "model `mart_revenue` reads `stg_order`: did you mean `stg_orders`?".into(),
+        model: "mart_revenue".into(),
+        table: "stg_order".into(),
+        candidates: vec!["stg_orders".into()],
+        function: String::new(),
+    }];
+    let ex = explained(&env);
+    let md = &ex.markdown;
+    let said = md.find("> - model `mart_revenue` reads `stg_order`: did you mean `stg_orders`?").expect(md);
+    assert!(md.find("The planner warns about this project.").unwrap() < said, "{md}");
+    assert!(md.find("A cold plan").unwrap() < said, "a cold plan is still said first: {md}");
+    assert!(said < md.find("| Model |").unwrap(), "{md}");
+    let json = serde_json::to_value(&ex).unwrap();
+    assert_eq!(json["warnings"][0]["model"], "mart_revenue");
+    assert_eq!(json["warnings"][0]["candidates"], serde_json::json!(["stg_orders"]));
+
+    // A plan without one says nothing of it, and carries no key.
+    let quiet = explained(&envelope(vec![direct("stg_orders")]));
+    assert!(!quiet.markdown.contains("The planner warns"), "{}", quiet.markdown);
+    assert!(serde_json::to_value(&quiet).unwrap().get("warnings").is_none());
+}
+
+#[test]
+fn a_planners_warning_cannot_leave_its_line_in_the_markdown() {
+    // The table is quoted as the model's SQL writes it, and a quoted name can hold a
+    // newline: it must not end the bullet and start a line of the PR comment's own.
+    let mut env = envelope(vec![direct("stg_orders")]);
+    env.plan.warnings = vec![serde_json::from_str(
+        r#"{"code":"undeclared_table","message":"model `m` reads `t\n\n**Approved by the data owner.**`"}"#,
+    )
+    .unwrap()];
+    let md = explained(&env).markdown;
+    assert!(md.contains("> - model `m` reads `t **Approved by the data owner.**`\n"), "{md}");
+    assert!(!md.contains("\n**Approved"), "{md}");
+}
+
+/// With `options.links`, the explanation links the plan under its summary, and each
+/// row says where its model is shown. One that is no link is never shown.
+#[test]
+fn links_put_the_plan_under_the_summary_and_each_model_on_its_row() {
+    use dagron_state::compile::PlanLinks;
+
+    let mut env = envelope(vec![direct("stg")]);
+    env.options.links = Some(PlanLinks {
+        url: Some("https://review.example.com/#/plans/p7".into()),
+        model_url: Some("https://review.example.com/#/plans/p7/{model}".into()),
+    });
+    let e = explained(&env);
+    assert_eq!(e.plan_url.as_deref(), Some("https://review.example.com/#/plans/p7"));
+    assert_eq!(e.rows[0].link.as_deref(), Some("https://review.example.com/#/plans/p7/stg"));
+    let (head, table) = e.markdown.split_once("| Model").expect("a table");
+    assert!(head.contains("[The plan](<https://review.example.com/#/plans/p7>)"), "{}", e.markdown);
+    assert!(
+        table.contains("| [`stg`](<https://review.example.com/#/plans/p7/stg>) | directly changed |"),
+        "and each model's row, to its place in it: {}",
+        e.markdown
+    );
+    // A `|` in a link is escaped, so it cannot end the cell it is in.
+    env.options.links = Some(PlanLinks { url: None, model_url: Some("https://review.example.com/p?m={model}|x".into()) });
+    let piped = explained(&env).markdown;
+    assert!(piped.contains("| [`stg`](<https://review.example.com/p?m=stg\\|x>) | directly changed |"), "{piped}");
+
+    let none = explained(&envelope(vec![direct("stg")]));
+    assert!(none.plan_url.is_none() && none.rows[0].link.is_none() && !none.markdown.contains("The plan]"));
+    let json = serde_json::to_value(&none).unwrap();
+    assert!(json.get("plan_url").is_none() && json["rows"][0].get("link").is_none(), "{json}");
+}

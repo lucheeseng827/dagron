@@ -8,6 +8,12 @@
 - **Talks to:** `dagron-api` (the auth + management API), never the engine directly
 - **Website:** dagron.dev · **Source / full docs:** github.com/lucheeseng827/dagron · Apache-2.0
 
+## Where it fits
+
+This image is the way in for an AI agent: an MCP client starts it, and it calls `dagron-api` on the agent's behalf.
+
+![Where each dagron image runs. Browsers and scripts use dagron-api. An AI agent drives it through dagron-mcp. dagron-ci turns a Git forge's events into runs through dagron-api and reports statuses back; dagron-gitops syncs workflow files from Git into Postgres. dagron-api and dagron-engine share that Postgres. The engine runs each task as a subprocess, container or pod, and dagron-runner takes tasks for other machines by dialling dagron-api. Inside tasks, dagron-ci-exec runs a CI job's steps and the dagron-step images do one job each: sql, spark, mcp, http, fetch, csv and tf.](https://mancube.net/assets/dockerhub/dagron-images.svg)
+
 ## Tools
 
 Forty-two tools over the same JWT-gated API the browser uses:
@@ -33,8 +39,8 @@ rises — so a client with a 60 s request timeout can still use it.
 | Tag | Notes |
 |---|---|
 | `latest` | newest release |
-| `0.12.0` | pinned version (= current `latest`) |
-| `0.12` | floating minor — newest `0.12.x` |
+| `0.13.0` | pinned version (= current `latest`) |
+| `0.13` | floating minor — newest `0.13.x` |
 
 Pin in production — pick the newest published tag rather than copying a version
 from this page, which ages.

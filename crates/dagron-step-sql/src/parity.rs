@@ -5,6 +5,10 @@
 //! each side runs and says what the answers mean. The binary's `parity` subcommand
 //! runs it (`dagron-step-sql parity`).
 //!
+//! The rules of the comparison (which types fall in which family, the canonical text
+//! of each, the cell and the digest) are the row-digest spec's, and live in the
+//! `dagron-digest` crate. What follows describes them as this check uses them.
+//!
 //! ## What is compared
 //!
 //! Two numbers per side, computed where the data is, so nothing but them crosses
@@ -28,6 +32,7 @@
 //! |---|---|
 //! | exact numeric (integers, decimals) | the value × 10^scale, as an integer: `1.50` at scale 2 is `150` |
 //! | float | the same, rounded to `PARITY_FLOAT_DIGITS` places (default 6) |
+//! | `numeric` with no declared scale | the same, rounded to those places, or to the other side's scale if that is larger |
 //! | boolean | `1` or `0` |
 //! | date | days since 1970-01-01 |
 //! | timestamp | microseconds since 1970-01-01 00:00:00 UTC |
@@ -44,7 +49,8 @@
 //!
 //! * The two sides must have the **same columns** (by name, ignoring case), each of
 //!   a family the other's can be compared with. A missing column is a difference,
-//!   not something to skip.
+//!   not something to skip. The one way past that is to name a column in
+//!   `PARITY_EXCLUDE`: it is then compared on neither side, and the verdict says so.
 //! * A type outside the families (JSON, arrays, structs, binary, time of day,
 //!   intervals) is **refused**, never cast to text and hoped for. A comparison it
 //!   cannot make honestly, it does not make.
@@ -54,28 +60,48 @@
 //! * Floats are compared at `PARITY_FLOAT_DIGITS` places, and stores round a tie
 //!   (exactly …5 at the last place) differently. A float copied through Parquet is
 //!   bit-for-bit the same, so a copy compares equal; a change below that place is
-//!   not seen.
+//!   not seen. On Postgres a float is rounded from its shortest decimal text, every
+//!   digit of it, so a `real` or a `double precision` with more than 6 or 15
+//!   significant digits is not cut short first. A session whose `extra_float_digits` is
+//!   under 1 can print fewer, and its query fails at the first float it does; the driver
+//!   asks for 2. A Postgres NaN or infinity is compared by its name.
 //! * An exact numeric is compared at the larger of the two scales, at most 18
-//!   places. A Postgres `numeric` with no declared scale has none to read, so it is
-//!   compared like a float.
+//!   places. A Postgres `numeric` with no declared scale has none to read, so it
+//!   counts as having `PARITY_FLOAT_DIGITS`.
 //! * A timestamp with no time zone is compared as if it were UTC on both sides. A
 //!   column that is zoned on one side and not on the other compares instants against
 //!   wall-clock readings, and differs unless the readings were UTC.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 
 use anyhow::{bail, Context, Result};
+use dagron_bisect::{sql::Relation, Answer, Ask};
 use serde_json::{Map, Value};
 
 use crate::Engine;
 
-/// The most decimal places a numeric is compared at. The canonical form is the
-/// value × 10^places in a 38-digit decimal, so every place taken here is a digit of
-/// integer part given up.
-pub const MAX_PLACES: u32 = 18;
-/// `PARITY_FLOAT_DIGITS` when unset.
-pub const DEFAULT_FLOAT_DIGITS: u32 = 6;
+// The comparison's rules (the families, the canonical text of each, the cell and
+// the digest) are the row-digest spec's, in `dagron-digest`. This module puts them
+// to a relation: which columns, which rows, and the queries that narrow a difference.
+pub use dagron_digest::{CompareAs, Family, DEFAULT_FLOAT_DIGITS, DIGEST, MAX_PLACES, SPEC_VERSION};
+use dagron_digest::{sql, Dialect};
+
+/// The spec's name for a store the parity check speaks. `None` is one it does not.
+fn dialect(engine: Engine) -> Option<Dialect> {
+    Some(match engine {
+        Engine::Postgres => Dialect::Postgres,
+        Engine::Redshift => Dialect::Redshift,
+        Engine::Snowflake => Dialect::Snowflake,
+        Engine::BigQuery => Dialect::BigQuery,
+        Engine::Databricks => Dialect::Databricks,
+        _ => return None,
+    })
+}
+
+/// The dialect of a side's store. [`Side::new`] refuses every store without one.
+fn spoken(engine: Engine) -> Dialect {
+    dialect(engine).expect("refused in Side::new")
+}
 
 /// The stores a parity check speaks: the five dialects Freshet renders for.
 fn supported(engine: Engine) -> Result<()> {
@@ -100,7 +126,12 @@ pub struct Side {
     /// nests (`db.schema` on Snowflake, `catalog.schema` on Databricks,
     /// `project.dataset` on BigQuery). `None` is the session's current schema.
     pub schema: Option<String>,
+    /// As it is written in this store's SQL: folded when it is plain, and kept as it is
+    /// between the store's quotes (`"User"`).
     pub table: String,
+    /// The table that the columns are read from, by the schema's name and its own, when
+    /// `relation` was given and is not that.
+    pub columns_of: Option<String>,
     /// The rows compared, as a SQL predicate in this side's dialect, such as
     /// `dt IN (DATE '2026-06-20')`. `None` compares the whole relation.
     pub predicate: Option<String>,
@@ -110,6 +141,7 @@ impl Side {
     pub fn new(engine: Engine, schema: Option<String>, table: String, relation: Option<String>, predicate: Option<String>) -> Result<Side> {
         supported(engine)?;
         for name in schema.iter().flat_map(|s| s.split('.')).chain(std::iter::once(table.as_str())) {
+            let name = exact(engine, name).unwrap_or(name);
             if name.is_empty() || name.chars().any(|c| matches!(c, '\'' | '"' | '`' | '\\') || c.is_control()) {
                 bail!(
                     "'{name}' cannot name a relation here: it is empty or holds a quote, a backslash \
@@ -123,15 +155,13 @@ impl Side {
                  INFORMATION_SCHEMA is read per dataset, so there is no current one to fall back on"
             );
         }
-        let relation = match relation.filter(|r| !r.trim().is_empty()) {
-            Some(r) => r,
-            None => {
-                let mut parts: Vec<String> = schema.iter().flat_map(|s| s.split('.')).map(|p| ident(engine, p)).collect();
-                parts.push(ident(engine, &table));
-                parts.join(".")
-            }
+        let names = schema.iter().flat_map(|s| s.split('.')).chain([table.as_str()]);
+        let named = names.map(|name| ident(engine, name)).collect::<Vec<_>>().join(".");
+        let (relation, columns_of) = match relation.filter(|r| !r.trim().is_empty()) {
+            Some(r) if r.trim() != named => (r, Some(named)),
+            _ => (named, None),
         };
-        Ok(Side { engine, relation, schema, table, predicate: predicate.filter(|p| !p.trim().is_empty()) })
+        Ok(Side { engine, relation, schema, table, columns_of, predicate: predicate.filter(|p| !p.trim().is_empty()) })
     }
 }
 
@@ -142,11 +172,17 @@ fn is_plain(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// An identifier as this store's SQL writes it: bare when plain, quoted otherwise.
-/// The same rule Freshet renders by, so a composed relation resolves the way the
-/// move's own statements do.
+/// What stands between the store's quotes, when `name` is written in them.
+fn exact(engine: Engine, name: &str) -> Option<&str> {
+    let quote = if matches!(engine, Engine::BigQuery | Engine::Databricks) { '`' } else { '"' };
+    name.strip_prefix(quote)?.strip_suffix(quote)
+}
+
+/// An identifier as this store's SQL writes it: bare when plain, quoted otherwise. A
+/// plain name that has to be quoted all the same, as a reserved word does, is given in
+/// the store's quotes by whoever knows that it is one, as Freshet does.
 fn ident(engine: Engine, name: &str) -> String {
-    if is_plain(name) {
+    if is_plain(name) || exact(engine, name).is_some() {
         return name.to_string();
     }
     match engine {
@@ -160,17 +196,21 @@ fn ident(engine: Engine, name: &str) -> String {
 /// bare, a Postgres column created as `"Mixed"` would be read as `mixed`, and one
 /// named `user` would be a syntax error.
 fn quoted(engine: Engine, name: &str) -> String {
-    match engine {
-        Engine::BigQuery | Engine::Databricks => format!("`{name}`"),
-        _ => format!("\"{name}\""),
-    }
+    sql::quoted(spoken(engine), name)
 }
 
 /// The name a store keeps in `information_schema` for an identifier written the way
 /// [`ident`] writes it. A plain name is folded, lower-case on Postgres and Redshift,
-/// upper-case on Snowflake. Databricks folds every name to lower case, and BigQuery
-/// keeps table names exactly as written.
+/// upper-case on Snowflake. Databricks folds every name to lower case, and so does
+/// Redshift, a quoted one too, unless a cluster has `enable_case_sensitive_identifier`
+/// on. BigQuery keeps table names exactly as written.
 fn stored(engine: Engine, name: &str) -> String {
+    if let Some(name) = exact(engine, name) {
+        return match engine {
+            Engine::Databricks | Engine::Redshift => name.to_ascii_lowercase(),
+            _ => name.to_string(),
+        };
+    }
     match engine {
         Engine::Postgres | Engine::Redshift if is_plain(name) => name.to_ascii_lowercase(),
         Engine::Snowflake if is_plain(name) => name.to_ascii_uppercase(),
@@ -246,34 +286,6 @@ pub fn discovery_sql(side: &Side) -> String {
     }
 }
 
-/// How a column's values are compared, which decides its canonical text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Family {
-    /// Integers and decimals. `None` is a scale the store does not declare.
-    Exact { scale: Option<u32> },
-    Float,
-    Boolean,
-    Date,
-    /// `zoned`: an instant (`timestamptz`, BigQuery `TIMESTAMP`) rather than a
-    /// wall-clock reading. BigQuery needs to know which to convert.
-    Timestamp { zoned: bool },
-    Text,
-}
-
-impl fmt::Display for Family {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Family::Exact { scale: Some(s) } => write!(f, "exact numeric (scale {s})"),
-            Family::Exact { scale: None } => f.write_str("exact numeric (no declared scale)"),
-            Family::Float => f.write_str("float"),
-            Family::Boolean => f.write_str("boolean"),
-            Family::Date => f.write_str("date"),
-            Family::Timestamp { .. } => f.write_str("timestamp"),
-            Family::Text => f.write_str("text"),
-        }
-    }
-}
-
 /// One column, as one side has it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Column {
@@ -283,37 +295,32 @@ pub struct Column {
     pub family: Family,
 }
 
-/// Put a store's type name in its family, or refuse it.
+/// Put a store's type name in its family, or refuse it. A store the parity check
+/// does not speak has no families.
 pub fn classify(engine: Engine, data_type: &str, scale: Option<u32>) -> Option<Family> {
-    let t = data_type.trim().to_ascii_lowercase();
-    // `NUMERIC(10, 2)` and `STRING(10)` carry their parameters in the name.
-    let base = t.split('(').next().unwrap_or("").trim();
-    let paren_scale = || {
-        t.split_once('(')
-            .and_then(|(_, rest)| rest.trim_end_matches(')').split(',').nth(1))
-            .and_then(|s| s.trim().parse::<u32>().ok())
-    };
-    Some(match (engine, base) {
-        (_, "smallint" | "integer" | "int" | "bigint" | "tinyint" | "int2" | "int4" | "int8" | "int64") => {
-            Family::Exact { scale: Some(0) }
-        }
-        (Engine::BigQuery, "numeric") => Family::Exact { scale: Some(paren_scale().unwrap_or(9)) },
-        (Engine::BigQuery, "bignumeric") => Family::Exact { scale: Some(paren_scale().unwrap_or(38)) },
-        (_, "numeric" | "decimal" | "number") => Family::Exact { scale: scale.or_else(paren_scale) },
-        (_, "real" | "double precision" | "double" | "float" | "float4" | "float8" | "float64") => Family::Float,
-        (_, "boolean" | "bool") => Family::Boolean,
-        (_, "date") => Family::Date,
-        (Engine::BigQuery, "timestamp") => Family::Timestamp { zoned: true },
-        (Engine::BigQuery, "datetime") => Family::Timestamp { zoned: false },
-        (_, "timestamp with time zone" | "timestamptz" | "timestamp_tz" | "timestamp_ltz") => {
-            Family::Timestamp { zoned: true }
-        }
-        (_, "timestamp without time zone" | "timestamp" | "timestamp_ntz") => Family::Timestamp { zoned: false },
-        (_, "text" | "character varying" | "varchar" | "character" | "char" | "string" | "bpchar" | "name" | "uuid" | "citext") => {
-            Family::Text
-        }
-        _ => return None,
-    })
+    dagron_digest::classify(dialect(engine)?, data_type, scale)
+}
+
+/// The schema that the rows [`discovery_sql`] returned are of.
+pub fn schema_of(rows: &[Map<String, Value>]) -> Option<String> {
+    let row = rows.first()?.iter();
+    row.filter(|(k, _)| k.eq_ignore_ascii_case("table_schema")).find_map(|(_, v)| v.as_str().map(str::to_string))
+}
+
+/// Take the columns that are not to be compared out of the rows [`discovery_sql`] returned, and
+/// say which they are, as the store spells them. Before their types are looked at: one that
+/// cannot be compared does not then refuse the rest of the relation.
+pub fn leave_out(rows: &mut Vec<Map<String, Value>>, names: &[String]) -> Vec<String> {
+    let mut left_out = Vec::new();
+    rows.retain(|row| {
+        let name = row.iter().find(|(k, _)| k.eq_ignore_ascii_case("column_name")).and_then(|(_, v)| v.as_str());
+        let Some(name) = name.filter(|name| names.iter().any(|n| n.eq_ignore_ascii_case(name))) else {
+            return true;
+        };
+        left_out.push(name.to_string());
+        false
+    });
+    left_out
 }
 
 /// Read the rows [`discovery_sql`] returned into columns.
@@ -385,31 +392,6 @@ pub fn columns(side: &Side, rows: &[Map<String, Value>]) -> Result<Vec<Column>> 
     Ok(out)
 }
 
-/// How a pair of columns, one per side, is compared.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CompareAs {
-    /// × 10^places, as an integer. `round` when the value may carry more places
-    /// than that (a float, or a numeric with no declared scale).
-    Scaled { places: u32, round: bool },
-    Boolean,
-    Date,
-    Timestamp,
-    Text,
-}
-
-impl fmt::Display for CompareAs {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            CompareAs::Scaled { places, round: false } => write!(f, "exact at {places} place(s)"),
-            CompareAs::Scaled { places, round: true } => write!(f, "rounded to {places} place(s)"),
-            CompareAs::Boolean => f.write_str("boolean"),
-            CompareAs::Date => f.write_str("days since 1970-01-01"),
-            CompareAs::Timestamp => f.write_str("microseconds since 1970-01-01 UTC"),
-            CompareAs::Text => f.write_str("text"),
-        }
-    }
-}
-
 /// One column of the comparison: its name on each side, and how it is compared.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pair {
@@ -427,7 +409,6 @@ pub fn align(source: &[Column], target: &[Column], float_digits: u32) -> Result<
         cols.iter().map(|c| (c.name.to_ascii_lowercase(), c.clone())).collect()
     };
     let (s, t) = (by_name(source), by_name(target));
-    let float_digits = float_digits.min(MAX_PLACES);
     let mut problems = Vec::new();
     let mut pairs = Vec::new();
     for (key, sc) in &s {
@@ -435,22 +416,9 @@ pub fn align(source: &[Column], target: &[Column], float_digits: u32) -> Result<
             problems.push(format!("`{}` is on the source only", sc.name));
             continue;
         };
-        let compare = match (sc.family, tc.family) {
-            (Family::Exact { scale: Some(a) }, Family::Exact { scale: Some(b) }) => {
-                let places = a.max(b);
-                CompareAs::Scaled { places: places.min(MAX_PLACES), round: places > MAX_PLACES }
-            }
-            (Family::Exact { .. } | Family::Float, Family::Exact { .. } | Family::Float) => {
-                CompareAs::Scaled { places: float_digits, round: true }
-            }
-            (Family::Boolean, Family::Boolean) => CompareAs::Boolean,
-            (Family::Date, Family::Date) => CompareAs::Date,
-            (Family::Timestamp { .. }, Family::Timestamp { .. }) => CompareAs::Timestamp,
-            (Family::Text, Family::Text) => CompareAs::Text,
-            (a, b) => {
-                problems.push(format!("`{}` is {a} on the source and {b} on the target", sc.name));
-                continue;
-            }
+        let Some(compare) = dagron_digest::compare_as(sc.family, tc.family, float_digits) else {
+            problems.push(format!("`{}` is {} on the source and {} on the target", sc.name, sc.family, tc.family));
+            continue;
         };
         pairs.push(Pair { source: sc.clone(), target: tc.clone(), compare });
     }
@@ -468,90 +436,30 @@ pub fn align(source: &[Column], target: &[Column], float_digits: u32) -> Result<
 
 /// The type a store's text is, for `CAST(… AS …)`.
 fn text_type(e: Engine) -> &'static str {
-    match e {
-        Engine::Postgres => "TEXT",
-        Engine::BigQuery | Engine::Databricks => "STRING",
-        _ => "VARCHAR",
-    }
+    sql::text_type(spoken(e))
 }
 
 /// A decimal wide enough to sum 60-bit integers over any partition.
 fn wide_decimal(e: Engine) -> &'static str {
-    match e {
-        Engine::Postgres => "NUMERIC(38,0)",
-        Engine::Snowflake => "NUMBER(38,0)",
-        Engine::BigQuery => "BIGNUMERIC",
-        _ => "DECIMAL(38,0)",
-    }
+    sql::wide_decimal(spoken(e))
 }
 
 /// `v`'s canonical text, by [`CompareAs`], in this store's SQL. NULL stays NULL;
 /// [`cell`] encodes it.
 fn canonical(e: Engine, v: &str, compare: CompareAs, family: Family) -> String {
-    let t = text_type(e);
-    match compare {
-        CompareAs::Scaled { places, round: _ } => {
-            // Cast to a decimal of exactly `places` places (which rounds a value
-            // carrying more), then shift the point away: an integer is the one
-            // numeric text every store prints alike. BigQuery's NUMERIC cannot hold
-            // 38 digits at a small scale, its BIGNUMERIC can.
-            let dec = |p: u32| match e {
-                Engine::BigQuery => format!("BIGNUMERIC(38, {p})"),
-                Engine::Snowflake => format!("NUMBER(38, {p})"),
-                _ => format!("DECIMAL(38, {p})"),
-            };
-            if places == 0 {
-                return format!("CAST(CAST({v} AS {}) AS {t})", dec(0));
-            }
-            let pow = format!("1{}", "0".repeat(places as usize));
-            format!("CAST(CAST(CAST({v} AS {}) * {pow} AS {}) AS {t})", dec(places), dec(0))
-        }
-        CompareAs::Boolean => format!("CASE WHEN {v} THEN '1' WHEN NOT {v} THEN '0' END"),
-        CompareAs::Date => match e {
-            Engine::Postgres => format!("CAST({v} - DATE '1970-01-01' AS {t})"),
-            Engine::Redshift | Engine::Snowflake => format!("CAST(DATEDIFF(day, DATE '1970-01-01', {v}) AS {t})"),
-            Engine::BigQuery => format!("CAST(UNIX_DATE({v}) AS {t})"),
-            _ => format!("CAST(unix_date({v}) AS {t})"),
-        },
-        CompareAs::Timestamp => match e {
-            Engine::Postgres => {
-                format!("CAST(CAST(EXTRACT(EPOCH FROM {v}) * 1000000 AS NUMERIC(38,0)) AS {t})")
-            }
-            Engine::Redshift => {
-                format!("CAST(DATEDIFF(microsecond, TIMESTAMP '1970-01-01 00:00:00', {v}) AS {t})")
-            }
-            Engine::Snowflake => format!("CAST(DATE_PART(epoch_microsecond, {v}) AS {t})"),
-            Engine::BigQuery => match family {
-                Family::Timestamp { zoned: false } => format!("CAST(UNIX_MICROS(TIMESTAMP({v})) AS {t})"),
-                _ => format!("CAST(UNIX_MICROS({v}) AS {t})"),
-            },
-            _ => format!("CAST(unix_micros(CAST({v} AS TIMESTAMP)) AS {t})"),
-        },
-        CompareAs::Text => match e {
-            // Postgres `char(n)` drops its padding on the way to text, and `uuid`
-            // and `name` need the cast to be text at all.
-            Engine::Postgres => format!("CAST({v} AS {t})"),
-            _ => v.to_string(),
-        },
-    }
+    sql::canonical(spoken(e), v, compare, family)
 }
 
 /// One cell: `length:text`, or `N` for NULL. Self-delimiting, so a row's text has
 /// exactly one reading, and NULL is not the empty string (`0:`).
 fn cell(e: Engine, expr: &str) -> String {
-    format!("COALESCE(CAST(LENGTH({expr}) AS {}) || ':' || {expr}, 'N')", text_type(e))
+    sql::cell(spoken(e), expr)
 }
 
 /// 60 bits of the row text's MD5, as an integer: the first 15 hex digits. Fits a
 /// signed 64-bit integer everywhere.
 fn row_hash(e: Engine, row: &str) -> String {
-    match e {
-        Engine::Postgres => format!("CAST(CAST('x' || SUBSTR(MD5({row}), 1, 15) AS BIT(60)) AS BIGINT)"),
-        Engine::Redshift => format!("STRTOL(SUBSTRING(MD5({row}), 1, 15), 16)"),
-        Engine::Snowflake => format!("TO_NUMBER(SUBSTR(MD5({row}), 1, 15), 'XXXXXXXXXXXXXXX')"),
-        Engine::BigQuery => format!("CAST(CONCAT('0x', SUBSTR(TO_HEX(MD5({row})), 1, 15)) AS INT64)"),
-        _ => format!("CAST(conv(substr(md5({row}), 1, 15), 16, 10) AS BIGINT)"),
-    }
+    sql::row_digest(spoken(e), row)
 }
 
 /// Which side of a [`Pair`] a query is for.
@@ -605,6 +513,81 @@ pub fn checksum_sql(side: &Side, pairs: &[Pair], which: Which) -> String {
         w = wide_decimal(e),
         rows = hashed(side, pairs, which, false),
     )
+}
+
+/// The one-row query for whether `side` has a row where each of `parts` holds: `p0`, `p1`,
+/// … in their order, `1` or `0` as text.
+pub fn has_rows_sql(side: &Side, parts: &[&str]) -> String {
+    let t = text_type(side.engine);
+    let asked: Vec<String> = parts
+        .iter()
+        .enumerate()
+        .map(|(i, part)| format!("CAST(COALESCE(MAX(CASE WHEN ({part}) THEN 1 ELSE 0 END), 0) AS {t}) AS p{i}"))
+        .collect();
+    let filter = side.predicate.as_ref().map(|p| format!("\nWHERE {p}")).unwrap_or_default();
+    format!("SELECT {}\nFROM {}{filter}", asked.join(",\n       "), from(side))
+}
+
+/// What the walk's queries call the relation they read.
+pub const ALIAS: &str = "freshet_rows";
+
+/// What they read `FROM`, with that alias.
+pub fn from(side: &Side) -> String {
+    format!("{} AS {ALIAS}", side.relation)
+}
+
+/// The query for what a store says its version is, as `version`. BigQuery has none.
+pub fn version_sql(engine: Engine) -> Option<&'static str> {
+    match engine {
+        Engine::Postgres => Some("SELECT current_setting('server_version') AS version"),
+        Engine::Redshift | Engine::Databricks => Some("SELECT version() AS version"),
+        Engine::Snowflake => Some("SELECT CURRENT_VERSION() AS version"),
+        _ => None,
+    }
+}
+
+/// `side` as the walk over its keys reads it: the same rows and the same digests as
+/// [`checksum_sql`], placed by `key`. The key's columns are named ignoring case, as the
+/// two sides' columns are paired.
+pub fn keyed(side: &Side, pairs: &[Pair], which: Which, key: &[String]) -> Result<Relation> {
+    let columns: Vec<dagron_bisect::sql::Column<'_>> = pairs
+        .iter()
+        .map(|p| {
+            let column = match which {
+                Which::Source => &p.source,
+                Which::Target => &p.target,
+            };
+            dagron_bisect::sql::Column { name: &column.name, family: column.family, compare: p.compare }
+        })
+        .collect();
+    let key: Vec<&str> = key.iter().map(String::as_str).collect();
+    Relation::over(spoken(side.engine), &from(side), ALIAS, side.predicate.as_deref(), &columns, &key)
+        .map_err(|e| anyhow::anyhow!("{}: {e}", side.relation))
+}
+
+/// What a side answered `ask`, from rows that came back as objects.
+pub fn answer(ask: &Ask, rows: &[Map<String, Value>]) -> Result<Answer> {
+    let cell = |row: &Map<String, Value>, name: &str| {
+        // Stores disagree on the case of a result's column names.
+        row.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).and_then(|(_, v)| match v {
+            Value::Null => None,
+            Value::String(s) => Some(s.clone()),
+            other => Some(other.to_string()),
+        })
+    };
+    let rows = rows.iter().map(|row| ask.columns().iter().map(|name| cell(row, name)).collect());
+    Ok(Answer::read(ask, rows)?)
+}
+
+/// A key the walk reports, as an object a person can look the row up by: its columns, as
+/// the source names them, and each value as the column shows it.
+pub fn key_object(key: &str, columns: &[&Pair]) -> Value {
+    let values = dagron_bisect::values(key).unwrap_or_default();
+    let object = columns.iter().zip(values).map(|(pair, value)| {
+        let shown = value.map(|v| Value::String(dagron_bisect::readable(pair.compare, &v)));
+        (pair.source.name.clone(), shown.unwrap_or(Value::Null))
+    });
+    Value::Object(object.collect())
 }
 
 /// The buckets a difference is narrowed into, by the row hash's residue. Each holds
@@ -783,6 +766,23 @@ mod tests {
         assert!(e.contains("Freshet plans for"), "{e}");
     }
 
+    /// What Freshet gives for a reserved word whose case the store keeps.
+    #[test]
+    fn a_name_in_the_store_s_quotes_is_that_name() {
+        let pg = side(Engine::Postgres, Some("analytics"), "\"User\"");
+        assert_eq!(pg.relation, "analytics.\"User\"");
+        assert!(discovery_sql(&pg).contains("table_schema = 'analytics' AND table_name = 'User'"), "{}", discovery_sql(&pg));
+        let sf = side(Engine::Snowflake, Some("ANALYTICS.marts"), "\"order\"");
+        assert_eq!(sf.relation, "ANALYTICS.marts.\"order\"");
+        assert!(discovery_sql(&sf).contains("table_name = 'order'"), "{}", discovery_sql(&sf));
+        let dbx = discovery_sql(&side(Engine::Databricks, None, "`Order`"));
+        assert!(dbx.contains("table_name = 'order'"), "Databricks folds a quoted name too: {dbx}");
+        // Another store's quotes are part of no name, nor are quotes within quotes.
+        for (engine, name) in [(Engine::BigQuery, "\"t\""), (Engine::Postgres, "`t`"), (Engine::Postgres, "\"a\"b\""), (Engine::Postgres, "\"\""), (Engine::Postgres, "\"")] {
+            assert!(Side::new(engine, Some("s".into()), name.into(), None, None).is_err(), "{engine:?} {name}");
+        }
+    }
+
     /// A plain name is looked up as the store folds it; anything else as written.
     #[test]
     fn discovery_looks_a_name_up_the_way_the_store_keeps_it() {
@@ -884,11 +884,34 @@ mod tests {
         )
         .unwrap();
         let sql = checksum_sql(&s, &pairs, Which::Source);
-        assert!(sql.contains(r#"COALESCE(CAST(LENGTH(CAST(CAST(CAST(freshet_rows."amount" AS DECIMAL(38, 2)) * 100 AS DECIMAL(38, 0)) AS TEXT)) AS TEXT) || ':' || "#), "{sql}");
+        assert!(sql.contains(r#"COALESCE(CAST(LENGTH(CONVERT_TO(CAST(CAST(CAST(freshet_rows."amount" AS DECIMAL(38, 2)) * 100 AS DECIMAL(38, 0)) AS TEXT), 'UTF8'), 'UTF8') AS TEXT) || ':' || "#), "{sql}");
         assert!(sql.contains(r#"CAST(freshet_rows."dt" - DATE '1970-01-01' AS TEXT)"#), "{sql}");
-        assert!(sql.contains("CAST('x' || SUBSTR(MD5("), "{sql}");
+        assert!(sql.contains("CAST('x' || SUBSTR(MD5(CONVERT_TO("), "in UTF-8, whatever the database is in: {sql}");
         assert!(sql.contains("FROM src.events AS freshet_rows\n  WHERE dt IN (DATE '2026-06-20')"), "{sql}");
         assert!(sql.contains("SUM(CAST(freshet_h AS NUMERIC(38,0)))"), "{sql}");
+    }
+
+    /// A Postgres float is rounded from its text. Cast to a decimal directly it lost
+    /// every digit past the fifteenth, or the sixth for a `real`, before the rounding.
+    #[test]
+    fn a_postgres_float_is_rounded_from_its_shortest_text() {
+        let cols = [col("exact", Family::Exact { scale: None }), col("ratio", Family::Float)];
+        let pairs = align(&cols, &cols, 6).unwrap();
+        let sql = checksum_sql(&side(Engine::Postgres, Some("src"), "events"), &pairs, Which::Source);
+        let f = r#"CAST(freshet_rows."ratio" AS DOUBLE PRECISION)"#;
+        assert!(sql.contains(&format!("CASE WHEN {f} IN ('NaN', 'Infinity', '-Infinity') THEN CAST({f} AS TEXT) ELSE ")), "{sql}");
+        assert!(
+            sql.contains(&format!(
+                "WHEN CAST(CAST(CAST({f} AS TEXT) AS NUMERIC) AS DOUBLE PRECISION) = {f} THEN CAST(CAST({f} AS TEXT) AS NUMERIC) ELSE \
+                 CAST(left(CAST({f} AS TEXT), 0) || 'a float is printed short: "
+            )),
+            "a float that is printed short is refused: {sql}"
+        );
+        // A numeric with no declared scale is rounded as before: it is exact as it is.
+        assert!(sql.contains(r#"CAST(CAST(CAST(freshet_rows."exact" AS DECIMAL(38, 6)) * 1000000 AS DECIMAL(38, 0)) AS TEXT)"#), "{sql}");
+        // No other store's float form has changed.
+        let redshift = checksum_sql(&side(Engine::Redshift, Some("s"), "events"), &pairs, Which::Source);
+        assert!(redshift.contains(r#"CAST(CAST(CAST(freshet_rows."ratio" AS DECIMAL(38, 6)) * 1000000 AS DECIMAL(38, 0)) AS VARCHAR)"#), "{redshift}");
     }
 
     #[test]
@@ -903,7 +926,7 @@ mod tests {
             (Engine::Redshift, Some("s"), ["STRTOL(SUBSTRING(MD5(", "DATEDIFF(microsecond, TIMESTAMP '1970-01-01 00:00:00'", "DATEDIFF(day, DATE '1970-01-01'"]),
             (Engine::Snowflake, Some("s"), ["TO_NUMBER(SUBSTR(MD5(", "DATE_PART(epoch_microsecond", "NUMBER(38,0)"]),
             (Engine::BigQuery, Some("ds"), ["CAST(CONCAT('0x', SUBSTR(TO_HEX(MD5(", "UNIX_MICROS(TIMESTAMP(", "UNIX_DATE("]),
-            (Engine::Databricks, Some("s"), ["conv(substr(md5(", "unix_micros(CAST(", "unix_date("]),
+            (Engine::Databricks, Some("s"), ["conv(substr(md5(", "* 3600000000 + CAST(minute(freshet_rows.`ts`) AS BIGINT) * 60000000", "unix_date("]),
         ];
         for (engine, schema, needles) in expect {
             let sql = checksum_sql(&side(engine, schema, "events"), &pairs, Which::Target);

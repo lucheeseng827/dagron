@@ -56,27 +56,42 @@ pub struct CancelResponse {
 /// `run.completed` event (status `cancelled`) is written when the run ends,
 /// and the engine's next tick runs the rest of its end (commit status,
 /// webhooks, run sink).
+///
+/// A run compiled from an action workflow (`action-plan`, `action-apply`)
+/// is cancelled here only by those who may withdraw its intent: its
+/// proposer or an admin (never a viewer or an agent), from this origin or
+/// with a token; a compiled run with no intent, by an admin alone. Anyone
+/// else is `403`, the body starting `action_run:`: a cancel ends the
+/// intent's plan, and it is not another's to end. It does not withdraw the
+/// intent, which holds its target until it is settled or withdrawn.
 pub async fn cancel_run(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<CancelResponse>, StatusCode> {
+    headers: axum::http::HeaderMap,
+) -> Result<Json<CancelResponse>, (StatusCode, String)> {
     // 404 if the run doesn't exist.
-    let exists: Option<String> =
-        sqlx::query_scalar("SELECT id FROM workflow_runs WHERE id = $1")
-            .bind(&id)
-            .fetch_optional(&state.write_pool)
-            .await
-            .map_err(internal)?;
+    let exists: Option<String> = sqlx::query_scalar("SELECT id FROM workflow_runs WHERE id = $1")
+        .bind(&id)
+        .fetch_optional(&state.write_pool)
+        .await
+        .map_err(internal_msg)?;
     if exists.is_none() {
-        return Err(StatusCode::NOT_FOUND);
+        return Err((StatusCode::NOT_FOUND, format!("run '{id}' not found")));
     }
+    #[cfg(feature = "postgres")]
+    crate::routes::actions::refuse_action_run_cancel(&state, &auth.0, &headers, &id).await?;
+    #[cfg(not(feature = "postgres"))]
+    let _ = (&auth, &headers);
 
     let did = dagron_core::db::cancel_run(&state.write_pool, &id)
         .await
         .map_err(|e| {
             tracing::error!(error = ?e, run_id = %id, "cancel failed");
-            StatusCode::INTERNAL_SERVER_ERROR
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal server error".to_string(),
+            )
         })?
         .unwrap_or_default();
     Ok(Json(CancelResponse {
@@ -94,26 +109,45 @@ pub struct RetryResponse {
     pub retried: bool,
 }
 
+/// `; held by run <id>` for a refusal at `max_active_runs`, where
+/// [`crate::auth::may_name_holders`] says the holders may be named; nothing
+/// otherwise. The one place this API's refusals name them.
+fn holders_named(m: &dagron_core::models::MaxActiveRunsReached, who: Option<&AuthUser>) -> String {
+    if crate::auth::may_name_holders(who, &m.name) {
+        m.held_by()
+    } else {
+        String::new()
+    }
+}
+
 /// The answer for a rerun, a retry or a clear that the datastore refused.
 ///
 /// A run that had ended asks its concurrency key before it runs again, as a
 /// new run does, and a full key is a `429` that says so, with nothing
-/// written. A run rerun whole while a task of it still owes the teardown of a
+/// written; so is the installation's cap on runs at once, where a build
+/// holds one (a new run waits for it, and a run set running again does not).
+/// A run rerun whole while a task of it still owes the teardown of a
 /// remote job is a `409`, with nothing written: it can be rerun once the
 /// engine has torn the job down. Anything else is logged and is the `500` it
-/// always was.
-fn run_again_refusal(e: anyhow::Error) -> (StatusCode, String) {
+/// always was. `who` asked for it ([`holders_named`]).
+fn run_again_refusal(e: anyhow::Error, who: &AuthUser) -> (StatusCode, String) {
     if let Some(t) = e.downcast_ref::<dagron_core::models::TeardownOwed>() {
         return (StatusCode::CONFLICT, t.to_string());
+    }
+    if let Some(full) = e.downcast_ref::<dagron_core::models::InstallationFull>() {
+        return (StatusCode::TOO_MANY_REQUESTS, format!("{full}: the run was not set running again"));
     }
     if let Some(m) = e.downcast_ref::<dagron_core::models::MaxActiveRunsReached>() {
         let scope = m.key.as_deref().map(|k| format!(" and concurrency_key '{k}'")).unwrap_or_default();
         return (
             StatusCode::TOO_MANY_REQUESTS,
             format!(
-                "max_active_runs reached for workflow '{}'{scope} ({} active, cap {}): \
+                "max_active_runs reached for workflow '{}'{scope} ({} active, cap {}){}: \
                  the run was not set running again",
-                m.name, m.active, m.max
+                m.name,
+                m.active,
+                m.max,
+                holders_named(m, Some(who))
             ),
         );
     }
@@ -129,6 +163,201 @@ fn run_again_refusal(e: anyhow::Error) -> (StatusCode, String) {
 // handle. Each now keeps the attempts it replaces, asks the concurrency key
 // when it sets an ended run running again, and writes an outbox event.
 
+/// Refuse a person's rerun, retry or clear of a run compiled from an action
+/// workflow (`action-plan`, `action-apply`): `409 action_run`. Such a run is
+/// moved by its intent alone: run again here it would read the target and
+/// dry-run (or apply) under the action's ServiceAccount outside the action's
+/// admission (a withdrawn intent, proposing off, a caller who may not
+/// propose). The engine's own recovery calls `dagron_core::db` directly and
+/// is not asked; A4.3's recovery owns running one again.
+pub(crate) async fn refuse_action_run_again(
+    state: &AppState,
+    run_id: &str,
+) -> Result<(), (StatusCode, String)> {
+    // A SQLite build makes no action run (actions are Postgres's): every
+    // run is let through.
+    #[cfg(not(feature = "postgres"))]
+    let compiled = {
+        let _ = state;
+        false
+    };
+    #[cfg(feature = "postgres")]
+    let compiled = crate::routes::artifacts::is_compiled_action_run(state, run_id).await?;
+    if compiled {
+        return Err((
+            StatusCode::CONFLICT,
+            dagron_core::action::action_run_refusal(run_id),
+        ));
+    }
+    Ok(())
+}
+
+/// Who may answer a person's approve or reject of a gate of a run compiled
+/// from an action workflow (`action-plan`, `action-apply`), whichever way
+/// it comes (this route, the ops routes, a task-artifact approve: all come
+/// through `resolve_approval`). An action's gate is its apply run's, and is
+/// answered through its intent: by a person (never a viewer or an agent),
+/// from this origin or with a token, who is neither the intent's proposer
+/// nor who executed it, and is among the approvers its decision named,
+/// while the intent is `awaiting_approval`. Else `403` (who) or `409` (no
+/// such gate, or not now), the body starting `action_run:`. `Ok(Some(id))`
+/// names the intent whose gate this is, which the answer moves in its own
+/// transaction; `Ok(None)` for any other run, let through as before.
+pub(crate) async fn action_run_gate(
+    state: &AppState,
+    claims: &crate::auth::SessionClaims,
+    headers: &axum::http::HeaderMap,
+    run_id: &str,
+    task_id: &str,
+) -> Result<Option<String>, (StatusCode, String)> {
+    // A SQLite build makes no action run (actions are Postgres's).
+    #[cfg(not(feature = "postgres"))]
+    {
+        let _ = (state, claims, headers, run_id, task_id);
+        Ok(None)
+    }
+    #[cfg(feature = "postgres")]
+    {
+        if !crate::routes::artifacts::is_compiled_action_run(state, run_id).await? {
+            return Ok(None);
+        }
+        // The task first, as for any run: one the run has not is the
+        // route's 404. Only a reader of its intent gets here: anyone else is
+        // answered 404 for the run itself, before this route
+        // (`readscope::scope_run_reads`, `auth::ACTION_READS_SCOPED`), so
+        // a 404 before the 403s tells a task id to no one who could not
+        // read it.
+        let known: Option<i64> = sqlx::query_scalar(
+            "SELECT CAST(1 AS BIGINT) FROM task_runs WHERE id = $1 AND run_id = $2",
+        )
+        .bind(task_id)
+        .bind(run_id)
+        .fetch_optional(&state.write_pool)
+        .await
+        .map_err(internal_msg)?;
+        if known.is_none() {
+            return Err((
+                StatusCode::NOT_FOUND,
+                format!("task '{task_id}' not found in run '{run_id}'"),
+            ));
+        }
+        let prefix = dagron_core::action::ACTION_RUN_PREFIX;
+        // A viewer or an agent answers no action's gate, whatever the run
+        // is: told so first, before anything of the run is said.
+        if crate::auth::is_viewer(claims) || crate::auth::is_agent(claims) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!(
+                    "{prefix} run '{run_id}' is a run compiled from an action workflow: a viewer \
+                     or an agent answers no action's gate"
+                ),
+            ));
+        }
+        let found = dagron_core::db::action_intent_of_apply_run(&state.write_pool, run_id)
+            .await
+            .map_err(internal_any)?;
+        // A plan run (which has no gate), or a compiled run of no intent.
+        let Some((intent, executed_by)) = found else {
+            return Err((
+                StatusCode::CONFLICT,
+                dagron_core::action::action_gate_refusal(run_id),
+            ));
+        };
+        let forbidden = |why: &str| {
+            Err((
+                StatusCode::FORBIDDEN,
+                format!(
+                    "{prefix} run '{run_id}' is intent {}'s apply run: {why}",
+                    intent.id
+                ),
+            ))
+        };
+        if !crate::routes::actions::same_site_or_bearer(headers) {
+            return forbidden(
+                "its gate is answered from this origin, or with a token (Authorization: Bearer)",
+            );
+        }
+        if let Err(why) = not_their_gate(claims, &intent, executed_by.as_deref()) {
+            return forbidden(why);
+        }
+        let decision = dagron_core::db::action_decision(&state.write_pool, &intent.id)
+            .await
+            .map_err(internal_any)?;
+        let approvers: Option<Vec<String>> = decision
+            .as_ref()
+            .and_then(|d| serde_json::from_str(&d.approvers).ok());
+        let Some(approvers) = approvers else {
+            tracing::error!(intent = %intent.id, "an apply run's intent has no decision that reads");
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal server error".to_string(),
+            ));
+        };
+        if let Err(why) = not_named(claims, &approvers) {
+            return forbidden(why);
+        }
+        if intent.state != dagron_core::action_intent::IntentState::AwaitingApproval.as_str() {
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "{prefix} run '{run_id}' is intent {}'s apply run, which is {}: its gate is \
+                     answered while it is awaiting_approval",
+                    intent.id, intent.state
+                ),
+            ));
+        }
+        Ok(Some(intent.id))
+    }
+}
+
+/// Why `claims` does not answer the gate of the intent `intent`'s apply
+/// run for who they are, where they do not: its proposer, or who executed
+/// it (`executed_by`, a subject). By subject or by email: approvers are
+/// named by email (or group), so the same person under another subject (a
+/// token beside a session) is the same person. `proposed_by` is the
+/// proposer's email, or their subject where their session had none. The
+/// approvals list asks the same ([`crate::routes::ops`]).
+#[cfg(feature = "postgres")]
+pub(crate) fn not_their_gate(
+    claims: &crate::auth::SessionClaims,
+    intent: &dagron_core::action_intent::IntentRow,
+    executed_by: Option<&str>,
+) -> Result<(), &'static str> {
+    let mine = |email: Option<&str>| {
+        let me = claims.email.trim();
+        !me.is_empty() && email.is_some_and(|e| e.trim().eq_ignore_ascii_case(me))
+    };
+    if intent.principal == claims.sub || mine(Some(&intent.proposed_by)) {
+        return Err("its proposer does not answer its gate (withdraw it instead)");
+    }
+    if executed_by == Some(claims.sub.as_str()) || mine(intent.executed_by_email.as_deref()) {
+        return Err("who executed it does not answer its gate");
+    }
+    Ok(())
+}
+
+/// Why `claims` is not among the `approvers` an action's decision names,
+/// where they are not. A decision that names no approvers is answered by no
+/// one (an empty list is "anyone" to `approver_permits`, which a gate of an
+/// action must never be): it can only time out. Who they are is not said: a
+/// refusal does not list who could answer instead.
+#[cfg(feature = "postgres")]
+pub(crate) fn not_named(
+    claims: &crate::auth::SessionClaims,
+    approvers: &[String],
+) -> Result<(), &'static str> {
+    if approvers.is_empty() {
+        return Err(
+            "its decision names no approvers, so no one answers its gate; it ends when its time \
+             passes",
+        );
+    }
+    if !dagron_core::dag::approver_permits(approvers, &claims.email, &claims.sub, &claims.groups) {
+        return Err("you are not among the approvers its decision named");
+    }
+    Ok(())
+}
+
 /// `POST /api/runs/:id/tasks/:tid/retry` — resurrect a failed/cancelled task,
 /// and set its run running again if it had ended. 409 if the task isn't in a
 /// retryable state; 404 if it doesn't belong to the run; 429 if the run had
@@ -140,6 +369,7 @@ pub async fn retry_task(
     State(state): State<AppState>,
     Path((id, tid)): Path<(String, String)>,
 ) -> Result<Json<RetryResponse>, (StatusCode, String)> {
+    refuse_action_run_again(&state, &id).await?;
     // Scope-check: the task must belong to this run.
     let status: Option<String> = sqlx::query_scalar(
         "SELECT status FROM task_runs WHERE id = $1 AND run_id = $2",
@@ -166,7 +396,7 @@ pub async fn retry_task(
     let who = caller_identity(&auth.0);
     let retried = dagron_core::db::retry_task_from_ui_by(&state.write_pool, &tid, Some(&who))
         .await
-        .map_err(run_again_refusal)?;
+        .map_err(|e| run_again_refusal(e, &auth))?;
     if !retried {
         return Err(not_retryable());
     }
@@ -194,17 +424,18 @@ pub async fn clear_task(
     State(state): State<AppState>,
     Path((id, tid)): Path<(String, String)>,
 ) -> Result<Json<ClearResponse>, (StatusCode, String)> {
+    refuse_action_run_again(&state, &id).await?;
     let who = caller_identity(&auth.0);
     let cleared =
         dagron_core::db::clear_task_with_downstream_by(&state.write_pool, &id, &tid, Some(&who))
             .await
-            .map_err(run_again_refusal)?;
+            .map_err(|e| run_again_refusal(e, &auth))?;
     let Some(cleared) = cleared else {
         // The engine guards both under one answer: a task that is not in the
         // run, and one that is not completed. Tell them apart for the caller.
         let known = dagron_core::db::task_exists(&state.write_pool, &id, &tid)
             .await
-            .map_err(run_again_refusal)?;
+            .map_err(|e| run_again_refusal(e, &auth))?;
         return Err(if known {
             (
                 StatusCode::CONFLICT,
@@ -248,9 +479,10 @@ pub async fn approve_task(
     auth: AuthUser,
     State(state): State<AppState>,
     Path((id, tid)): Path<(String, String)>,
+    headers: axum::http::HeaderMap,
     body: Option<Json<DecisionBody>>,
 ) -> Result<Json<ApprovalResponse>, (StatusCode, String)> {
-    resolve_approval(&state, &id, &tid, true, &auth, body.map(|b| b.0)).await
+    resolve_approval(&state, &id, &tid, true, &auth, &headers, body.map(|b| b.0)).await
 }
 
 /// `POST /api/runs/:id/tasks/:tid/reject` — reject a gate: the task fails and its
@@ -259,9 +491,10 @@ pub async fn reject_task(
     auth: AuthUser,
     State(state): State<AppState>,
     Path((id, tid)): Path<(String, String)>,
+    headers: axum::http::HeaderMap,
     body: Option<Json<DecisionBody>>,
 ) -> Result<Json<ApprovalResponse>, (StatusCode, String)> {
-    resolve_approval(&state, &id, &tid, false, &auth, body.map(|b| b.0)).await
+    resolve_approval(&state, &id, &tid, false, &auth, &headers, body.map(|b| b.0)).await
 }
 
 /// The slice of a stored TaskSpec that decides who may resolve its gate.
@@ -392,8 +625,11 @@ async fn resolve_approval(
     tid: &str,
     approve: bool,
     auth: &AuthUser,
+    headers: &axum::http::HeaderMap,
     body: Option<DecisionBody>,
 ) -> Result<Json<ApprovalResponse>, (StatusCode, String)> {
+    // An action's gate: held to its intent's decision, and moved with it.
+    let action_intent = action_run_gate(state, &auth.0, headers, id, tid).await?;
     let digests = body.as_ref().map(|b| b.digests.clone()).unwrap_or_default();
     let comment = body
         .and_then(|b| b.comment)
@@ -480,6 +716,54 @@ async fn resolve_approval(
     let (status, output) =
         if approve { ("succeeded", "approved") } else { ("failed", "rejected") };
     let mut tx = state.write_pool.begin().await.map_err(internal_msg)?;
+    // An action's gate moves its intent in this same transaction, which an
+    // intent no longer at its gate (withdrawn since, say) rolls back whole,
+    // and it does so first. Lock order, everywhere an intent is locked: the
+    // intent, then its workflow (an execute's `FOR SHARE`; this path takes
+    // none), then task rows. The other way round, an approve that held the
+    // gate and its dependents' rows while it waited for the intent could
+    // deadlock with a withdraw's cancel of the same run (which takes those
+    // rows once the withdraw has committed); in this order, an intent withdrawn first is
+    // refused here before a task row is touched, and one answered first is
+    // no longer withdrawable. A withdraw at once with this answer: one
+    // waits for the other, and the loser is a coded `409`
+    // (`an_approve_and_a_withdraw_at_once_end_one_way`).
+    #[cfg(not(feature = "postgres"))]
+    let _ = &action_intent;
+    #[cfg(feature = "postgres")]
+    if let Some(intent) = &action_intent {
+        let moved = dagron_core::db::answer_action_gate(
+            &mut tx,
+            intent,
+            approve,
+            &decided_by,
+            comment.as_deref(),
+        )
+        .await;
+        if let Err(e) = moved {
+            // Its target quarantined since its execute: the approval is
+            // refused, the gate left waiting (to be rejected, or to time out).
+            if let Some(dagron_core::action_intent::IntentRefused(r)) =
+                e.downcast_ref::<dagron_core::action_intent::IntentRefused>()
+            {
+                return Err((StatusCode::CONFLICT, format!("{}: {}", r.code, r.message)));
+            }
+            if let Some(not_open) = e.downcast_ref::<dagron_core::action_intent::GateNotOpen>() {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!(
+                        "{} run '{id}' is intent {intent}'s apply run: {not_open}",
+                        dagron_core::action::ACTION_RUN_PREFIX
+                    ),
+                ));
+            }
+            return Err(internal_any(e));
+        }
+    }
+    // From here to the one `tx.commit()` below, every way out without the
+    // gate's update (its 0 rows, a failed statement's `?`, the approved
+    // digests' publish failing) rolls back or drops `tx`, which rolls back:
+    // the intent's move above never commits without the gate's answer.
     let rows = sqlx::query(
         "UPDATE task_runs SET status = $1, finished_at = $2, output = $3,
                 decided_by = $4, decision_comment = $5, log = $6
@@ -500,6 +784,10 @@ async fn resolve_approval(
 
     if rows == 0 {
         tx.rollback().await.map_err(internal_msg)?;
+        // The rollback above undoes an action intent's move too
+        // (`answer_action_gate`, earlier in this transaction): a gate that
+        // timed out or was failed since `action_run_gate` read the intent
+        // leaves it at its gate, for its read to settle.
         // Disambiguate: unknown task → 404, existing-but-not-awaiting → 409.
         // `CAST(1 AS BIGINT)` — a bare literal is INT4 and will not decode into i64, so
         // this disambiguation would 500 exactly when the task DOES exist.
@@ -604,6 +892,9 @@ pub async fn rerun_run(
     Path(id): Path<String>,
     body: Option<Json<RerunBody>>,
 ) -> Result<Json<RerunResponse>, (StatusCode, String)> {
+    // First, as a retry's and a clear's: a compiled action run is not run
+    // again here, whatever the body asks (`409 action_run`).
+    refuse_action_run_again(&state, &id).await?;
     let body = body.map(|Json(b)| b).unwrap_or_default();
     let whole = match body.from.as_deref() {
         None | Some("failed") => false,
@@ -692,6 +983,24 @@ pub async fn rerun_run(
             // Merge into the stored TaskSpec's `input` field; skip rows whose
             // persisted spec this service can't parse rather than failing the rerun.
             if let Ok(mut spec) = serde_json::from_str::<serde_json::Value>(&input) {
+                // A task that names an action class's account takes no
+                // `input:` (its string keys would reach the pod's
+                // environment): the rerun is refused whole, with nothing
+                // written, rather than run with the params left off some.
+                let account = spec
+                    .get("service_account")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|sa| sa.starts_with(dagron_core::steps::ACTION_ACCOUNT_PREFIX));
+                if let Some(sa) = account {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "run '{id}' has a task that runs as '{sa}', an action class's \
+                             account, which takes no `input:`: rerun it without `params`"
+                        ),
+                    ));
+                }
                 if let Some(obj) = spec.as_object_mut() {
                     let slot = obj.entry("input").or_insert(serde_json::Value::Null);
                     deep_merge(slot, params.clone());
@@ -718,7 +1027,7 @@ pub async fn rerun_run(
         )
         .await
     }
-    .map_err(run_again_refusal)?;
+    .map_err(|e| run_again_refusal(e, &auth))?;
     let Some(reset) = reset else {
         // Lost to another rerun between the read above and the gate.
         return Err(not_rerunnable());
@@ -968,7 +1277,7 @@ fn default_max_attempts() -> u32 {
     1
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct DagSpecInput {
     pub(crate) name: String,
     /// Run-level wall-clock budget in seconds (engine `run_timeout_secs`);
@@ -1028,8 +1337,63 @@ pub(crate) struct DagSpecInput {
 /// the engine's parser respectively), so the graph seen here is the one a human
 /// wrote and the one the visual editor draws.
 pub(crate) fn parse_and_validate(yaml: &str) -> Result<DagSpecInput, (StatusCode, String)> {
+    let allowed = dagron_core::action::allowed_service_accounts_from_env();
+    parse_and_validate_with(yaml, allowed.as_deref())
+}
+
+/// [`parse_and_validate`] with the operator's ServiceAccount allowlist given
+/// (`DAGRON_TASK_ALLOWED_SERVICE_ACCOUNTS`, `None` where it is not set),
+/// rather than read from this process's environment.
+pub(crate) fn parse_and_validate_with(
+    yaml: &str,
+    allowed_service_accounts: Option<&[String]>,
+) -> Result<DagSpecInput, (StatusCode, String)> {
+    // An action workflow (`action:`) has no tasks of its own: its block is
+    // checked here, by the class's rules, and the plan and apply workflows it
+    // compiles to are built, so a bad one is a 400 on save. Making a run of
+    // it as written is refused where every run is built.
+    //
+    // What follows for a workflow of tasks (`run_timeout_secs`,
+    // `runner_class`, `result_from`, templates, the graph, steps) has nothing
+    // to read in one: those keys are refused at its top. Its name, tags and
+    // team are checked by `check_yaml`, as `DagGraph` checks a workflow's.
+    match dagron_core::action::check_yaml(yaml, allowed_service_accounts) {
+        Ok(Some(action)) => {
+            // Its apply run's gate binds the plan (`binds`), and only the
+            // Postgres build checks an approval bound to artifacts: on one
+            // node the gate could never be approved.
+            if !cfg!(feature = "postgres") {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "workflow '{}' is an action workflow, whose apply run waits on an \
+                         approval bound to its plan (`binds`); only dagron-api's Postgres build \
+                         checks one, and a one-node (SQLite) install cannot run an action",
+                        action.name
+                    ),
+                ));
+            }
+            dagron_core::action::refuse_reserved_name(&action.name)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            return Ok(DagSpecInput {
+                name: action.name,
+                ..DagSpecInput::default()
+            });
+        }
+        Ok(None) => {}
+        Err(e) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("invalid action workflow: {e:#}"),
+            ))
+        }
+    }
     let spec: DagSpecInput = serde_yaml::from_str(yaml)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid YAML: {e}")))?;
+    // The compiled action runs' names: a run of a workflow so named would
+    // hold their keys, the drain lock among them.
+    dagron_core::action::refuse_reserved_name(&spec.name)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     if spec.run_timeout_secs == Some(0) {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1459,7 +1823,7 @@ pub(crate) fn validate_graph(
 
 #[cfg(test)]
 mod validate_graph_tests {
-    use super::parse_and_validate;
+    use super::{parse_and_validate, parse_and_validate_with};
 
     /// `parse_and_validate` runs on the authored, unexpanded YAML — it must not
     /// reject a `depends_on` that only resolves after `workflow_ref` inlining
@@ -1591,6 +1955,98 @@ tasks:
         // …and the same call without `use:` is still refused.
         let err = parse_and_validate(&spec.replace("use: [iac-library]\n", "")).unwrap_err();
         assert!(err.1.contains("unknown template 'tf_stage'"), "got: {}", err.1);
+    }
+
+    /// An action workflow (`action:`) saves by its class's rules, and is
+    /// refused with them on save, not at its first intent.
+    #[test]
+    fn an_action_workflow_is_checked_on_save_by_its_class() {
+        // The allowlist is given, not read from this process's environment,
+        // which another test may set.
+        let save = |y: &str| parse_and_validate_with(y, None);
+        let yaml = include_str!("../../../../examples/actions/k8s_scale.yaml");
+        if cfg!(feature = "postgres") {
+            let spec = save(yaml).expect("the example saves");
+            assert_eq!(spec.name, "k8s-scale");
+            assert!(spec.tasks.is_empty(), "its tasks are compiled, not written");
+        } else {
+            let err = save(yaml).unwrap_err();
+            assert_eq!(err.0, axum::http::StatusCode::BAD_REQUEST);
+            assert!(
+                err.1
+                    .contains("a one-node (SQLite) install cannot run an action"),
+                "{}",
+                err.1
+            );
+        }
+        let listed = vec!["dagron-action-k8s-scale".to_string()];
+        assert_eq!(
+            parse_and_validate_with(yaml, Some(&listed)).is_ok(),
+            cfg!(feature = "postgres")
+        );
+        let err = parse_and_validate_with(yaml, Some(&["other".to_string()])).unwrap_err();
+        assert!(
+            err.1
+                .contains("not in DAGRON_TASK_ALLOWED_SERVICE_ACCOUNTS"),
+            "{}",
+            err.1
+        );
+        let err = save(&yaml.replace("rollback: restore_snapshot", "rollback: none")).unwrap_err();
+        assert_eq!(err.0, axum::http::StatusCode::BAD_REQUEST);
+        assert!(
+            err.1.contains("needs `rollback: restore_snapshot`"),
+            "{}",
+            err.1
+        );
+        let err = save(&yaml.replace("max_delta_ratio: 0.5", "max_delta_ratio: half")).unwrap_err();
+        assert!(
+            err.1.contains("invalid action workflow") && err.1.contains("\"half\""),
+            "{}",
+            err.1
+        );
+    }
+
+    /// What a workflow of tasks is held to after the action check (its
+    /// top's keys, its name, tags and team) is not skipped for an action
+    /// workflow: each is refused, as a 400, on the action path.
+    #[test]
+    fn an_action_workflow_is_held_to_what_any_workflow_is() {
+        let save = |y: &str| parse_and_validate_with(y, None).unwrap_err();
+        let yaml = include_str!("../../../../examples/actions/k8s_scale.yaml");
+        for (from, to, want) in [
+            ("tags: [kubernetes]", "tags: [\"has space\"]", "invalid tag"),
+            (
+                "tags: [kubernetes]",
+                "tags: [kubernetes]\nteam: \"a/b\"",
+                "invalid team 'a/b'",
+            ),
+            ("name: k8s-scale", "name: \"  \"", "needs a `name`"),
+            (
+                "name: k8s-scale",
+                "name: k8s-scale\nrunner_class: big",
+                "`runner_class:` is not one of its keys",
+            ),
+            (
+                "name: k8s-scale",
+                "name: k8s-scale\nrun_timeout_secs: 0",
+                "`run_timeout_secs:` is not one of its keys",
+            ),
+            (
+                "name: k8s-scale",
+                "name: k8s-scale\nresult_from: verify",
+                "`result_from:` is not one of its keys",
+            ),
+            (
+                "name: k8s-scale",
+                "name: k8s-scale\ntemplates: []",
+                "`templates:` is not one of its keys",
+            ),
+        ] {
+            assert!(yaml.contains(from), "{from}");
+            let (status, msg) = save(&yaml.replacen(from, to, 1));
+            assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{to}");
+            assert!(msg.contains(want), "{to}: {msg}");
+        }
     }
 
     /// `step:` + `with:` is a fourth kind of task, checked on save by the
@@ -2272,6 +2728,32 @@ pub(crate) fn workflow_run_fingerprint(
     out
 }
 
+/// [`request_fingerprint`] for `POST /api/actions/{name}/propose`: the
+/// action workflow named, every input's value as the intent is to hold it,
+/// the reason and the incident. The tag keeps it from matching any other
+/// route's request, so one key reused across routes is a 409.
+pub(crate) fn action_propose_fingerprint(
+    workflow: &str,
+    inputs: &BTreeMap<String, String>,
+    reason: &str,
+    incident: Option<&str>,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    hash_field(&mut h, "action-propose");
+    hash_field(&mut h, workflow);
+    hash_field(&mut h, &inputs.len().to_string());
+    for (k, v) in inputs {
+        hash_field(&mut h, k);
+        hash_field(&mut h, v);
+    }
+    hash_field(&mut h, reason);
+    // None and "" are not one incident: a mark of which, then the text.
+    hash_field(&mut h, if incident.is_some() { "1" } else { "0" });
+    hash_field(&mut h, incident.unwrap_or_default());
+    format!("{:x}", h.finalize())
+}
+
 /// Feed one length-prefixed field into the digest.
 fn hash_field(h: &mut sha2::Sha256, s: &str) {
     use sha2::Digest;
@@ -2331,7 +2813,7 @@ pub(crate) async fn claim_idempotency_key(
 /// hold the key: a repeat of the request the key was claimed for is answered
 /// with that request's run. Anything else is a 409: the key was used for a
 /// different request, or the submit that holds it has not finished.
-async fn key_holder(
+pub(crate) async fn key_holder(
     state: &AppState,
     principal: &str,
     key: &str,
@@ -2719,26 +3201,77 @@ pub(crate) async fn build_admitted(
     caller_params: &BTreeMap<String, String>,
     trigger: Option<&dagron_core::models::RunTrigger>,
 ) -> Result<dagron_core::dag::DagGraph, (StatusCode, String)> {
-    let room = match dagron_core::inflight::room(&state.write_pool, state.inflight).await {
-        Ok(Ok(room)) => room,
-        Ok(Err(refused)) => return Err(inflight_refused(&refused)),
+    let room = room_now(state).await?;
+    let dag = build_dag_within(state, yaml, caller_params, trigger, Some(&room)).await?;
+    admit(state, &room, dag)
+}
+
+/// What is in flight, as [`build_admitted`] and [`build_compiled_admitted`]
+/// count it before they build: a run at the run cap, or with no task room
+/// left, is refused (429) before it is built. A count that could not be
+/// made is a 500, never an admission.
+async fn room_now(state: &AppState) -> Result<dagron_core::inflight::Room, (StatusCode, String)> {
+    match dagron_core::inflight::room(&state.write_pool, state.inflight).await {
+        Ok(Ok(room)) => Ok(room),
+        Ok(Err(refused)) => Err(inflight_refused(&refused)),
         Err(e) => {
             tracing::error!(error = ?e, "what is in flight could not be counted");
-            return Err((
+            Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal server error".to_string(),
-            ));
+            ))
         }
-    };
-    let dag = build_dag_within(state, yaml, caller_params, trigger, Some(&room)).await?;
-    // The run as built, counted as the datastore will hold it. Expansion
-    // within the room counted the same rows; this is the count of record.
+    }
+}
+
+/// `dag`, built within `room`, admitted as [`build_admitted`] and
+/// [`build_compiled_admitted`] admit a run: counted as the datastore will
+/// hold it (expansion within the room counted the same rows; this is the
+/// count of record), and made within its team's cap on runs in flight
+/// (SCALE_ROADMAP 1.5), which the `create_run*` write holds it to
+/// ([`create_run_refusal`]).
+fn admit(
+    state: &AppState,
+    room: &dagron_core::inflight::Room,
+    dag: dagron_core::dag::DagGraph,
+) -> Result<dagron_core::dag::DagGraph, (StatusCode, String)> {
     if let Some(refused) = room.admit(&dag) {
         return Err(inflight_refused(&refused));
     }
-    // Made within its team's cap on runs in flight (SCALE_ROADMAP 1.5), which
-    // the `create_run*` write holds it to ([`create_run_refusal`]).
     Ok(dag.within_team_caps(state.team_caps.clone()))
+}
+
+/// [`build_admitted`] for a run compiled from an action workflow
+/// (`dagron_core::action`): the in-flight caps asked as of any run, the
+/// graph built the one way a compiled run is
+/// ([`dagron_core::dag::DagGraph::from_compiled_yaml_with_params_within`]),
+/// and the team caps it is made within. A compiled run names no
+/// environment, no `workflow_ref` and no library, so nothing else
+/// [`build_admitted`] folds in applies to it; a value its rules refuse is a
+/// 400 naming the parameter.
+#[cfg(feature = "postgres")]
+pub(crate) async fn build_compiled_admitted(
+    state: &AppState,
+    run: &dagron_core::action::CompiledRun,
+    params: &BTreeMap<String, String>,
+) -> Result<dagron_core::dag::DagGraph, (StatusCode, String)> {
+    let room = room_now(state).await?;
+    let rows = dagron_core::inflight::Room::rows(&room);
+    let dag = dagron_core::dag::DagGraph::from_compiled_yaml_with_params_within(run, params, rows)
+        .map_err(|e| {
+            if e.is::<dagron_core::expand::PastTheRoom>() {
+                return inflight_refused(&room.past());
+            }
+            if let Some(p) = e.downcast_ref::<dagron_core::models::ParameterInvalid>() {
+                return (StatusCode::BAD_REQUEST, p.to_string());
+            }
+            tracing::error!(error = %format!("{e:#}"), "a compiled action run could not be built");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the compiled action run could not be built".to_string(),
+            )
+        })?;
+    admit(state, &room, dag)
 }
 
 /// [`build_dag`], expanding within `room` where one is given: a run that
@@ -2811,6 +3344,32 @@ async fn build_dag_within(
             return Err((StatusCode::FORBIDDEN, refused.to_string()));
         }
     }
+    // A run that is not trusted is run only by an engine with a floor for
+    // such runs. Where engines are up and none has one, nor has one that has
+    // been up within the hour (it may be restarting), its tasks would each
+    // fail at dispatch: it is refused here instead, saying what to set. With
+    // no engine seen (one from before this, or none started) it is taken as
+    // it always was, and the failure at dispatch stays the backstop. So is it
+    // where the engines could not be read: a table not there yet, mid-upgrade,
+    // must not stop every such run.
+    if dagron_core::confine::confined(&facts.trust) {
+        let seen = async {
+            let live = dagron_core::db::live_engine_presence(&state.read_pool).await?;
+            let lately = dagron_core::db::engine_confined_lately(&state.read_pool).await?;
+            anyhow::Ok((live, lately))
+        };
+        match seen.await {
+            Ok((live, lately)) => {
+                if let Some(why) = dagron_core::presence::submit_refusal(&facts.trust, &live, lately) {
+                    return Err((StatusCode::UNPROCESSABLE_ENTITY, why));
+                }
+            }
+            Err(e) => tracing::warn!(
+                error = %e,
+                "the engines that are up could not be read: the run is taken, and its engine decides"
+            ),
+        }
+    }
     // A task may name an environment of its own for its secrets. Each is
     // asked here as well, and has to be there: the engine would refuse the
     // task its secrets at dispatch, and a run that is going to fail so is
@@ -2875,8 +3434,15 @@ fn inflight_refused(refused: &dagron_core::inflight::Refused) -> (StatusCode, St
     (StatusCode::TOO_MANY_REQUESTS, refused.to_string())
 }
 
-/// The answer for a failed `dagron_core::db::create_run*` write.
+/// The answer for a failed `dagron_core::db::create_run*` write, down a
+/// submit path that does not carry its caller ([`crate::auth::may_name_holders`]
+/// is asked with none).
 pub(crate) fn create_run_refusal(e: anyhow::Error) -> (StatusCode, String) {
+    create_run_refusal_for(e, None)
+}
+
+/// [`create_run_refusal`] for `who`, where the caller is at hand (a redrive).
+pub(crate) fn create_run_refusal_for(e: anyhow::Error, who: Option<&AuthUser>) -> (StatusCode, String) {
     // A per-workflow concurrency cap is a capacity condition, not a failure:
     // answer 429 like the engine's ops API, never 500. (No Retry-After here —
     // every handler on this path shares the plain (StatusCode, String) error
@@ -2892,8 +3458,11 @@ pub(crate) fn create_run_refusal(e: anyhow::Error) -> (StatusCode, String) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             format!(
-                "max_active_runs reached for workflow '{}'{scope} ({} active{waiting}, cap {})",
-                m.name, m.active, m.max
+                "max_active_runs reached for workflow '{}'{scope} ({} active{waiting}, cap {}){}",
+                m.name,
+                m.active,
+                m.max,
+                holders_named(m, who)
             ),
         );
     }
@@ -2988,6 +3557,23 @@ pub async fn resubmit_run(
     .map_err(internal_msg)?;
     let (yaml, stored) = row.ok_or((StatusCode::NOT_FOUND, format!("run '{id}' not found")))?;
 
+    // A run compiled from an action workflow is made for one intent, its
+    // plan and its approval: a copy of it would be an apply nobody planned or
+    // approved, so it is not made. (Its name is reserved, and the save check
+    // below would refuse it too, saying less.)
+    let name = serde_yaml::from_str::<serde_yaml::Value>(&yaml)
+        .ok()
+        .and_then(|doc| doc.get("name").and_then(serde_yaml::Value::as_str).map(str::to_string))
+        .unwrap_or_default();
+    if dagron_core::action::is_reserved(&name) {
+        return Err((
+            StatusCode::CONFLICT,
+            format!(
+                "run '{id}' is a run compiled from an action workflow ('{name}'): compiled \
+                 action runs are not resubmitted; trigger the action again"
+            ),
+        ));
+    }
     parse_and_validate(&yaml)?;
     let params = resubmit_parameters(&id, &yaml, stored.as_deref())?;
     // A new run, and its caller's: what the run it copies was for is that
@@ -3080,12 +3666,165 @@ async fn notify_tx(
     Ok(())
 }
 
-fn internal(err: sqlx::Error) -> StatusCode {
-    tracing::error!(error = ?err, "db query failed");
-    StatusCode::INTERNAL_SERVER_ERROR
-}
 
 fn internal_msg(err: sqlx::Error) -> (StatusCode, String) {
     tracing::error!(error = ?err, "db query failed");
     (StatusCode::INTERNAL_SERVER_ERROR, "internal server error".to_string())
+}
+
+/// [`internal_msg`] for an error of the datastore's functions.
+#[cfg(feature = "postgres")]
+fn internal_any(err: anyhow::Error) -> (StatusCode, String) {
+    tracing::error!(error = %format!("{err:#}"), "db query failed");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal server error".to_string(),
+    )
+}
+
+/// The refusal at submit of a run that is not trusted where no engine up
+/// runs such work. Each test is on a database of its own: an engine's row in
+/// the shared one would refuse the other tests' runs that are not trusted.
+#[cfg(all(test, feature = "postgres"))]
+pub(crate) mod isolation_floor_tests {
+    use super::*;
+    use dagron_core::models::{trigger_kind, RunTrigger};
+    use dagron_core::presence::Advert;
+
+    /// A database of its own, with the engine's migrations and dagron-api's
+    /// tables, and a state on it; dropped by [`OwnState::drop_database`].
+    pub(crate) struct OwnState {
+        pub(crate) state: AppState,
+        admin_url: String,
+        name: String,
+    }
+
+    impl OwnState {
+        pub(crate) async fn new(app: &str) -> Option<OwnState> {
+            let shared = crate::routes::ops::redrive_tests::test_state(app).await?;
+            let url = std::env::var("TEST_DATABASE_URL").ok()?;
+            let name = format!("floor_{}", uuid::Uuid::new_v4().simple());
+            let admin = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&url).await.unwrap();
+            sqlx::query(&format!("CREATE DATABASE {name}")).execute(&admin).await.unwrap();
+            admin.close().await;
+            let (head, query) = url.split_once('?').map_or((url.as_str(), ""), |(h, q)| (h, q));
+            let (server, _) = head.rsplit_once('/').unwrap();
+            let own = if query.is_empty() {
+                format!("{server}/{name}")
+            } else {
+                format!("{server}/{name}?{query}")
+            };
+            let pool = dagron_core::db::init_pool(&own).await.unwrap();
+            crate::ensure_schemas(&pool).await.unwrap();
+            shared.read_pool.close().await;
+            let state = AppState {
+                read_pool: pool.clone(),
+                write_pool: pool.clone(),
+                reads: dagron_core::replica::Reads::primary(pool.clone()),
+                identity: std::sync::Arc::new(crate::identity::LocalIdentityProvider::new(pool)),
+                ..shared
+            };
+            Some(OwnState { state, admin_url: url, name })
+        }
+
+        pub(crate) async fn drop_database(self) {
+            self.state.write_pool.close().await;
+            let admin = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&self.admin_url).await.unwrap();
+            let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", self.name)).execute(&admin).await;
+            admin.close().await;
+        }
+    }
+
+    /// Say that engine `holder` is up, with a floor (`confines`) or without.
+    pub(crate) async fn engine_up(state: &AppState, holder: &str, confines: bool) {
+        let advert = Advert {
+            holder: holder.to_string(),
+            executor: "docker".to_string(),
+            confines,
+            runner_classes: Vec::new(),
+            version: "0.13.0".to_string(),
+        };
+        dagron_core::db::heartbeat_engine_presence(&state.write_pool, &advert, 60).await.unwrap();
+    }
+
+    fn trigger(trust: &str) -> RunTrigger {
+        RunTrigger {
+            kind: trigger_kind::CI.to_string(),
+            principal: "ci:svc@example.com".to_string(),
+            trust: Some(trust.to_string()),
+            repo: Some("acme/widgets".to_string()),
+            git_ref: Some("refs/pull/8/head".to_string()),
+            ..Default::default()
+        }
+    }
+
+    const YAML: &str = "name: t\ntasks:\n  - name: a\n    command: [\"true\"]\n";
+
+    async fn built(state: &AppState, trust: &str) -> Result<(), (StatusCode, String)> {
+        build_dag(state, YAML, &BTreeMap::new(), Some(&trigger(trust))).await.map(|_| ())
+    }
+
+    #[tokio::test]
+    async fn a_confined_run_is_refused_where_engines_are_up_and_none_confines() {
+        let Some(own) = OwnState::new("floor-refused").await else { return };
+        engine_up(&own.state, "e1", false).await;
+        for trust in ["untrusted", "agent"] {
+            let Err((status, why)) = built(&own.state, trust).await else {
+                panic!("a {trust} run is taken with no engine that confines up");
+            };
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{why}");
+            for said in [trust, "DAGRON_UNTRUSTED_ISOLATION_FLOOR", "DAGRON_DOCKER_NETWORK", "1 engine(s)"] {
+                assert!(why.contains(said), "{said:?} not in: {why}");
+            }
+        }
+        assert!(built(&own.state, "trusted").await.is_ok(), "a trusted run is taken");
+        let own_run = build_dag(&own.state, YAML, &BTreeMap::new(), None).await;
+        assert!(own_run.is_ok(), "a run with no record is the installation's own, and taken");
+        own.drop_database().await;
+    }
+
+    #[tokio::test]
+    async fn one_engine_that_confines_takes_it() {
+        let Some(own) = OwnState::new("floor-one-confines").await else { return };
+        engine_up(&own.state, "e1", false).await;
+        engine_up(&own.state, "e2", true).await;
+        assert!(built(&own.state, "untrusted").await.is_ok());
+        assert!(built(&own.state, "agent").await.is_ok());
+        own.drop_database().await;
+    }
+
+    #[tokio::test]
+    async fn with_no_engine_up_it_is_taken_as_before() {
+        let Some(own) = OwnState::new("floor-none-up").await else { return };
+        assert!(built(&own.state, "untrusted").await.is_ok(), "no engine seen");
+        engine_up(&own.state, "e1", false).await;
+        sqlx::query("UPDATE engine_presence SET expires_at = '2000-01-01T00:00:00+00:00'")
+            .execute(&own.state.write_pool)
+            .await
+            .unwrap();
+        assert!(built(&own.state, "untrusted").await.is_ok(), "an engine gone is not up");
+        own.drop_database().await;
+    }
+
+    /// The only engine with a floor is restarting: it lapsed its row as it
+    /// stopped, and the engines up have none. Such runs are taken while it is
+    /// down, as they were before; once it has been gone an hour, refused.
+    #[tokio::test]
+    async fn a_confining_engine_that_is_restarting_keeps_it_taken() {
+        let Some(own) = OwnState::new("floor-restarting").await else { return };
+        engine_up(&own.state, "e1", false).await;
+        engine_up(&own.state, "e2", true).await;
+        dagron_core::db::lapse_engine_presence(&own.state.write_pool, "e2").await.unwrap();
+        assert!(built(&own.state, "untrusted").await.is_ok(), "restarting: taken");
+        sqlx::query("UPDATE engine_presence SET expires_at = '2000-01-01T00:00:00+00:00' WHERE holder = 'e2'")
+            .execute(&own.state.write_pool)
+            .await
+            .unwrap();
+        engine_up(&own.state, "e1", false).await;
+        let Err((status, _)) = built(&own.state, "untrusted").await else {
+            panic!("an engine with a floor gone for over an hour still keeps it taken");
+        };
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        own.drop_database().await;
+    }
 }

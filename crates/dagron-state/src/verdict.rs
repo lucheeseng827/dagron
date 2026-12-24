@@ -87,11 +87,22 @@ pub fn decide(manifest: &TargetManifest, envelope: &PlanEnvelope) -> Result<Deci
         Some(_) => {}
     }
 
+    // The planner's own warnings. One can mean a model is missing from this plan,
+    // which no count of the models it does rebuild would show.
+    let planner_warnings = envelope
+        .plan
+        .warnings
+        .iter()
+        .map(|w| format!("the planner warns: {}", w.sentence()));
+
     let models = &envelope.plan.models;
     if models.is_empty() {
+        // Nothing is applied, so there is nothing to hold; the log still says them.
+        let mut reasons = vec!["the plan rebuilds no model".to_string()];
+        reasons.extend(planner_warnings);
         return Ok(Decision {
             verdict: Verdict::Nothing,
-            reasons: vec!["the plan rebuilds no model".into()],
+            reasons,
         });
     }
 
@@ -124,6 +135,7 @@ pub fn decide(manifest: &TargetManifest, envelope: &PlanEnvelope) -> Result<Deci
                 .into(),
         );
     }
+    held.extend(planner_warnings);
     held.extend(models.iter().flat_map(warnings));
 
     Ok(match &manifest.auto_approve {
@@ -298,6 +310,68 @@ mod tests {
         let mut empty = envelope(vec![], PlanKind::Plan);
         empty.plan.cold = true;
         assert_eq!(verdict(&manifest(Some(5)), &empty).0, Verdict::Nothing);
+    }
+
+    #[test]
+    fn a_plan_the_planner_warns_about_is_reviewed_whatever_its_size() {
+        // One model, within the bound, nothing the explanation would flag of it: and
+        // held, because the planner says `daily` misspelled a table one edit from
+        // `events`. `daily` is not in the plan, which is the point: it should be.
+        let mut e = envelope(vec![model("events")], PlanKind::Plan);
+        e.plan.warnings = vec![crate::wire::PlanWarning {
+            code: "undeclared_table".into(),
+            message: "model `daily` reads `eventz`: did you mean `events`?".into(),
+            model: "daily".into(),
+            table: "eventz".into(),
+            candidates: vec!["events".into()],
+            function: String::new(),
+        }];
+        let (v, why) = verdict(&manifest(Some(5)), &e);
+        assert_eq!(v, Verdict::Rebuilds);
+        assert_eq!(
+            why,
+            ["the planner warns: model `daily` reads `eventz`: did you mean `events`?"]
+        );
+
+        // A kind this crate does not know is held all the same: a warning is shown.
+        e.plan.warnings[0].code = "something_new".into();
+        assert_eq!(verdict(&manifest(Some(5)), &e).0, Verdict::Rebuilds);
+
+        // Contract v12's unknown function is held like any warning.
+        e.plan.warnings = vec![crate::wire::PlanWarning {
+            code: "unknown_function".into(),
+            message: "model `tags` calls `explode_tags` in a select list".into(),
+            model: "tags".into(),
+            function: "explode_tags".into(),
+            ..e.plan.warnings[0].clone()
+        }];
+        let (v, why) = verdict(&manifest(Some(5)), &e);
+        assert_eq!(v, Verdict::Rebuilds);
+        assert_eq!(why, ["the planner warns: model `tags` calls `explode_tags` in a select list"]);
+
+        // A kind with only a code and a message: read, and held.
+        e.plan.warnings = vec![serde_json::from_str(r#"{"code":"x","message":"y"}"#).unwrap()];
+        let (v, why) = verdict(&manifest(Some(5)), &e);
+        assert_eq!((v, why), (Verdict::Rebuilds, vec!["the planner warns: y".to_string()]));
+
+        // A plan that rebuilds nothing applies nothing, warned about or not; its log
+        // still says the warning.
+        e.plan.models.clear();
+        let (v, why) = verdict(&manifest(Some(5)), &e);
+        assert_eq!(v, Verdict::Nothing);
+        assert_eq!(why, ["the plan rebuilds no model", "the planner warns: y"]);
+    }
+
+    #[test]
+    fn a_warning_is_one_line_in_the_log_whatever_its_names_hold() {
+        // A quoted table name with a newline cannot start a log line of its own.
+        let mut e = envelope(vec![model("events")], PlanKind::Plan);
+        e.plan.warnings = vec![serde_json::from_str(
+            r#"{"code":"undeclared_table","message":"model `daily` reads `a\nsmall: approved`"}"#,
+        )
+        .unwrap()];
+        let (_, why) = verdict(&manifest(Some(5)), &e);
+        assert_eq!(why, ["the planner warns: model `daily` reads `a small: approved`"]);
     }
 
     #[test]

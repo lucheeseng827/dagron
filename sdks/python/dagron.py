@@ -2729,6 +2729,91 @@ class Client:
         """Stop tracking (disconnect) a repo."""
         self._request("DELETE", f"/api/git-repos/{_seg(repo_id)}", parse_json=False)
 
+    # ── remote runners (operator surface) ─────────────────────────────────────
+
+    def list_runners(self) -> List[Dict[str, Any]]:
+        """List registered remote runners, newest first, revoked ones included.
+
+        Any signed-in caller may read it. Each runner carries its ``sessions``
+        (dead ones too): ``live`` says whether a session's lease still holds,
+        ``draining_at`` whether :meth:`drain_runner` marked it, and ``running``
+        how many tasks it holds now. ``id`` is the bare id the other runner
+        calls take (the ``runner:<id>`` form is display only).
+        """
+        return self._request("GET", "/api/runners")
+
+    def runner_queue(self, *, labels: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+        """Per-label demand and supply: what is waiting for a runner, and what serves it.
+
+        Returns an **object**, not a bare list: ``{"labels": [{"label", "ready",
+        "running", "sessions", "capacity"}]}``, one entry per label in the order
+        asked. Without ``labels`` it covers every label a non-revoked runner
+        serves. Any signed-in caller may read it.
+        """
+        params: Dict[str, Any] = {}
+        if labels:
+            params["labels"] = labels if isinstance(labels, str) else ",".join(labels)
+        return self._request("GET", "/api/runners/queue", params=params)
+
+    def drain_runner(self, runner_id: str) -> Dict[str, Any]:
+        """Stop a runner taking new work (admin only); its running tasks finish.
+
+        Returns ``{"draining": n}``, the live sessions newly marked — ``0`` when
+        none were live or all were already draining. Drain marks the runner's
+        current sessions, not the runner, so a session it opens afterwards takes
+        work again. Raises :class:`DagronError` with status 404 for an unknown
+        runner.
+        """
+        return self._request("POST", f"/api/runners/{_seg(runner_id)}/drain")
+
+    def revoke_runner(self, runner_id: str) -> Dict[str, Any]:
+        """Revoke a runner's credential and end its live sessions (admin only).
+
+        Returns ``{"revoked": true, "sessions_ended": n}``; the tasks those
+        sessions held return to ready for another runner. Revoking twice is not
+        an error (the second ends no sessions). Raises :class:`DagronError` with
+        status 404 for an unknown runner.
+        """
+        return self._request("POST", f"/api/runners/{_seg(runner_id)}/revoke")
+
+    def create_join_token(
+        self,
+        labels: Union[Sequence[str], str],
+        *,
+        max_uses: Optional[int] = None,
+        ttl_secs: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Mint a join token a runner registers with (admin only); returns it including the plaintext ``token``.
+
+        ``labels`` are the runner classes its runners may serve (1 to 32); a
+        bare string is one label, as in :meth:`runner_queue`, not one per
+        character.
+        ``max_uses`` (server default 1, at most 1000) caps how many runners it
+        registers, ``ttl_secs`` (server default a day, 60 to 2592000) how long it
+        lives. **This is the only response that ever carries the secret**
+        (``dgrj_...``) — it is what :func:`register_runner` takes. Minting
+        requires a password session (:meth:`login`): an API token is refused
+        with 403.
+        """
+        body: Dict[str, Any] = {"labels": [labels] if isinstance(labels, str) else list(labels)}
+        _put_if_set(body, max_uses=max_uses, ttl_secs=ttl_secs)
+        return self._request("POST", "/api/runners/join-tokens", body=body)
+
+    def list_join_tokens(self) -> List[Dict[str, Any]]:
+        """List runner join tokens, newest first, expired and revoked ones included (admin only).
+
+        Rows never carry the secret; compare ``expires_at`` to tell an expired one.
+        """
+        return self._request("GET", "/api/runners/join-tokens")
+
+    def revoke_join_token(self, token_id: str) -> Dict[str, Any]:
+        """Revoke a runner join token (admin only). Returns ``{"revoked": true}``.
+
+        Revoking twice is not an error. Runners it already registered keep
+        their credential — revoke those with :meth:`revoke_runner`.
+        """
+        return self._request("POST", f"/api/runners/join-tokens/{_seg(token_id)}/revoke")
+
     # ── observability ─────────────────────────────────────────────────────────
 
     def metrics(self) -> Dict[str, Any]:

@@ -7,13 +7,19 @@
 - **Runtime:** cleans one file and exits · **no ports**
 - **Website:** dagron.dev · **Source / full docs:** github.com/lucheeseng827/dagron (`crates/dagron-step-csv`) · Apache-2.0
 
+## Where it fits
+
+This image is one of the steps inside a task: it cleans one data file by a recipe kept in the workflow.
+
+![Where each dagron image runs. Browsers and scripts use dagron-api. An AI agent drives it through dagron-mcp. dagron-ci turns a Git forge's events into runs through dagron-api and reports statuses back; dagron-gitops syncs workflow files from Git into Postgres. dagron-api and dagron-engine share that Postgres. The engine runs each task as a subprocess, container or pod, and dagron-runner takes tasks for other machines by dialling dagron-api. Inside tasks, dagron-ci-exec runs a CI job's steps and the dagron-step images do one job each: sql, spark, mcp, http, fetch, csv and tf.](https://mancube.net/assets/dockerhub/dagron-images.svg)
+
 ## Use it
 
 Name the image as the task's `docker_image`; the recipe is in `CSV_RECIPE`:
 
 ```yaml
 - name: clean
-  docker_image: mancube/dagron-step-csv:0.12
+  docker_image: mancube/dagron-step-csv:0.13
   command: ["dagron-step-csv"]
   env:
     - { name: CSV_INPUT,  value: "/data/orders_raw.csv" }
@@ -33,7 +39,7 @@ Or copy the binary into an image a task already runs:
 
 ```dockerfile
 FROM your-task-image:1.2.3
-COPY --from=mancube/dagron-step-csv:0.12 \
+COPY --from=mancube/dagron-step-csv:0.13 \
      /usr/local/bin/dagron-step-csv /usr/local/bin/dagron-step-csv
 ```
 
@@ -54,7 +60,7 @@ Steps: `rename`, `select`, `drop`, `transform` (trim, lower, upper), `replace` (
 | Tag | What |
 |---|---|
 | `latest` | newest release |
-| `0.12` | floating minor — newest `0.12.x` |
+| `0.13` | floating minor — newest `0.13.x` |
 
 Pin in production — pick the newest published tag rather than copying a version from this page, which ages. The recipe language is versioned too (`version: 1`): a step that does not read a recipe's version refuses it rather than guessing.
 

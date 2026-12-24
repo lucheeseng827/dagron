@@ -6,7 +6,7 @@
 # `options` is a plan envelope's `options`, verbatim. The plan itself is not
 # here — it changes with every commit, and `dagron-state envelope` joins the two.
 target: prod                       # the file is named after it; runs are tagged target.prod
-contract: planner-embed/7          # the wire revision the planner that plans prod speaks
+contract: planner-embed/8          # the wire revision the planner that plans prod speaks
 graph: state-graph.json            # {model: [upstreams]}, from the repository root: the pruning %
 options:
   workflow_name: state-plan-prod

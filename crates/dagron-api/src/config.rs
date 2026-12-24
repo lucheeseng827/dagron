@@ -36,9 +36,30 @@ pub fn knobs() -> &'static [Knob] {
     static KNOBS: OnceLock<Vec<Knob>> = OnceLock::new();
     KNOBS.get_or_init(|| {
         vec![
+            // How many open action intents a proposer (0 is no cap), and a
+            // target (1 alone: any other value stops the start), may hold.
+            K("DAGRON_ACTIONS_OPEN_PER_PROPOSER", "10"),
+            K("DAGRON_ACTIONS_OPEN_PER_TARGET", "1"),
+            // Days a final action intent's decided plan is kept (0 for good).
+            K("DAGRON_ACTIONS_PLAN_RETENTION_DAYS", "90"),
+            // Who may propose an action: nobody unless on, and then the
+            // groups named, or any session but a viewer's (`*`); on with
+            // none set stops the start.
+            K("DAGRON_ACTIONS_PROPOSE", "off"),
+            K(
+                "DAGRON_ACTIONS_PROPOSERS",
+                "— (required when proposing is on)",
+            ),
+            // The action sweeper: seconds between its passes (0 off).
+            K("DAGRON_ACTIONS_SWEEP_SECS", "10"),
+            // How long after its proposal an action's plan may be executed.
+            K("DAGRON_ACTION_PLAN_TTL_SECS", "600"),
             KR("DAGRON_ADMIN_EMAIL", "— (no admin seed)"),
             K("DAGRON_ADMIN_NAME", "Administrator"),
             KR("DAGRON_ADMIN_PASSWORD", "— (no admin seed)"),
+            // Where it listens, over PORT: a socket address, such as
+            // 127.0.0.1:8080 to keep the API on this machine.
+            K("DAGRON_API_ADDR", "— (every interface, at PORT)"),
             K("DAGRON_ARTIFACT_DIR", "— (artifact API off)"),
             K("DAGRON_ARTIFACT_MAX_BYTES", "134217728 (128 MiB)"),
             K("DAGRON_ARTIFACT_PRESIGN", "on (where the store signs)"),
@@ -61,6 +82,9 @@ pub fn knobs() -> &'static [Knob] {
             K("DAGRON_CI_ALLOW_PLAINTEXT_CREDENTIAL", "false"),
             KR("DAGRON_CI_URL", "— (CI run relay off)"),
             K("DAGRON_COOKIE_SECURE", "true"),
+            // Origins besides this API's own a cookie session's write may
+            // come from (csrf.rs); a list that does not parse stops the start.
+            K("DAGRON_CSRF_TRUSTED_ORIGINS", "— (this API's own origin only)"),
             K("DAGRON_DB_ACQUIRE_TIMEOUT_MS", "10000"),
             K("DAGRON_DB_MAX_CONNECTIONS", "8"),
             K("DAGRON_DB_MIN_CONNECTIONS", "0 (no warm floor)"),
@@ -108,6 +132,10 @@ pub fn knobs() -> &'static [Knob] {
             K("DAGRON_LOG_TASK_CAP_BYTES", "67108864 (64 MiB)"),
             K("DAGRON_LOGIN_RATE_LIMIT", "30"),
             K("DAGRON_LOGIN_RATE_WINDOW_SECS", "60"),
+            // How many lost workers a task may have before the session sweep
+            // fails it (dagron-core's `db::lost_worker_limit`). The engines'
+            // lease sweep reads it too: set it the same on both.
+            K("DAGRON_LOST_WORKER_LIMIT", "3 (at least 1)"),
             // How many runs may wait for one workflow's `max_active_runs`
             // (`when_full`). Read where a run is made, and a run is made
             // here as it is in the engine: set it the same on both.
@@ -144,6 +172,9 @@ pub fn knobs() -> &'static [Knob] {
             K("DAGRON_SHUTDOWN_DRAIN_MS", "15000"),
             // One node: how often live updates read the SQLite file.
             K("DAGRON_SQLITE_POLL_MS", "500 (floor 50; the sqlite build)"),
+            // The kube-action step's image, at expansion: the engine's must
+            // name the same repository (its executor holds a pod to it).
+            K("DAGRON_STEP_KUBE_IMAGE", "— (mancube/dagron-step-kube:<release>)"),
             K("DAGRON_TRUST_PROXY_HEADERS", "false"),
             KR("DATABASE_LISTEN_URL", "— (share the pool DSN)"),
             KR("DATABASE_REPLICA_URL", "— (history read from the primary)"),
@@ -170,6 +201,38 @@ pub fn knobs() -> &'static [Knob] {
             K("RUST_LOG", "— (LOG_LEVEL applies)"),
         ]
     })
+}
+
+/// Where dagron-api listens: `DAGRON_API_ADDR` where it is set, a socket
+/// address such as `127.0.0.1:8080` or `[::1]:8080`, and otherwise every
+/// interface at `PORT` (8080 where that is unset or no port). An address that
+/// does not parse is an error, not every interface: a mistyped loopback
+/// address must not open the API to the network.
+pub fn listen_addr(addr: Option<&str>, port: Option<&str>) -> anyhow::Result<std::net::SocketAddr> {
+    match addr.map(str::trim).filter(|a| !a.is_empty()) {
+        Some(addr) => addr.parse().map_err(|_| {
+            anyhow::anyhow!(
+                "DAGRON_API_ADDR must be a socket address, such as 127.0.0.1:8080 or [::1]:8080, not {addr:?}"
+            )
+        }),
+        None => {
+            let port = port.and_then(|p| p.parse().ok()).unwrap_or(8080);
+            Ok(std::net::SocketAddr::from(([0, 0, 0, 0], port)))
+        }
+    }
+}
+
+/// `DAGRON_API_ADDR` as the environment holds it: `None` where it is unset.
+/// A value that is not text is an error, as one that does not parse is:
+/// unset, it would mean every interface.
+pub fn api_addr_var(var: Result<String, std::env::VarError>) -> anyhow::Result<Option<String>> {
+    match var {
+        Ok(addr) => Ok(Some(addr)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(anyhow::anyhow!(
+            "DAGRON_API_ADDR must be a socket address, such as 127.0.0.1:8080, and is not text"
+        )),
+    }
 }
 
 /// Stable fingerprint of the raw effective configuration (FNV-1a 64 over
@@ -267,6 +330,49 @@ mod tests {
             .collect();
         let said: Vec<&str> = FEATURES.iter().map(|(name, _)| *name).collect();
         assert_eq!(said, declared);
+    }
+
+    #[test]
+    fn it_listens_on_every_interface_at_port_unless_told_where() {
+        let every = |port| std::net::SocketAddr::from(([0, 0, 0, 0], port));
+        assert_eq!(listen_addr(None, None).unwrap(), every(8080));
+        assert_eq!(listen_addr(None, Some("9000")).unwrap(), every(9000));
+        // As before DAGRON_API_ADDR: a PORT that is no port is the default.
+        assert_eq!(listen_addr(None, Some("nine")).unwrap(), every(8080));
+        // An empty DAGRON_API_ADDR, as a template leaves one, is unset.
+        assert_eq!(listen_addr(Some(""), Some("9000")).unwrap(), every(9000));
+        assert_eq!(listen_addr(Some("  "), None).unwrap(), every(8080));
+    }
+
+    #[test]
+    fn dagron_api_addr_names_where_it_listens_over_port() {
+        let at = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
+        assert_eq!(listen_addr(Some("127.0.0.1:8081"), Some("9000")).unwrap(), at("127.0.0.1:8081"));
+        assert_eq!(listen_addr(Some("[::1]:8082"), None).unwrap(), at("[::1]:8082"));
+        assert_eq!(listen_addr(Some(" 10.0.0.5:80 "), None).unwrap(), at("10.0.0.5:80"));
+    }
+
+    #[test]
+    fn an_address_that_does_not_parse_is_an_error_not_every_interface() {
+        for bad in ["127.0.0.1", "localhost:8080", "127.0.0.1:99999", "::1:8080", ":8080"] {
+            let err = listen_addr(Some(bad), Some("9000")).unwrap_err().to_string();
+            assert!(err.contains("DAGRON_API_ADDR"), "{bad}: {err}");
+            assert!(err.contains(bad), "{bad}: {err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dagron_api_addr_that_is_not_text_is_an_error_not_unset() {
+        use std::os::unix::ffi::OsStringExt;
+        let not_text = std::ffi::OsString::from_vec(vec![b'1', 0xff, b':', b'8']);
+        let err = api_addr_var(Err(std::env::VarError::NotUnicode(not_text))).unwrap_err();
+        assert!(err.to_string().contains("DAGRON_API_ADDR"), "{err}");
+        assert_eq!(api_addr_var(Err(std::env::VarError::NotPresent)).unwrap(), None);
+        assert_eq!(
+            api_addr_var(Ok("127.0.0.1:8080".into())).unwrap().as_deref(),
+            Some("127.0.0.1:8080")
+        );
     }
 
     #[test]

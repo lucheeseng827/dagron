@@ -183,6 +183,10 @@ pub fn knobs() -> &'static [Knob] {
             // The network every container the Docker executor makes is on.
             K("DAGRON_DOCKER_NETWORK", "— (the daemon's default)"),
             K("DAGRON_DOCKER_WORKDIR", "— (the image's)"),
+            // Self-fencing of this engine's work (dagron_executor::fence):
+            // off, since at the default lease a database failover would stop
+            // every running task.
+            K("DAGRON_ENGINE_SELF_FENCE", "off"),
             // The KEK/KMS envelope family (dagron-crypto, docs/CONFIG.md
             // "Encryption at rest"): the current provider's inputs plus their
             // `*_OLD` twins, which the key-rotation sweep reads for the
@@ -230,6 +234,9 @@ pub fn knobs() -> &'static [Knob] {
             // pool is an engine process with RUNNER_CLASSES set, so these are
             // per-pool by construction. Both unset = a local pool behaves
             // exactly as it always has.
+            // How long the Kubernetes executor lets a pod wait unplaced
+            // (dagron-executor's kube_executor).
+            K("DAGRON_KUBE_PENDING_SECS", "600 (0 = no bound)"),
             K("DAGRON_LOCAL_COMMAND_ALLOWLIST", "— (any command)"),
             K("DAGRON_LOCAL_ENV_PASSTHROUGH", "— (inherit the pool's env)"),
             // Where every local task process starts, and each workspace task
@@ -245,6 +252,9 @@ pub fn knobs() -> &'static [Knob] {
             // the cap.
             K("DAGRON_LOG_TAIL_BYTES", "a quarter of the cap (no more than it; 0 = none)"),
             K("DAGRON_LOG_TASK_CAP_BYTES", "67108864 (64 MiB, of each attempt's log and output)"),
+            // How many lost workers a task may have before the lease sweep
+            // fails it (dagron-core's `db::lost_worker_limit`).
+            K("DAGRON_LOST_WORKER_LIMIT", "3 (at least 1)"),
             K("DAGRON_MAX_TASKS_PER_RUN", "100000 (compiled ceiling)"),
             // Registered late: the executor has read this since the task-clock
             // ceiling landed and `docs/CONFIG.md` documents it, but it was
@@ -288,6 +298,10 @@ pub fn knobs() -> &'static [Knob] {
             K("DAGRON_RUN_LIST_MAX_DAYS", "0 (off)"),
             K("DAGRON_SECRETS_DIR", "—"),
             K("DAGRON_SENSITIVE_ENV_PATTERNS", "built-in patterns"),
+            // The kube-action step's image, at expansion and at the pod
+            // (an action account's task is held to its repository): the same
+            // repository as dagron-api's.
+            K("DAGRON_STEP_KUBE_IMAGE", "— (mancube/dagron-step-kube:<release>)"),
             K("DAGRON_TASK_ACTIVE_DEADLINE_SECS", "—"),
             // The task ServiceAccounts a workflow may name. A hosted
             // deployment's operator sets it to the workspace's task identity,
@@ -334,6 +348,9 @@ pub fn knobs() -> &'static [Knob] {
             // given, for a workload identity webhook (AKS's).
             K("DAGRON_TASK_SERVICE_ACCOUNT_POD_LABELS", "— (none)"),
             K("DAGRON_TASK_TOLERATIONS", "— (none)"),
+            // How long a runner class may have nothing serving it before its
+            // ready tasks are failed (the leader of a resident daemon).
+            K("DAGRON_UNSERVED_SECS", "0 (off)"),
             // The floor for the tasks of a run that is not trusted, and the
             // limits of a container made for one.
             K(
@@ -940,6 +957,9 @@ mod tests {
             // A read replica, and its horizon.
             dagron_core::replica::REPLICA_URL_KNOB,
             dagron_core::replica::HORIZON_KNOB,
+            // How long a runner class may go unserved before its ready tasks
+            // fail.
+            dagron_core::unserved::ENV,
         ] {
             assert!(
                 registered(name),
@@ -1190,7 +1210,7 @@ mod service_link_warning_tests {
     /// it, the key among the values never printed.
     #[test]
     fn the_settings_the_engine_reads_are_registered() {
-        let names = env(&["DAGRON_DEFER_ENDPOINT", "DAGRON_ENV_SECRET_KEY"]);
+        let names = env(&["DAGRON_DEFER_ENDPOINT", "DAGRON_ENV_SECRET_KEY", "DAGRON_UNSERVED_SECS"]);
         assert_eq!(unknown_vars(&names, &[]), Vec::<&str>::new());
         let key = knobs()
             .iter()

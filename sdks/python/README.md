@@ -171,6 +171,10 @@ except DagronError as e:
 · `set_git_repo_auth` · `clear_git_repo_auth` · `sync_git_repo`
 · `disconnect_git_repo`
 
+**Remote runners** — `list_runners` · `runner_queue` · `drain_runner`
+· `revoke_runner` · `create_join_token` · `list_join_tokens` · `revoke_join_token`
+(Postgres build; a one-node SQLite gateway answers `501`)
+
 **Observability** — `metrics` · `metrics_timeseries` · `search` · `health`
 · `healthz` · `readyz`
 

@@ -67,7 +67,7 @@ fn escape_like(q: &str) -> String {
 
 /// `GET /api/search?q=&limit=` — capped cross-entity search for the palette.
 pub async fn search(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
     Query(params): Query<SearchParams>,
 ) -> Result<Json<SearchResponse>, StatusCode> {
@@ -95,19 +95,25 @@ pub async fn search(
     .await
     .map_err(internal)?;
 
-    let runs = sqlx::query_as::<_, RunHit>(
+    // A run the intent path made that the caller does not read is not found
+    // (`crate::readscope`).
+    let scope = crate::readscope::ActionScope::of(&auth.0);
+    let sql = format!(
         "SELECT wr.id, d.name, wr.status, wr.created_at
          FROM workflow_runs wr
          LEFT JOIN workflow_definitions d ON d.id = wr.definition_id
-         WHERE wr.id ILIKE $1 ESCAPE '\\' OR d.name ILIKE $2 ESCAPE '\\'
+         WHERE (wr.id ILIKE $1 ESCAPE '\\' OR d.name ILIKE $2 ESCAPE '\\') AND {}
          ORDER BY wr.created_at DESC LIMIT $3",
-    )
-    .bind(&prefix)
-    .bind(&sub)
-    .bind(limit)
-    .fetch_all(&state.read_pool)
-    .await
-    .map_err(internal)?;
+        crate::readscope::ActionScope::sql("wr.action_intent_id", 4)
+    );
+    let runs = sqlx::query_as::<_, RunHit>(&sql)
+        .bind(&prefix)
+        .bind(&sub)
+        .bind(limit);
+    let runs = crate::readscope::bind_scope!(runs, scope)
+        .fetch_all(&state.read_pool)
+        .await
+        .map_err(internal)?;
 
     let schedules = sqlx::query_as::<_, ScheduleHit>(
         "SELECT s.id, s.workflow_id, w.name AS workflow_name, s.cron_expr, s.enabled

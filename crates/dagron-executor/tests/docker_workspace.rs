@@ -1172,9 +1172,11 @@ async fn a_dispatch_does_not_start_beside_an_earlier_attempt_still_in_its_grace(
         .downcast_ref::<dagron_executor::executor::Backpressure>()
         .unwrap_or_else(|| panic!("it is handed back, not failed: {err}"));
     assert!(
-        refused.reason.contains("an earlier attempt of this task may still be running"),
+        refused
+            .reason()
+            .contains("an earlier attempt of this task may still be running"),
         "{}",
-        refused.reason
+        refused.reason()
     );
     assert!(
         waited.elapsed() < std::time::Duration::from_secs(60),
@@ -1219,9 +1221,11 @@ async fn a_teardown_removes_what_earlier_claims_left_and_makes_nothing() {
         .downcast_ref::<dagron_executor::executor::Backpressure>()
         .unwrap_or_else(|| panic!("it says what is left: {err}"));
     assert!(
-        still.reason.contains("an earlier attempt of this task may still be running"),
+        still
+            .reason()
+            .contains("an earlier attempt of this task may still be running"),
         "{}",
-        still.reason
+        still.reason()
     );
     assert_eq!(count(), 2, "and nothing was made: {}", containers_of(&task));
 

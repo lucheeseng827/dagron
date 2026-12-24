@@ -102,6 +102,10 @@ export default function WorkflowEditor({ id }: { id?: string }) {
   const [loading, setLoading] = useState(!isNew);
   const [view, setView] = useState<"yaml" | "visual">("visual");
   const [prUrl, setPrUrl] = useState<string | null>(null);
+  // The name and description as loaded: a proposal carries the spec alone, so
+  // a change to either field above is not in it, and says so.
+  const loaded = useRef({ name: "", description: "" });
+  const [descNotProposed, setDescNotProposed] = useState(false);
   // Lifecycle state + current version, read back from the API rather than
   // assumed: an edit must not silently reactivate a workflow someone paused.
   const [wfState, setWfState] = useState<WorkflowState | undefined>();
@@ -140,6 +144,7 @@ export default function WorkflowEditor({ id }: { id?: string }) {
         setName(w.name);
         setSpec(w.spec);
         setDescription(w.description ?? "");
+        loaded.current = { name: w.name, description: w.description ?? "" };
         setWfState(w.state);
         setWfVersion(w.version);
       })
@@ -188,17 +193,28 @@ export default function WorkflowEditor({ id }: { id?: string }) {
     }
   };
 
-  // Persist current edits, then open a PR with the raw DAG spec.
+  // Propose the edit as a pull request: the spec in the editor goes to git, and
+  // nothing is saved here. A git-managed workflow refuses a save (409), so
+  // saving first would stop the proposal; and git's definition stays in force
+  // until the PR merges and the pull brings it back.
   const onSyncGit = async () => {
     if (!id) return;
-    setBusy(true);
     setError(null);
     setPrUrl(null);
+    // The server refuses a proposal that renames (422); the name field is not
+    // sent at all, so a rename there would otherwise vanish without a word.
+    if (name.trim() && name.trim() !== loaded.current.name) {
+      setError(
+        `A proposal keeps the workflow's name ('${loaded.current.name}'): put the name field back. ` +
+          "To rename it, rename it in git, or create a new workflow.",
+      );
+      return;
+    }
+    setBusy(true);
     try {
-      await updateWorkflow(id, spec, name || undefined, description || undefined);
-      load();
-      const { pr_url } = await syncWorkflowToGit(id);
+      const { pr_url } = await syncWorkflowToGit(id, spec);
       setPrUrl(pr_url);
+      setDescNotProposed(description.trim() !== loaded.current.description.trim());
     } catch (e) {
       setError(errMsg(e));
     } finally {
@@ -293,7 +309,7 @@ export default function WorkflowEditor({ id }: { id?: string }) {
         <div style={{ flex: 1 }} />
         {!isNew && (
           <>
-            <button onClick={onSyncGit} disabled={busy} className="dy-btn" title="Save and open a pull request with this DAG">
+            <button onClick={onSyncGit} disabled={busy} className="dy-btn" title="Open a pull request with this DAG as edited here. It is not saved: the workflow changes when the pull request merges">
               Sync to Git
             </button>
             <button onClick={onRun} disabled={busy} className="dy-btn dy-btn-primary">
@@ -325,10 +341,11 @@ export default function WorkflowEditor({ id }: { id?: string }) {
       )}
       {prUrl && (
         <p style={{ marginBottom: 8 }}>
-          Pull request opened:{" "}
+          Pull request opened (nothing was saved here: the workflow changes when it merges):{" "}
           <a href={prUrl} target="_blank" rel="noreferrer">
             {prUrl}
           </a>
+          {descNotProposed && " The description is not part of the spec, so the change to it was not proposed."}
         </p>
       )}
 

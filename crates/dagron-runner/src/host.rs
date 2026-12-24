@@ -322,7 +322,7 @@ pub(crate) fn prepare(
         }
     }
 
-    Ok(ExecContext {
+    let mut ctx = ExecContext {
         command: job.command,
         timeout_secs: job.timeout_secs,
         docker_image: job.docker_image,
@@ -353,7 +353,20 @@ pub(crate) fn prepare(
         // dagron-api gives a runner no task of a run that is not trusted.
         confinement: None,
         stop: Stop::default(),
-    })
+        action_intent: None,
+    };
+    // The wall clock this host's executor holds the task to (its
+    // `timeout_secs`, or its command's default, under this host's ceiling),
+    // as an engine gives it: a step that makes one long call (a model, a
+    // tool) ends it in time to say which clock it ran out of.
+    let clock = ctx.wall_clock_secs().to_string();
+    ctx.env.retain(|v| v.name != "DAGRON_TASK_TIMEOUT_SECS");
+    ctx.env.push(dag::EnvVar {
+        name: "DAGRON_TASK_TIMEOUT_SECS".into(),
+        value: clock,
+        value_from: None,
+    });
+    Ok(ctx)
 }
 
 #[cfg(test)]
@@ -429,6 +442,39 @@ mod tests {
         assert_eq!((id.task_id.as_str(), id.fence, id.attempt), ("t1", 9, 2));
         assert_eq!(id.installation.as_deref(), Some("runner-test"));
         assert!(ctx.isolation.is_none() && ctx.confinement.is_none());
+    }
+
+    /// The task is told its wall clock, as an engine tells it: its own
+    /// `timeout_secs`, or its command's default (15 minutes for
+    /// `dagron-step-mcp`, 25 s otherwise), and not what the job carried.
+    #[test]
+    fn a_task_is_told_its_wall_clock_as_an_engine_tells_it() {
+        let clock = |ctx: &ExecContext| {
+            let set: Vec<_> = ctx
+                .env
+                .iter()
+                .filter(|v| v.name == "DAGRON_TASK_TIMEOUT_SECS")
+                .map(|v| v.value.clone())
+                .collect();
+            assert_eq!(set.len(), 1, "{set:?}");
+            set[0].clone()
+        };
+        let h = host(ExecutorKind::Local, Secrets::Server);
+        let mut mcp = job(vec![EnvVar {
+            name: "DAGRON_TASK_TIMEOUT_SECS".into(),
+            value: "1".into(),
+            value_from: None,
+        }]);
+        mcp.command = vec!["/usr/local/bin/dagron-step-mcp".into()];
+        mcp.timeout_secs = None;
+        let ctx = prepare(&h, mcp, &store).unwrap();
+        assert_eq!(clock(&ctx), ctx.wall_clock_secs().to_string());
+        assert_eq!(clock(&ctx), "900");
+        let mut own = job(vec![]);
+        own.timeout_secs = Some(30);
+        assert_eq!(clock(&prepare(&h, own, &store).unwrap()), "30");
+        let ctx = prepare(&h, job(vec![]), &store).unwrap();
+        assert_eq!(clock(&ctx), ctx.wall_clock_secs().to_string());
     }
 
     #[test]

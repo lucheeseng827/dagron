@@ -33,8 +33,8 @@
 //! | `DAGRON_MCP_STEP_ARGS` | JSON object of tool arguments (default `{}`) |
 //! | `DAGRON_MCP_STEP_ARGS_FILE` | read them from a file instead (`-` = stdin) |
 //! | `DAGRON_MCP_STEP_OUTPUT` | write the result here instead of stdout |
-//! | `DAGRON_MCP_STEP_TIMEOUT_SECS` | whole-exchange deadline (default 300) |
-//! | `DAGRON_TASK_TIMEOUT_SECS` | set by the engine: the task's wall clock. Where it is shorter than the step's own deadline the step says so as it starts ([`step_deadline`]) |
+//! | `DAGRON_MCP_STEP_TIMEOUT_SECS` | whole-exchange deadline (default: the task's clock, else 300) |
+//! | `DAGRON_TASK_TIMEOUT_SECS` | set by the engine, or the runner that runs the task: its wall clock. Where it is shorter than the step's own deadline the step says so as it starts; where the step sets no deadline of its own, it ends a long call ([`step_deadline`]) |
 
 pub mod gateway;
 
@@ -60,6 +60,10 @@ pub const CLIENT_NAME: &str = "dagron-step-mcp";
 /// doing real work; bounded, because a task that hangs forever is worse than one
 /// that fails — the engine can retry a failure.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 300;
+
+/// How far past its task's clock a step that sets no deadline of its own puts
+/// its deadline, so that the engine's kill (a timeout) ends a long call first.
+pub const TASK_CLOCK_GRACE_SECS: u64 = 30;
 
 /// Where a step's tool call goes.
 ///
@@ -206,11 +210,19 @@ fn kind_of(v: &Value) -> &'static str {
 /// shorter one its task is held to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bound {
-    /// `DAGRON_MCP_STEP_TIMEOUT_SECS`, or its default.
+    /// `DAGRON_MCP_STEP_TIMEOUT_SECS`, or its default where the task has no
+    /// clock.
     Step,
     /// The task's wall clock (`DAGRON_TASK_TIMEOUT_SECS`) is the shorter: the
     /// engine kills a call that outlasts it.
     Task {
+        /// The task's wall clock, in seconds.
+        task_secs: u64,
+    },
+    /// `DAGRON_MCP_STEP_TIMEOUT_SECS` is unset and the task's wall clock is no
+    /// shorter than the step's default: the step's deadline is set past that
+    /// clock, so the engine kills a call that outlasts it. Nothing to say.
+    TaskClock {
         /// The task's wall clock, in seconds.
         task_secs: u64,
     },
@@ -221,34 +233,45 @@ impl Bound {
     /// the one a workflow author can do something about.
     pub fn explain(&self) -> Option<String> {
         match self {
-            Bound::Step => None,
+            Bound::Step | Bound::TaskClock { .. } => None,
             Bound::Task { task_secs } => Some(format!(
                 "the task's timeout ({task_secs} s) is shorter than this step's own deadline: \
                  the engine kills a tool call that outlasts it; set `timeout_secs` on the task \
-                 for a call that needs longer (a task that sets none gets the engine's short default)"
+                 for a call that needs longer (a task that sets none gets 15 minutes, unless it \
+                 runs the step through a shell, which gets the engine's 25 s)"
             )),
         }
     }
 }
 
-/// The step's deadline in seconds (`DAGRON_MCP_STEP_TIMEOUT_SECS`, default
-/// 300), and which clock ends a long call: its own, or its task's where that
-/// is the shorter.
+/// The step's deadline in seconds, and which clock ends a long call: its own,
+/// or its task's.
 ///
 /// The engine tells a task the wall clock it holds it to
 /// (`DAGRON_TASK_TIMEOUT_SECS`). The step does not end its call early to
 /// pre-empt that clock: an exit of its own would be an ordinary failure, and
 /// a task that says `retry_on_timeout: false` would be retried; the engine's
-/// kill is a timeout. It says which clock is the shorter as it starts, which
-/// reaches the task's log. An absent or unreadable task clock (an engine
-/// from before it was set, a runner that does not set it) is no clock.
+/// kill is a timeout. Where `DAGRON_MCP_STEP_TIMEOUT_SECS` is set, it is the
+/// step's deadline, and the step says as it starts when the task's clock is
+/// the shorter, which reaches the task's log. Where it is unset, a task clock
+/// no shorter than the default (300 s) bounds the call: the step's deadline
+/// is [`TASK_CLOCK_GRACE_SECS`] past it, so a task given the engine's
+/// 15-minute default for this step gets the 15 minutes. A shorter task clock
+/// keeps the 300 s deadline, and is said. An absent or unreadable task clock
+/// (an engine from before it was set, a runner that does not set it) is no
+/// clock, and the deadline is 300 s.
 pub fn step_deadline(step: Option<String>, task: Option<String>) -> Result<(u64, Bound)> {
+    let unset = step.is_none();
     let own = parse_timeout_secs(step)?;
     let task_secs = task
         .and_then(|t| t.trim().parse::<u64>().ok())
         .filter(|n| *n > 0);
     Ok(match task_secs {
         Some(task_secs) if task_secs < own => (own, Bound::Task { task_secs }),
+        Some(task_secs) if unset => (
+            task_secs.saturating_add(TASK_CLOCK_GRACE_SECS),
+            Bound::TaskClock { task_secs },
+        ),
         _ => (own, Bound::Step),
     })
 }
@@ -757,9 +780,9 @@ mod tests {
         assert!(e.contains(">= 1"), "got: {e}");
     }
 
-    /// The step keeps its own deadline whatever its task's clock (its own
-    /// exit would be a failure, not a timeout), and says when the task's is
-    /// the shorter.
+    /// The step keeps its own deadline where one is set (its own exit would
+    /// be a failure, not a timeout), and says when the task's is the shorter;
+    /// with none set, a long task clock bounds the call.
     #[test]
     fn the_step_keeps_its_deadline_and_says_when_its_task_s_clock_is_shorter() {
         let s = |v: &str| Some(v.to_string());
@@ -768,6 +791,20 @@ mod tests {
         assert_eq!(step_deadline(s("60"), s("600")).unwrap(), (60, Bound::Step));
         assert_eq!(step_deadline(s("60"), s("60")).unwrap(), (60, Bound::Step));
         assert_eq!(step_deadline(s("60"), s("59")).unwrap(), (60, Bound::Task { task_secs: 59 }));
+        // Unset: a task clock no shorter than the default bounds the call, the
+        // step's own deadline past it, so the engine's kill (a timeout) ends a
+        // long call. The 15-minute default for this step gets 15 minutes.
+        assert_eq!(
+            step_deadline(None, s("900")).unwrap(),
+            (900 + TASK_CLOCK_GRACE_SECS, Bound::TaskClock { task_secs: 900 })
+        );
+        assert_eq!(
+            step_deadline(None, s("300")).unwrap(),
+            (300 + TASK_CLOCK_GRACE_SECS, Bound::TaskClock { task_secs: 300 })
+        );
+        assert_eq!(Bound::TaskClock { task_secs: 900 }.explain(), None);
+        // Set: the step's own deadline holds, even under a longer task clock.
+        assert_eq!(step_deadline(s("300"), s("900")).unwrap(), (300, Bound::Step));
         for unread in [None, s(""), s("0"), s("soon")] {
             assert_eq!(step_deadline(None, unread).unwrap(), (DEFAULT_TIMEOUT_SECS, Bound::Step));
         }

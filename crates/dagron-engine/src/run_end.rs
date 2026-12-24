@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use dagron_core::db::{self, OutboxSink};
 use dagron_core::models::OutboxEvent;
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 use tracing::{debug, info, warn};
 
 use crate::hooks::RunSink;
@@ -264,20 +264,57 @@ pub(crate) async fn register(pool: &db::Pool, parts: &[Part]) -> anyhow::Result<
     Ok(())
 }
 
-/// A worker for each of `parts`, until the process ends. `ended` is how the
-/// reconcile loop says that a run has ended, so that its end is done at once
-/// rather than at the next look.
-pub(crate) fn spawn(pool: db::Pool, parts: Vec<Part>, ended: Arc<Notify>) {
+/// A worker for each of `parts`, until the engine stops ([`Workers::finish`]).
+/// `ended` is how the reconcile loop says that a run has ended, so that its
+/// end is done at once rather than at the next look.
+pub(crate) fn spawn(pool: db::Pool, parts: Vec<Part>, ended: Arc<Notify>) -> Workers {
+    let (stop, stopping) = watch::channel(false);
+    let mut handles = Vec::with_capacity(parts.len());
     for part in parts {
-        let (pool, ended) = (pool.clone(), Arc::clone(&ended));
+        let (pool, ended, stopping) = (pool.clone(), Arc::clone(&ended), stopping.clone());
         info!(sink = part.sink().name, "end-of-run worker started");
-        tokio::spawn(async move { work(pool, part, ended).await });
+        handles.push(tokio::spawn(async move {
+            work(pool, part, ended, stopping).await
+        }));
+    }
+    Workers { stop, handles }
+}
+
+/// The workers [`spawn`] started. An engine that stops asks them to finish
+/// ([`Workers::finish`]) before it closes its pool: a one-shot run's ends are
+/// done by the engine that ran it, not left owed to one that may never come,
+/// and no worker is still draining when the pool is closed under it.
+pub(crate) struct Workers {
+    stop: watch::Sender<bool>,
+    handles: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Workers {
+    /// Ask each worker to stop once it has done what its part owes now, and
+    /// wait for that up to `within`. As it finishes, each worker is the only
+    /// drainer of its part in this engine, so no end is claimed by a drainer
+    /// that is going away and left to its lease. Returns whether every worker
+    /// finished in time; any that did not are stopped where they are, and the
+    /// ends they held are done by the next engine once their leases lapse.
+    pub(crate) async fn finish(self, within: Duration) -> bool {
+        let _ = self.stop.send(true);
+        let deadline = tokio::time::Instant::now() + within;
+        let mut finished = true;
+        for mut handle in self.handles {
+            if finished && tokio::time::timeout_at(deadline, &mut handle).await.is_ok() {
+                continue;
+            }
+            finished = false;
+            handle.abort();
+        }
+        finished
     }
 }
 
-async fn work(pool: db::Pool, part: Part, ended: Arc<Notify>) {
+async fn work(pool: db::Pool, part: Part, ended: Arc<Notify>, mut stopping: watch::Receiver<bool>) {
     let sink = part.sink();
-    loop {
+    // Until the engine asks it to stop, or is gone without asking.
+    while !*stopping.borrow() {
         // Asked for before the claim, so that an end committed while it runs
         // wakes the wait after it.
         let woken = ended.notified();
@@ -294,7 +331,37 @@ async fn work(pool: db::Pool, part: Part, ended: Arc<Notify>) {
             tokio::select! {
                 _ = &mut woken => {}
                 _ = tokio::time::sleep(IDLE) => {}
+                changed = stopping.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
             }
+        }
+    }
+    // The engine is stopping: what this part owes now is done before it goes.
+    // An end that fails is tried again after a backoff, so not again here.
+    match drain_all(&pool, &part).await {
+        Ok(0) => {}
+        Ok(n) => info!(
+            sink = sink.name,
+            ends = n,
+            "end-of-run work done as the engine stops"
+        ),
+        Err(e) => {
+            warn!(error = %e, sink = sink.name, "end-of-run drain failed as the engine stops")
+        }
+    }
+}
+
+/// [`drain_once`] until nothing of `part`'s is left to claim now. Returns how
+/// many were claimed in all.
+pub(crate) async fn drain_all(pool: &db::Pool, part: &Part) -> anyhow::Result<usize> {
+    let mut total = 0;
+    loop {
+        match drain_once(pool, part).await? {
+            0 => return Ok(total),
+            n => total += n,
         }
     }
 }
@@ -827,6 +894,62 @@ mod tests {
 
         pool.close().await;
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// The ends written while every worker waits idle are done by the workers
+    /// finishing as the engine stops, not left owed: each finishes its own
+    /// part, and none is left draining once `finish` returns.
+    #[tokio::test]
+    #[cfg(feature = "ops")]
+    async fn a_stopping_engine_s_workers_do_what_is_owed_before_they_go() {
+        const QUICK: &str = "name: quick\ntasks:\n- name: a\n  command: [\"true\"]\n";
+        let (pool, path) = temp_pool().await;
+        let parts = vec![Part::Notify, Part::Conversations];
+        register(&pool, &parts).await.unwrap();
+        // Never told a run has ended: what the workers do is their first look
+        // (nothing yet), then the stop.
+        let workers = spawn(pool.clone(), parts, Arc::new(Notify::new()));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let dag = crate::dag::DagGraph::from_yaml(QUICK).unwrap();
+        let mut runs = Vec::new();
+        for _ in 0..(BATCH + 3) {
+            let run = db::create_run(&pool, &dag, QUICK).await.unwrap();
+            assert!(db::cancel_run(&pool, &run).await.unwrap().is_some());
+            runs.push(run);
+        }
+
+        let asked = std::time::Instant::now();
+        assert!(workers.finish(Duration::from_secs(10)).await, "in time");
+        assert!(
+            asked.elapsed() < IDLE,
+            "at once, not at the next look: {:?}",
+            asked.elapsed()
+        );
+        for run in &runs {
+            for sink in [NOTIFY.name, CONVERSATIONS.name] {
+                assert_eq!(
+                    rows(&pool, sink, run).await,
+                    [("delivered".to_string(), 0)],
+                    "{sink}"
+                );
+            }
+        }
+
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A worker that cannot finish in time is stopped where it is, and said so.
+    #[tokio::test]
+    async fn workers_that_do_not_finish_in_time_are_stopped() {
+        let (stop, _) = watch::channel(false);
+        let hung = tokio::spawn(std::future::pending::<()>());
+        let workers = Workers {
+            stop,
+            handles: vec![hung],
+        };
+        assert!(!workers.finish(Duration::from_millis(50)).await);
     }
 
     #[test]

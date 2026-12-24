@@ -42,7 +42,7 @@ spec:
       {{- end }}
       containers:
         - name: gitops
-          image: {{ include "dagron.image" (dict "image" $.Values.gitops.image "root" $) | quote }}
+          image: {{ include "dagron.image" (dict "image" $.Values.gitops.image "tag" true "root" $) | quote }}
           imagePullPolicy: {{ .Values.gitops.imagePullPolicy }}
           securityContext:
             allowPrivilegeEscalation: false

@@ -313,6 +313,13 @@ async fn a_claim_takes_its_labels_ready_tasks_and_a_heartbeat_says_which_to_stop
         assert!(env
             .iter()
             .any(|e| e["name"] == "DAGRON_RUN_ID" && e["value"] == run.as_str()));
+        // R6: the attempt's key, as an engine gives it.
+        let key = format!("{run}:{task}:1");
+        assert!(
+            env.iter()
+                .any(|e| e["name"] == "DAGRON_IDEMPOTENCY_KEY" && e["value"] == key.as_str()),
+            "{env:?}"
+        );
         held.push(Held {
             task_id: task.to_string(),
             fence: version,
@@ -367,6 +374,7 @@ async fn a_result_is_kept_once_under_its_fence_for_an_engine_to_apply() {
         exit_code: Some(1),
         output: "it failed".into(),
         retryable: true,
+        end_unconfirmed: Some(false),
     };
 
     let (status, _) = body(
@@ -576,6 +584,282 @@ async fn a_session_whose_lease_lapses_has_its_tasks_taken_back() {
     );
 }
 
+/// A runner cut off from dagron-api fences itself and says nothing; its
+/// session lapses unheard. The sweep hands the task on, counting a lost
+/// worker, to the next session under the next fence, and a result sent late
+/// under the first claim (one a runner without the fence would send) is
+/// refused: the task is the second's.
+#[tokio::test]
+async fn a_lapsed_session_s_task_goes_on_under_a_new_fence_and_its_late_word_is_refused() {
+    let Some(state) = test_state("runner-fenced").await else {
+        return;
+    };
+    let label = class();
+    let (_, token) = runner(&state, &label).await;
+    let first = session(&state, &token, 1, Secrets::Server).await;
+    run_of(
+        &state,
+        &label,
+        "  - name: t\n    command: [\"sleep\", \"600\"]\n",
+    )
+    .await;
+    let claimed = claim_now(&state, &token, &first).await;
+    let task = claimed["tasks"][0]["task_id"].as_str().unwrap().to_string();
+    let fence = claimed["tasks"][0]["fence"].as_i64().unwrap();
+    let lost = |state: AppState, task: String| async move {
+        sqlx::query_scalar::<_, i32>("SELECT lost_workers FROM task_runs WHERE id = $1")
+            .bind(task)
+            .fetch_one(&state.write_pool)
+            .await
+            .unwrap()
+    };
+    let before = lost(state.clone(), task.clone()).await;
+
+    // Not a word from the runner: its session lapses, and is swept.
+    sqlx::query(
+        "UPDATE runner_sessions SET lease_expires_at = '2000-01-01T00:00:00+00:00' WHERE id = $1",
+    )
+    .bind(&first)
+    .execute(&state.write_pool)
+    .await
+    .unwrap();
+    db::recover_expired_sessions(&state.write_pool)
+        .await
+        .unwrap();
+    assert_eq!(row(&state, &task).await.0, "ready");
+    assert_eq!(lost(state.clone(), task.clone()).await, before + 1, "a lost worker counted");
+
+    let second = session(&state, &token, 1, Secrets::Server).await;
+    let claimed = claim_now(&state, &token, &second).await;
+    assert_eq!(claimed["tasks"][0]["task_id"].as_str(), Some(task.as_str()));
+    let next_fence = claimed["tasks"][0]["fence"].as_i64().unwrap();
+    assert!(next_fence > fence, "a fence past the first's: {fence} then {next_fence}");
+
+    let late = |session_id: &str| Report {
+        session_id: session_id.to_string(),
+        fence,
+        outcome: Outcome::Succeeded,
+        exit_code: Some(0),
+        output: "late".into(),
+        retryable: true,
+        end_unconfirmed: Some(false),
+    };
+    // In the lapsed session: gone. Under the old fence in the live one: not
+    // the task's claim any more.
+    for (session_id, refused) in [(&first, StatusCode::GONE), (&second, StatusCode::CONFLICT)] {
+        let (status, said) = body(
+            result(
+                State(state.clone()),
+                Path(task.clone()),
+                bearer(&token),
+                Json(late(session_id)),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, refused, "{said}");
+    }
+    let (status, by, held_by, version, _) = row(&state, &task).await;
+    assert_eq!(
+        (status.as_str(), by.is_some(), held_by.as_deref(), version),
+        ("running", true, Some(second.as_str()), next_fence),
+        "still the second session's"
+    );
+}
+
+/// R2: a task whose runner is lost every time it runs it is failed at
+/// `DAGRON_LOST_WORKER_LIMIT`, saying why in its output and its log, instead
+/// of handed out for ever.
+#[tokio::test]
+async fn a_task_whose_runner_is_lost_every_time_fails_at_the_limit() {
+    let Some(state) = test_state("runner-poison").await else {
+        return;
+    };
+    let label = class();
+    let (_, token) = runner(&state, &label).await;
+    run_of(
+        &state,
+        &label,
+        "  - name: t\n    command: [\"sleep\", \"600\"]\n",
+    )
+    .await;
+    let limit = dagron_core::db::lost_worker_limit();
+    let mut task = String::new();
+    for lost in 1..=limit {
+        let session_id = session(&state, &token, 1, Secrets::Server).await;
+        let claimed = claim_now(&state, &token, &session_id).await;
+        task = claimed["tasks"][0]["task_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("loss {lost}: the task is handed out again: {claimed}"))
+            .to_string();
+        // The runner streamed some of the task's log before it went.
+        sqlx::query("UPDATE task_runs SET log = 'step 1 of 3\n' WHERE id = $1")
+            .bind(&task)
+            .execute(&state.write_pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE runner_sessions SET lease_expires_at = '2000-01-01T00:00:00+00:00' WHERE id = $1",
+        )
+        .bind(&session_id)
+        .execute(&state.write_pool)
+        .await
+        .unwrap();
+        db::recover_expired_sessions(&state.write_pool)
+            .await
+            .unwrap();
+    }
+    let (status, output, lost): (String, Option<String>, i32) = sqlx::query_as(
+        "SELECT status, output, lost_workers FROM task_runs WHERE id = $1",
+    )
+    .bind(&task)
+    .fetch_one(&state.write_pool)
+    .await
+    .unwrap();
+    assert_eq!((status.as_str(), i64::from(lost)), ("failed", limit));
+    assert!(
+        output
+            .unwrap_or_default()
+            .contains(&format!("its worker was lost {limit} times")),
+        "the task says why it failed"
+    );
+    let log: Option<String> = sqlx::query_scalar("SELECT log FROM task_runs WHERE id = $1")
+        .bind(&task)
+        .fetch_one(&state.write_pool)
+        .await
+        .unwrap();
+    let log = log.unwrap_or_default();
+    assert!(
+        log.starts_with("step 1 of 3\n") && log.contains(&format!("its worker was lost {limit} times")),
+        "the log the views prefer says why too: {log:?}"
+    );
+    let next = session(&state, &token, 1, Secrets::Server).await;
+    let claimed = claim_now(&state, &token, &next).await;
+    assert!(
+        claimed["tasks"]
+            .as_array()
+            .is_none_or(|tasks| tasks.iter().all(|t| t["task_id"].as_str() != Some(task.as_str()))),
+        "nobody is handed it again: {claimed}"
+    );
+}
+
+/// R2 against a late result: the sweep picks a lapsed session's task at its
+/// last lost worker, and the runner's result comes in before the sweep fails
+/// it (the route takes a lapsed session's word while its row exists). The
+/// task is left for that result, not failed for a lost worker: the sweep is
+/// held on the task's row while the result is kept, then let go.
+#[tokio::test]
+async fn a_result_kept_after_the_sweep_picked_the_task_keeps_it_from_failing() {
+    let Some(state) = test_state("runner-late-result").await else {
+        return;
+    };
+    let label = class();
+    let (_, token) = runner(&state, &label).await;
+    let session_id = session(&state, &token, 1, Secrets::Server).await;
+    run_of(
+        &state,
+        &label,
+        "  - name: t\n    command: [\"sleep\", \"600\"]\n",
+    )
+    .await;
+    let claimed = claim_now(&state, &token, &session_id).await;
+    let task = claimed["tasks"][0]["task_id"].as_str().unwrap().to_string();
+    let fence = claimed["tasks"][0]["fence"].as_i64().unwrap();
+    let limit = dagron_core::db::lost_worker_limit();
+    let last = i32::try_from(limit - 1).unwrap();
+    sqlx::query("UPDATE task_runs SET lost_workers = $2 WHERE id = $1")
+        .bind(&task)
+        .bind(last)
+        .execute(&state.write_pool)
+        .await
+        .unwrap();
+
+    // Hold the task's row first, so that no sweep, this test's or another's,
+    // can fail it before the result is in.
+    let mut hold = state.write_pool.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *hold)
+        .await
+        .unwrap();
+    sqlx::query("SELECT 1 FROM task_runs WHERE id = $1 FOR UPDATE")
+        .bind(&task)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE runner_sessions SET lease_expires_at = '2000-01-01T00:00:00+00:00' WHERE id = $1",
+    )
+    .bind(&session_id)
+    .execute(&state.write_pool)
+    .await
+    .unwrap();
+
+    // The sweep picks the task (no result yet) and waits on its row.
+    let sweep = tokio::spawn({
+        let pool = state.write_pool.clone();
+        async move { db::recover_expired_sessions(&pool).await }
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                             WHERE $1 = ANY (pg_blocking_pids(pid))
+                               AND query LIKE '%RETURNING lost_workers%')",
+        )
+        .bind(holder)
+        .fetch_one(&state.write_pool)
+        .await
+        .unwrap();
+        if waiting {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline && !sweep.is_finished(),
+            "the sweep never came to fail the task"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // The runner's result is kept meanwhile, as the route keeps it.
+    sqlx::query(
+        "INSERT INTO runner_results
+             (task_id, fence, claimed_by, status, exit_code, output, created_at, retryable)
+         SELECT id, version, claimed_by, 'succeeded', 0, 'done', $2, true
+           FROM task_runs WHERE id = $1",
+    )
+    .bind(&task)
+    .bind(chrono::Utc::now().to_rfc3339())
+    .execute(&state.write_pool)
+    .await
+    .unwrap();
+    hold.rollback().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(20), sweep)
+        .await
+        .expect("the sweep ends")
+        .unwrap()
+        .unwrap();
+
+    let (status, output, lost): (String, Option<String>, i32) = sqlx::query_as(
+        "SELECT status, output, lost_workers FROM task_runs WHERE id = $1",
+    )
+    .bind(&task)
+    .fetch_one(&state.write_pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (status.as_str(), lost),
+        ("running", last),
+        "left for its result, its loss not counted: {output:?}"
+    );
+    assert!(!output.unwrap_or_default().contains("its worker was lost"));
+    let (_, by, held_by, version, _) = row(&state, &task).await;
+    assert_eq!(
+        (by.is_some(), held_by.as_deref(), version),
+        (true, Some(session_id.as_str()), fence),
+        "still held under the claim its result was kept for"
+    );
+}
+
 #[tokio::test]
 async fn a_claim_the_runner_never_heard_of_is_given_back_with_its_attempt() {
     let Some(state) = test_state("runner-orphan").await else {
@@ -750,6 +1034,111 @@ async fn a_task_s_log_is_kept_while_its_claim_holds() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::CONFLICT);
+}
+
+/// R5: a runner says a task's result only once its log is in, so a session
+/// whose lease has lapsed has its task's log kept while the task is still
+/// held under its claim, as its result is. Under a fence the task has moved
+/// past the log is refused, and text Postgres will not store is refused for
+/// good, with 422 and not 500.
+#[tokio::test]
+async fn a_lapsed_session_s_log_is_kept_while_its_claim_holds() {
+    let Some(state) = test_state("runner-logs-lapsed").await else {
+        return;
+    };
+    let label = class();
+    let (_, token) = runner(&state, &label).await;
+    let session_id = session(&state, &token, 1, Secrets::Server).await;
+    run_of(&state, &label, "  - name: t\n    command: [\"true\"]\n").await;
+    let claimed = claim_now(&state, &token, &session_id).await;
+    let task = claimed["tasks"][0]["task_id"].as_str().unwrap().to_string();
+    let fence = claimed["tasks"][0]["fence"].as_i64().unwrap();
+    let send = |seq: u64, fence: i64, text: &'static str| {
+        let (state, task, token, session_id) = (
+            state.clone(),
+            task.clone(),
+            token.clone(),
+            session_id.clone(),
+        );
+        async move {
+            body(
+                logs(
+                    State(state),
+                    Path((task, seq)),
+                    bearer(&token),
+                    Json(LogSegment {
+                        session_id,
+                        fence,
+                        text: text.into(),
+                        reset: false,
+                    }),
+                )
+                .await,
+            )
+            .await
+        }
+    };
+    let log = || async {
+        sqlx::query_scalar::<_, Option<String>>("SELECT log FROM task_runs WHERE id = $1")
+            .bind(&task)
+            .fetch_one(&state.write_pool)
+            .await
+            .unwrap()
+    };
+
+    // The session's lease lapses before the sweep takes it. Other tests sweep
+    // the same database, and a sweep takes back a lapsed session's task that
+    // has no result: a result row that no engine applies keeps every sweep
+    // away from this one, as a result that waits for its log would not.
+    sqlx::query(
+        "INSERT INTO runner_results (task_id, fence, claimed_by, status, created_at)
+         SELECT id, version, claimed_by, 'succeeded', $2 FROM task_runs WHERE id = $1",
+    )
+    .bind(&task)
+    .bind(chrono::Utc::now().to_rfc3339())
+    .execute(&state.write_pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE runner_sessions SET lease_expires_at = '2000-01-01T00:00:00+00:00' WHERE id = $1",
+    )
+    .bind(&session_id)
+    .execute(&state.write_pool)
+    .await
+    .unwrap();
+    let (status, said) = send(0, fence, "hello\n").await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{said}");
+    assert_eq!(log().await.as_deref(), Some("hello\n"));
+
+    // Text Postgres will not store: refused for good, the log as it was.
+    let (status, said) = send(1, fence, "a\0b\n").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{said}");
+    assert_eq!(said["title"], "Not storable");
+    assert_eq!(log().await.as_deref(), Some("hello\n"));
+
+    // The task moves on past the fence: the log is not the session's to add to.
+    sqlx::query("UPDATE task_runs SET version = version + 1 WHERE id = $1")
+        .bind(&task)
+        .execute(&state.write_pool)
+        .await
+        .unwrap();
+    let (status, said) = send(1, fence, "bye\n").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{said}");
+    assert_eq!(log().await.as_deref(), Some("hello\n"));
+
+    // Once the session's row is gone, so is the session.
+    sqlx::query("DELETE FROM runner_sessions WHERE id = $1")
+        .bind(&session_id)
+        .execute(&state.write_pool)
+        .await
+        .unwrap();
+    let (status, said) = send(1, fence + 1, "bye\n").await;
+    assert_eq!(status, StatusCode::GONE, "{said}");
+    sqlx::query("DELETE FROM runner_results WHERE task_id = $1")
+        .bind(&task)
+        .execute(&state.write_pool)
+        .await
+        .unwrap();
 }
 
 /// A runner that did not hear the answer to a segment sends it again, and a
@@ -1677,6 +2066,45 @@ async fn a3_a_held_conversation_starts_one_run_per_step() {
     assert_eq!(ended.payload["workflow"], workflow.as_str());
 }
 
+/// A conversation's own spec is the agent's, and is refused as it is asked
+/// for, 422 with what to set, where engines are up and none runs work that is
+/// not trusted; once one that does is up, the same step makes its run. On a
+/// database of its own, as an engine's row there would refuse other tests'.
+#[tokio::test]
+async fn a_conversation_s_own_run_is_refused_where_no_engine_up_confines() {
+    use crate::routes::control::isolation_floor_tests::{engine_up, OwnState};
+    let Some(own) = OwnState::new("runner-floor").await else { return };
+    let state = &own.state;
+    let a = agent();
+    let token = agent_runner(state, &a).await;
+    let id = waiting(state, &a).await;
+    let (_, s) = open_for(state, &token, &[&a]).await;
+    let session = s["session_id"].as_str().unwrap().to_string();
+    let claimed = claim_now(state, &token, &session).await;
+    let fence = claimed["activations"][0]["conversation"]["version"].as_i64().unwrap();
+    db::put_agent(&state.write_pool, &a, &dagron_core::agent::AgentSpec::default(), Some("user:admin"))
+        .await
+        .unwrap();
+    let own_spec = ConversationRun {
+        fence,
+        step_key: "1.0:task".into(),
+        yaml: Some(r#"{"name": "own", "tasks": [{"name": "t", "command": ["echo", "x"]}]}"#.into()),
+        ..Default::default()
+    };
+
+    engine_up(state, "e1", false).await;
+    let (status, refused) = start_run(state, &token, &id, own_spec.clone()).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert_eq!(refused["title"], "Run refused", "{refused}");
+    let detail = refused["detail"].as_str().unwrap();
+    assert!(detail.contains("DAGRON_UNTRUSTED_ISOLATION_FLOOR") && detail.contains("agent"), "{detail}");
+
+    engine_up(state, "e2", true).await;
+    let (status, made) = start_run(state, &token, &id, own_spec).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    own.drop_database().await;
+}
+
 /// A8 through the runner: a held conversation's step asks its budget, is
 /// refused past it with a reason, and gives back what it spent; a stale
 /// fence asks nothing. An open build meters nothing, and says so.
@@ -1722,4 +2150,140 @@ async fn a8_a_step_asks_its_conversations_budget_through_the_runner() {
         let (status, open) = reserve(ask("1.0:llm", 800, fence)).await;
         assert_eq!((status, open), (StatusCode::OK, serde_json::json!({"metered": false})));
     }
+}
+
+/// R4: what a scaler asks the queue for is stamped (`runner_class_asks`),
+/// so its classes count as served while it asks; but only once its
+/// credential is accepted, and only for labels it is registered for.
+#[tokio::test]
+async fn a_scaler_s_queue_ask_is_stamped_for_the_classes_it_asked() {
+    use crate::routes::control::isolation_floor_tests::OwnState;
+    let Some(own) = OwnState::new("runner-asks").await else { return };
+    let state = &own.state;
+    let label = class();
+    let (runner_id, token) = runner(state, &label).await;
+    let ask = |labels: Option<String>| {
+        let (state, token) = (state.clone(), token.clone());
+        async move { body(queue(State(state), Query(QueueParams { labels }), bearer(&token)).await).await }
+    };
+    let asked_at = |class: String| {
+        let pool = state.write_pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>("SELECT asked_at FROM runner_class_asks WHERE runner_class = $1")
+                .bind(class)
+                .fetch_optional(&pool)
+                .await
+                .unwrap()
+        }
+    };
+
+    let (status, q) = ask(None).await;
+    assert_eq!(status, StatusCode::OK, "{q}");
+    assert!(asked_at(label.clone()).await.is_some(), "the runner's own label is stamped");
+
+    let other = class();
+    let (status, _) = ask(Some(other.clone())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(asked_at(other).await.is_none(), "a label it is not registered for is not stamped");
+
+    const LONG_AGO: &str = "2000-01-01T00:00:00+00:00";
+    sqlx::query("UPDATE runner_class_asks SET asked_at = $1 WHERE runner_class = $2")
+        .bind(LONG_AGO)
+        .bind(&label)
+        .execute(&state.write_pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE runners SET revoked_at = $1 WHERE id = $2")
+        .bind(chrono::Utc::now().to_rfc3339())
+        .bind(&runner_id)
+        .execute(&state.write_pool)
+        .await
+        .unwrap();
+    let (status, _) = ask(None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(asked_at(label).await.as_deref(), Some(LONG_AGO), "a revoked runner stamps nothing");
+    own.drop_database().await;
+}
+
+/// A run of one task in `class`, ready since long ago: the task's id.
+async fn unserved_task(state: &AppState, class: &str) -> String {
+    let run = run_of(state, class, "  - name: t\n    command: [\"true\"]\n").await;
+    let id: String = sqlx::query_scalar("SELECT id FROM task_runs WHERE run_id = $1")
+        .bind(&run)
+        .fetch_one(&state.write_pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE task_runs SET scheduled_at = '2000-01-01T00:00:00+00:00' WHERE id = $1")
+        .bind(&id)
+        .execute(&state.write_pool)
+        .await
+        .unwrap();
+    id
+}
+
+/// Fail what of `class` has been ready for 900 s, as the leader would once
+/// the class had been unserved that long.
+async fn fail_unserved(state: &AppState, class: &str) -> Vec<String> {
+    let cutoff = (chrono::Utc::now() - chrono::TimeDelta::seconds(900)).to_rfc3339();
+    db::fail_unserved_ready(&state.write_pool, class, &cutoff, "x", 900).await.unwrap().done
+}
+
+async fn finish_of(state: &AppState, task: &str) -> Vec<bool> {
+    sqlx::query_scalar("SELECT succeeded FROM task_finishes WHERE task_id = $1")
+        .bind(task)
+        .fetch_all(&state.write_pool)
+        .await
+        .unwrap()
+}
+
+/// R4: a scale-from-zero pool has no session while its VMs boot, and its
+/// scaler's asks keep its class served; once the asks stop, the class's
+/// ready task is failed, and its end queued.
+#[tokio::test]
+async fn a_class_a_scaler_asks_for_is_not_failed_until_its_asks_stop() {
+    use crate::routes::control::isolation_floor_tests::OwnState;
+    let Some(own) = OwnState::new("runner-unserved-asks").await else { return };
+    let state = &own.state;
+    let label = class();
+    let (_, token) = runner(state, &label).await;
+    let task = unserved_task(state, &label).await;
+    let (status, _) =
+        body(queue(State(state.clone()), Query(QueueParams { labels: None }), bearer(&token)).await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(fail_unserved(state, &label).await.is_empty(), "a scaler asking serves");
+    assert_eq!(row(state, &task).await.0, "ready");
+
+    sqlx::query("UPDATE runner_class_asks SET asked_at = '2000-01-01T00:00:00+00:00' WHERE runner_class = $1")
+        .bind(&label)
+        .execute(&state.write_pool)
+        .await
+        .unwrap();
+    assert_eq!(fail_unserved(state, &label).await, [task.clone()]);
+    assert_eq!(row(state, &task).await.0, "failed");
+    assert_eq!(finish_of(state, &task).await, [false]);
+    own.drop_database().await;
+}
+
+/// R4: a live session labelled with the class serves it; a draining one
+/// does not.
+#[tokio::test]
+async fn a_class_a_live_session_serves_is_not_failed_and_a_draining_one_does_not_serve() {
+    use crate::routes::control::isolation_floor_tests::OwnState;
+    let Some(own) = OwnState::new("runner-unserved-session").await else { return };
+    let state = &own.state;
+    let label = class();
+    let (_, token) = runner(state, &label).await;
+    let session_id = session(state, &token, 1, Secrets::Server).await;
+    let task = unserved_task(state, &label).await;
+    assert!(fail_unserved(state, &label).await.is_empty(), "a live session serves");
+
+    sqlx::query("UPDATE runner_sessions SET draining_at = $1 WHERE id = $2")
+        .bind(chrono::Utc::now().to_rfc3339())
+        .bind(&session_id)
+        .execute(&state.write_pool)
+        .await
+        .unwrap();
+    assert_eq!(fail_unserved(state, &label).await, [task.clone()]);
+    assert_eq!(finish_of(state, &task).await, [false]);
+    own.drop_database().await;
 }

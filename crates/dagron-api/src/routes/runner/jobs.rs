@@ -91,6 +91,17 @@ pub(crate) async fn prepare(
     ] {
         env.push(var(name, value));
     }
+    // As an engine gives it (R6): the same after a lost runner's recovery,
+    // new for a retry.
+    // A claim whose projection does not select the attempt gives no key:
+    // said, so the drift is seen.
+    match dagron_core::models::idempotency_key(task) {
+        Some(key) => env.push(var(dagron_core::models::IDEMPOTENCY_KEY_ENV, &key)),
+        None => tracing::warn!(
+            task_id = %task.id,
+            "the claim did not say which attempt this is: the task has no DAGRON_IDEMPOTENCY_KEY"
+        ),
+    }
     // A retry is handed the last checkpoint its task reported.
     if task.attempt > 0 {
         if let Some((uri, marker)) = db::task_checkpoint(pool, &task.id).await? {

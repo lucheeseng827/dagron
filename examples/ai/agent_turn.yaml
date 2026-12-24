@@ -1,7 +1,7 @@
 # One turn of a durable agent loop — register this, then run `agent_loop.yaml`.
 #
 #   # log in first — docs/HOWTO.md §2 writes the session to cookies.txt
-#   curl -fsS -b cookies.txt -X POST localhost:8080/api/workflows \
+#   curl -fsS -b cookies.txt -H 'Origin: http://localhost:8080' -X POST localhost:8080/api/workflows \
 #     -H 'content-type: application/json' \
 #     --data "$(jq -Rn --rawfile s examples/ai/agent_turn.yaml '{name:"agent-turn",spec:$s}')"
 #
@@ -71,8 +71,9 @@ tasks:
         DAGRON_MCP_STEP_OUTPUT="$DAGRON_ARTIFACTS/act.txt"
         dagron-step-mcp
     depends_on: [think]
-    # A tool call, and a first `npx -y` that downloads the server: longer
-    # than the engine's 25 s default, which would kill it mid-call.
+    # Run through `sh -c`, so the engine does not see `dagron-step-mcp` and its
+    # 15-minute default does not apply: hence `timeout_secs`. A tool call, and
+    # a first `npx -y` that downloads the server, outlast the 25 s default.
     timeout_secs: 120
     max_attempts: 3
     retry_delay_secs: 2

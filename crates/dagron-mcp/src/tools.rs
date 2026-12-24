@@ -1014,7 +1014,7 @@ human name (\"the nightly ETL\") and need an id — every other tool takes ids."
     t.push(tool(
         Access::Read,
         "dagron_list_steps",
-        "The steps this dagron knows (`csv-clean`, `sql-export`, `http-extract`, `file-fetch`, \
+        "The steps this dagron knows (`csv-clean`, `sql-export`, `sql-parity`, `http-extract`, `file-fetch`, \
 `connector`): each one's `with:` versions (`csv-clean@1` pins one), the keys its `with:` takes, \
 what it does, and the JSON Schema of its `with.recipe` where it takes one. Read this before \
 writing a `step:` task.",

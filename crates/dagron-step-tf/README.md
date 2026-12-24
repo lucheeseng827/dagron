@@ -234,7 +234,7 @@ OpenTofu 1.13 binary alone is 109 MiB), so copy it into the image that has yours
 
 ```dockerfile
 FROM your-task-image:1.2.3   # the one with terraform or tofu, and jq if you use iac-library
-COPY --from=mancube/dagron-step-tf:0.12 \
+COPY --from=mancube/dagron-step-tf:0.13 \
      /usr/local/bin/dagron-step-tf /usr/local/bin/dagron-step-tf
 ```
 

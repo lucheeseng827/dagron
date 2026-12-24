@@ -29,9 +29,11 @@ use crate::state::AppState;
 /// a single `disabled` flag would lose which one was meant.
 pub const STATES: [&str; 3] = ["active", "paused", "retired"];
 
-/// The states in which a workflow will not start a run.
+/// Whether a workflow in `state` may start a run: the one rule,
+/// `dagron_core::models::workflow_is_runnable`, which the datastore's
+/// checks ask too.
 pub fn is_runnable(state: &str) -> bool {
-    state == "active"
+    dagron_core::models::workflow_is_runnable(state)
 }
 
 /// Map a sqlx error to an opaque 500 — logged server-side, never returned, so a

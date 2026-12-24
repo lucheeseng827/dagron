@@ -120,6 +120,11 @@ pub struct TaskRow {
     /// `output_chars` is no offset into it.
     pub output_truncated: bool,
     pub scheduled_at: Option<String>,
+    /// When the latest attempt began: the time a worker claimed it. With
+    /// `finished_at`, how long that attempt took, from its claim to its end.
+    /// `null` until a worker claims the task, on a task none does (a gate, a
+    /// sensor, a cache hit), and again once a rerun or a clear resets it.
+    pub started_at: Option<String>,
     pub finished_at: Option<String>,
     /// Why a parked task is parked. Each park form keeps the row `running` with
     /// a NULL lease, so without these the console cannot tell "waiting on
@@ -130,6 +135,11 @@ pub struct TaskRow {
     pub wait_url: Option<String>,
     pub wait_dataset: Option<String>,
     pub sub_run_id: Option<String>,
+    /// The conversation a `repeat:` loop over a `type: workflow` task is
+    /// kept as (A2): each turn a journal step,
+    /// `GET /api/conversations/{id}/journal`. `null` on any other task.
+    #[sqlx(default)]
+    pub loop_conversation: Option<String>,
     /// Scheduling metadata worth seeing next to a task: the named pool it drew a
     /// slot from (#21), its dispatch priority (#25), and whether it was resolved
     /// from the memoization store instead of executed (#22) — the last of which
@@ -231,8 +241,8 @@ const RUN_TASK_ROWS_SQL: &str = "SELECT id, name, status, attempt,
              ELSE output END AS output,
         CAST(length(output) AS BIGINT) AS output_chars,
         COALESCE(length(output), 0) > 16384 AS output_truncated,
-        scheduled_at, finished_at,
-        wake_at, wait_url, wait_dataset, sub_run_id,
+        scheduled_at, started_at, finished_at,
+        wake_at, wait_url, wait_dataset, sub_run_id, loop_conversation,
         pool, priority, cache_hit, decided_by, decision_comment, stop_requested_at, fault_class,
         CASE WHEN status = 'ready' AND quota_wait_version = version
              THEN quota_wait_since END AS quota_wait_since,
@@ -558,8 +568,12 @@ pub(crate) const TRIGGER_REPO_SQL: &str =
 /// `order=started_asc` reads the oldest first, paged by `offset` alone: a
 /// cursor names a place in the newest-first order, so it is refused with
 /// it, and none is named.
+///
+/// Any caller this API authenticates reads every run: runs are not scoped
+/// ([`crate::auth::RUN_READS_SCOPED`], which [`crate::auth::may_name_holders`]
+/// follows).
 pub async fn list_runs(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
     Query(params): Query<ListParams>,
 ) -> Result<(axum::http::HeaderMap, Json<Vec<RunSummary>>), (StatusCode, String)> {
@@ -597,9 +611,13 @@ pub async fn list_runs(
         format!("${n}")
     });
     let bounds: String = bounds.iter().map(|b| format!(" AND {b}")).collect();
+    // The runs the intent path made that the caller does not read are not
+    // listed (`crate::readscope`), before the page's limit.
+    let scope = crate::readscope::ActionScope::of(&auth.0);
+    let scoped = crate::readscope::ActionScope::sql("wr.action_intent_id", n + 1);
     let sql = format!(
         "{SUMMARY_SELECT}
-         WHERE (CAST($1 AS TEXT) IS NULL OR wr.status = $1)
+         WHERE {scoped} AND (CAST($1 AS TEXT) IS NULL OR wr.status = $1)
            AND (CAST($2 AS TEXT) IS NULL OR d.name = $2)
            AND (CAST($3 AS TEXT) IS NULL OR {} = $3)
            AND (CAST($6 AS TEXT) IS NULL OR {TRIGGER_REPO_SQL} = $6)
@@ -624,6 +642,7 @@ pub async fn list_runs(
     for value in values {
         read = read.bind(value);
     }
+    read = crate::readscope::bind_scope!(read, scope);
     // A page that can hold only runs made before the read replica's horizon
     // is history, and read from the replica where one is named; the first
     // page, which holds the runs being made now, is the primary's.
@@ -660,23 +679,29 @@ pub struct SourcesParams {
 /// records name, the one with the latest run first. A run that names none (a
 /// schedule's, a person's) is of no repository, and is counted under none.
 pub async fn list_sources(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
     Query(params): Query<SourcesParams>,
 ) -> Result<Json<Vec<RunSource>>, StatusCode> {
     let limit = params.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-    let rows = sqlx::query_as::<_, RunSource>(&format!(
+    // A run the intent path made that the caller does not read is not
+    // counted (`crate::readscope`).
+    let scope = crate::readscope::ActionScope::of(&auth.0);
+    let sql = format!(
         "SELECT {TRIGGER_REPO_SQL} AS repo, count(*) AS runs, max(rt.created_at) AS last_run_at
            FROM run_triggers rt
-          WHERE rt.repo IS NOT NULL AND rt.repo <> ''
+           LEFT JOIN workflow_runs sw ON sw.id = rt.run_id
+          WHERE rt.repo IS NOT NULL AND rt.repo <> '' AND {}
           GROUP BY 1
           ORDER BY last_run_at DESC, repo
-          LIMIT $1"
-    ))
-    .bind(limit)
-    .fetch_all(&state.read_pool)
-    .await
-    .map_err(internal)?;
+          LIMIT $1",
+        crate::readscope::ActionScope::sql("sw.action_intent_id", 2)
+    );
+    let read = sqlx::query_as::<_, RunSource>(&sql).bind(limit);
+    let rows = crate::readscope::bind_scope!(read, scope)
+        .fetch_all(&state.read_pool)
+        .await
+        .map_err(internal)?;
     Ok(Json(rows))
 }
 
@@ -753,7 +778,7 @@ struct RefRunRow {
 /// the rest, or the whole as the name of a record that has no host. Each
 /// arm is one the index answers, so that no arm reads the table.
 pub async fn list_refs(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
     Query(params): Query<RefsParams>,
 ) -> Result<Json<Vec<RefRuns>>, StatusCode> {
@@ -764,11 +789,15 @@ pub async fn list_refs(
         .ok_or(StatusCode::BAD_REQUEST)?;
     let limit = params.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     let (host, name) = repo.split_once('/').unwrap_or(("", repo));
-    let rows = sqlx::query_as::<_, RefRunRow>(
+    // A run the intent path made that the caller does not read is not one
+    // of a ref's (`crate::readscope`).
+    let scope = crate::readscope::ActionScope::of(&auth.0);
+    let sql = format!(
         "WITH mine AS (
              SELECT rt.run_id, rt.ref, rt.pr, rt.sha, rt.actor, rt.event_id, rt.created_at
                FROM run_triggers rt
-              WHERE rt.ref IS NOT NULL AND rt.ref <> ''
+               LEFT JOIN workflow_runs mw ON mw.id = rt.run_id
+              WHERE rt.ref IS NOT NULL AND rt.ref <> '' AND {}
                 AND ((rt.forge_host = $1 AND rt.repo = $2)
                      OR (rt.forge_host IS NULL AND rt.repo = $3)
                      OR (rt.forge_host = '' AND rt.repo = $3))
@@ -800,14 +829,17 @@ pub async fn list_refs(
                 queued_at, admitted_at
            FROM runs
           ORDER BY at DESC, ref, name, id",
-    )
-    .bind(host)
-    .bind(name)
-    .bind(repo)
-    .bind(limit)
-    .fetch_all(&state.read_pool)
-    .await
-    .map_err(internal)?;
+        crate::readscope::ActionScope::sql("mw.action_intent_id", 5)
+    );
+    let read = sqlx::query_as::<_, RefRunRow>(&sql)
+        .bind(host)
+        .bind(name)
+        .bind(repo)
+        .bind(limit);
+    let rows = crate::readscope::bind_scope!(read, scope)
+        .fetch_all(&state.read_pool)
+        .await
+        .map_err(internal)?;
 
     let mut refs: Vec<RefRuns> = Vec::new();
     for row in rows {
@@ -838,6 +870,11 @@ pub async fn list_refs(
 }
 
 /// `GET /api/runs/:id` — one run plus its task rows. 404 if the run is unknown.
+///
+/// Read by any caller this API authenticates, as the list is: runs are not
+/// scoped ([`crate::auth::RUN_READS_SCOPED`]). Scoping them must decide
+/// [`crate::auth::may_name_holders`] too, where a refusal at
+/// `max_active_runs` names the runs holding it.
 pub async fn get_run(
     _auth: AuthUser,
     State(state): State<AppState>,
@@ -984,7 +1021,7 @@ pub struct RunSpecGroup {
 /// exists for. 400 only for a malformed request: no ids, or more than
 /// [`MAX_RUN_SPEC_IDS`].
 pub async fn get_run_specs(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
     Query(params): Query<RunSpecsParams>,
 ) -> Result<Json<Vec<RunSpecGroup>>, (StatusCode, String)> {
@@ -1007,17 +1044,21 @@ pub async fn get_run_specs(
         ));
     }
 
+    // A run the intent path made that the caller does not read is not there
+    // (`crate::readscope`).
+    let scope = crate::readscope::ActionScope::of(&auth.0);
     let sql = format!(
         "SELECT r.id, d.spec, d.name FROM workflow_runs r
          JOIN workflow_definitions d ON d.id = r.definition_id
-         WHERE r.id {}",
-        crate::db::in_list("$1")
+         WHERE r.id {} AND {}",
+        crate::db::in_list("$1"),
+        crate::readscope::ActionScope::sql("r.action_intent_id", 2)
     );
-    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(&sql)
-    .bind(crate::db::list(&ids))
-    .fetch_all(&state.read_pool)
-    .await
-    .map_err(|e| (internal(e), "db query failed".to_string()))?;
+    let read = sqlx::query_as(&sql).bind(crate::db::list(&ids));
+    let rows: Vec<(String, String, Option<String>)> = crate::readscope::bind_scope!(read, scope)
+        .fetch_all(&state.read_pool)
+        .await
+        .map_err(|e| (internal(e), "db query failed".to_string()))?;
 
     Ok(Json(group_run_specs(&ids, rows)))
 }
@@ -1348,11 +1389,13 @@ mod failure_summary_tests {
             output_chars: output.map(|o| o.chars().count() as i64),
             output_truncated: false,
             scheduled_at: None,
+            started_at: None,
             finished_at: finished_at.map(str::to_string),
             wake_at: None,
             wait_url: None,
             wait_dataset: None,
             sub_run_id: None,
+            loop_conversation: None,
             pool: None,
             priority: 0,
             cache_hit: false,

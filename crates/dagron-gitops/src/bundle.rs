@@ -222,6 +222,28 @@ mod tests {
         assert!(err.contains("bundle:plant-3/line-a@"), "{err}");
     }
 
+    /// A signed bundle may carry an action workflow, as dagron-api's bundle
+    /// API takes one: it is checked by its class's rules, not refused as a
+    /// workflow that cannot run as written, and a bad one refuses the bundle.
+    #[test]
+    fn a_bundle_carries_an_action_workflow() {
+        let action = include_str!("../../../examples/actions/k8s_scale.yaml");
+        let (s, keys) = signed(&[("a.yaml", GOOD_A), ("scale.yaml", action)]);
+        let (_, specs) = prepare(&s.0, &keys).unwrap();
+        let names: Vec<&str> = specs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["line_health", "k8s-scale"]);
+        let bad = action.replace(
+            "service_account: dagron-action-k8s-scale",
+            "service_account: default",
+        );
+        let (s, keys) = signed(&[("a.yaml", GOOD_A), ("scale.yaml", &bad)]);
+        let err = prepare(&s.0, &keys).unwrap_err();
+        assert!(
+            err.contains("scale.yaml:") && err.contains("not `default`"),
+            "{err}"
+        );
+    }
+
     #[test]
     fn two_files_claiming_one_workflow_name_are_refused() {
         let (s, keys) = signed(&[("one.yaml", GOOD_A), ("two.yaml", GOOD_A)]);

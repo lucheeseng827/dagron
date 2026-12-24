@@ -195,10 +195,21 @@ impl Client {
         session_id: &str,
         running: Vec<Held>,
     ) -> Result<HeartbeatAck, CallError> {
+        self.heartbeat_within(session_id, running, CALL_TIMEOUT).await
+    }
+
+    /// [`Client::heartbeat`], given up after `timeout`: a self-fencing
+    /// runner tries again soon rather than wait out a call that hangs.
+    pub async fn heartbeat_within(
+        &self,
+        session_id: &str,
+        running: Vec<Held>,
+        timeout: Duration,
+    ) -> Result<HeartbeatAck, CallError> {
         self.post(
             &format!("/runner/v1/sessions/{session_id}/heartbeat"),
             &Heartbeat { running, activations: Vec::new() },
-            CALL_TIMEOUT,
+            timeout,
         )
         .await
     }

@@ -236,7 +236,7 @@ try {
 
 // ── Applied ──────────────────────────────────────────────────────────────────
 
-const { AUTO_APPROVED_ARTIFACT, PLAN_SOURCE, appliedByRun, appliedOfSpec, approvalOf, approvalWords } = await import(
+const { AUTO_APPROVED_ARTIFACT, PLAN_SOURCE, appliedByRun, appliedOfSpec, approvalOf, approvalWords, isCheckSpec } = await import(
   "@/lib/state-applied"
 );
 const { listRuns } = await import("@/lib/dagron-api");
@@ -303,6 +303,27 @@ assert.deepEqual(appliedOfSpec(tagged).from, { kind: "restate", target: "prod", 
 assert.equal(appliedOfSpec("name: by-hand\ntasks:\n- { name: a, command: [\"true\"] }\n"), null, "no task names a model");
 assert.equal(appliedOfSpec("tasks: [unclosed"), null, "not YAML");
 assert.equal(appliedOfSpec("just a string"), null);
+
+// The check of a rebuild is submitted beside it and recorded under the same source. It
+// applied nothing, so the tab leaves its run out.
+const checkSpec = `name: state-check-prod
+tasks:
+- { name: stg_orders__check, command: [dagron-step-sql, parity], input: { checked_model: stg_orders } }
+`;
+assert.equal(appliedOfSpec(checkSpec), null);
+assert.equal(isCheckSpec(checkSpec), true);
+for (const other of [rebuildSpec, tagged, "tasks: [unclosed", "just a string", "name: x\ntasks: []\n"]) {
+  assert.equal(isCheckSpec(other), false, other.slice(0, 40));
+}
+
+// A move has a few tasks for each model, and names each model once.
+const moveSpec = `name: move
+tasks:
+- { name: events__export, command: [run], input: { model: events } }
+- { name: events__load, command: [run], input: { model: events } }
+- { name: daily__export, command: [run], input: { model: daily } }
+`;
+assert.deepEqual(appliedOfSpec(moveSpec).models, ["events", "daily"]);
 
 // Grouped specs (`GET /api/runs/specs`) come back per run; a run whose spec is
 // not a plan's is left out.

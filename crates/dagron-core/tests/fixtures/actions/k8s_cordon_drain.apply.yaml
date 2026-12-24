@@ -1,0 +1,219 @@
+name: action-apply
+parameters:
+  allow_local_storage: 'false'
+  intent_id: ''
+  node: ''
+  plan_digest: ''
+  plan_run: ''
+param_schema:
+  allow_local_storage:
+    required: true
+    description: Evict pods with an emptyDir or a generic ephemeral volume
+    type: bool
+  intent_id:
+    required: true
+    pattern: '[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}'
+    description: The intent this run is for
+  node:
+    required: true
+    pattern: '[a-z0-9]([a-z0-9.-]{0,61}[a-z0-9])?'
+    description: The node to drain
+  plan_digest:
+    required: true
+    pattern: '[0-9a-f]{64}'
+    description: The sha256 of the plan, as the intent recorded it
+  plan_run:
+    required: true
+    pattern: '[A-Za-z0-9-]{1,64}'
+    description: The plan run whose plan/plan.json this applies
+concurrency_key: k8s.cordon-drain
+templates: []
+tags:
+- action
+- k8s.cordon-drain
+- kubernetes
+run_timeout_secs: 3780
+max_active_runs: 1
+when_full: refuse
+tasks:
+- name: plan
+  depends_on: []
+  input: null
+  step: kube-action@1
+  with:
+    class: k8s.cordon-drain
+    intent: '{{ intent_id }}'
+    op: load-plan
+    plan:
+      digest: '{{ plan_digest }}'
+      run: '{{ plan_run }}'
+    target: k8s:node/{{ node }}
+  max_attempts: 1
+  retry_delay_secs: 0
+  timeout_secs: 120
+  docker_image: null
+  env: []
+  resources: null
+  service_account: null
+  priority: 0
+  isolation:
+    network: allow:dagron-action
+  artifact_api: true
+- name: approve
+  depends_on:
+  - plan
+  input: null
+  type: approval
+  approval_timeout_secs: 900
+  approval_on_timeout: reject
+  approval_message: 'k8s.cordon-drain on k8s:node/{{ node }}: apply the plan below? Its sha256 is {{ plan_digest }}.'
+  approval_show:
+  - plan/plan.json
+  binds:
+  - plan/plan.json
+  approvers:
+  - group:sre-oncall
+  not_triggerer: true
+  max_attempts: 1
+  retry_delay_secs: 0
+  timeout_secs: null
+  docker_image: null
+  env: []
+  resources: null
+  service_account: null
+  priority: 0
+- name: drift_check
+  depends_on:
+  - approve
+  input: null
+  step: kube-action@1
+  with:
+    approval: approve
+    class: k8s.cordon-drain
+    inputs:
+      allow_local_storage: '{{ allow_local_storage }}'
+      node: '{{ node }}'
+    intent: '{{ intent_id }}'
+    op: drift-check
+    target: k8s:node/{{ node }}
+  max_attempts: 1
+  retry_delay_secs: 0
+  timeout_secs: 120
+  docker_image: null
+  env: []
+  resources: null
+  service_account: dagron-action-k8s-cordon-drain
+  priority: 0
+  isolation:
+    network: allow:dagron-action
+  artifact_api: true
+- name: apply
+  depends_on:
+  - drift_check
+  input: null
+  step: kube-action@1
+  with:
+    approval: approve
+    class: k8s.cordon-drain
+    inputs:
+      allow_local_storage: '{{ allow_local_storage }}'
+      node: '{{ node }}'
+    intent: '{{ intent_id }}'
+    op: apply
+    plan:
+      digest: '{{ plan_digest }}'
+      run: '{{ plan_run }}'
+    target: k8s:node/{{ node }}
+    timeout_secs: 600
+  max_attempts: 1
+  retry_delay_secs: 0
+  timeout_secs: 780
+  docker_image: null
+  env: []
+  resources: null
+  service_account: dagron-action-k8s-cordon-drain
+  priority: 0
+  isolation:
+    network: allow:dagron-action
+  artifact_api: true
+- name: verify
+  depends_on:
+  - apply
+  input: null
+  step: kube-action@1
+  with:
+    checks:
+    - node_unschedulable
+    - no_evictable_pods
+    class: k8s.cordon-drain
+    inputs:
+      allow_local_storage: '{{ allow_local_storage }}'
+      node: '{{ node }}'
+    intent: '{{ intent_id }}'
+    op: verify
+    target: k8s:node/{{ node }}
+    timeout_secs: 600
+  max_attempts: 1
+  retry_delay_secs: 0
+  timeout_secs: 780
+  docker_image: null
+  env: []
+  resources: null
+  service_account: dagron-action-k8s-cordon-drain
+  priority: 0
+  isolation:
+    network: allow:dagron-action
+  artifact_api: true
+- name: rollback
+  depends_on:
+  - apply
+  - verify
+  input: null
+  step: kube-action@1
+  with:
+    class: k8s.cordon-drain
+    inputs:
+      allow_local_storage: '{{ allow_local_storage }}'
+      node: '{{ node }}'
+    intent: '{{ intent_id }}'
+    op: rollback
+    rollback: restore_snapshot
+    target: k8s:node/{{ node }}
+  trigger_rule: one_failed
+  max_attempts: 1
+  retry_delay_secs: 0
+  timeout_secs: 660
+  docker_image: null
+  env: []
+  resources: null
+  service_account: dagron-action-k8s-cordon-drain
+  priority: 0
+  isolation:
+    network: allow:dagron-action
+  artifact_api: true
+- name: record
+  depends_on: []
+  input: null
+  step: kube-action@1
+  with:
+    approval: approve
+    class: k8s.cordon-drain
+    intent: '{{ intent_id }}'
+    op: record
+    plan:
+      digest: '{{ plan_digest }}'
+      run: '{{ plan_run }}'
+    target: k8s:node/{{ node }}
+    workflow: k8s-cordon-drain
+  hook: on_exit
+  max_attempts: 1
+  retry_delay_secs: 0
+  timeout_secs: 120
+  docker_image: null
+  env: []
+  resources: null
+  service_account: null
+  priority: 0
+  isolation:
+    network: allow:dagron-action
+  artifact_api: true

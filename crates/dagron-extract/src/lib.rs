@@ -13,6 +13,9 @@
 //!   read by an existing connector image (Airbyte's protocol), each stream
 //!   landed as JSON lines.
 //!
+//! One lands nothing: `step: sql-parity` ([`parity`]), `dagron-step-sql`'s check
+//! that a relation holds the same rows on two stores.
+//!
 //! dagron-core checks a step task's `with:` by these rules wherever a workflow
 //! comes in (saved, synced, run), and each step reads its `with:` by the same
 //! ones as it starts. Like `dagron-recipe` for the clean step, this crate holds
@@ -21,6 +24,7 @@
 pub mod connector;
 pub mod fetch;
 pub mod http;
+pub mod parity;
 pub mod sql;
 
 /// What a `{{ … }}` placeholder becomes while a value is checked: text that is

@@ -230,6 +230,11 @@ const POLICY_REFUSAL: &str = "may not be used by this run";
 /// use (`dagron_core::confine::REFUSAL_MARK`), held to dagron's likewise.
 const CONFINED_REFUSAL: &str = "a run that is not trusted may not use";
 
+/// And dagron-api's `422` where engines are up and none of them runs work
+/// that is not trusted (`dagron_core::presence::REFUSAL_MARK`), held to
+/// dagron's likewise.
+const FLOOR_REFUSAL: &str = "no engine of this installation runs work that is not trusted";
+
 /// How dagron-api answered a submit.
 enum Answer {
     Run(String),
@@ -2077,6 +2082,12 @@ impl Dispatcher {
             // A run that is not trusted named what such a run may not use:
             // the pipeline's to change, and likewise no fault of the token.
             403 if body.contains(CONFINED_REFUSAL) => {
+                Answer::Refused(format!("dagron-api refused the run: {excerpt}"))
+            }
+            // A run that is not trusted, where no engine up runs such work:
+            // the operator's to change (DAGRON_UNTRUSTED_ISOLATION_FLOOR), and
+            // the commit is told why, as for a policy's refusal.
+            422 if body.contains(FLOOR_REFUSAL) => {
                 Answer::Refused(format!("dagron-api refused the run: {excerpt}"))
             }
             // A token problem is the operator's to fix, and events keep until
@@ -4209,6 +4220,24 @@ pub(crate) mod tests {
         );
         assert_eq!(CONFINED_REFUSAL, dagron_core::confine::REFUSAL_MARK);
         assert!(confined.contains(CONFINED_REFUSAL), "{confined}");
+        // And no engine up that runs a run that is not trusted.
+        let floorless = dagron_core::presence::EnginePresence {
+            holder: "e1".to_string(),
+            executor: "docker".to_string(),
+            confines: false,
+            runner_classes: Vec::new(),
+            version: "0.13.0".to_string(),
+            started_at: "2026-01-01T00:00:00+00:00".to_string(),
+            seen_at: "2026-01-01T00:00:00+00:00".to_string(),
+            expires_at: "2026-01-01T00:01:00+00:00".to_string(),
+        };
+        let no_floor: &'static str = Box::leak(
+            dagron_core::presence::submit_refusal("untrusted", &[floorless], false)
+                .expect("refused")
+                .into_boxed_str(),
+        );
+        assert_eq!(FLOOR_REFUSAL, dagron_core::presence::REFUSAL_MARK);
+        assert!(no_floor.contains(FLOOR_REFUSAL), "{no_floor}");
         for (answer, want) in [
             ((503, "busy"), "retry"),
             ((429, "slow down"), "retry"),
@@ -4219,6 +4248,8 @@ pub(crate) mod tests {
             ((403, "forbidden"), "retry"),
             ((403, refused), "fail"),
             ((403, confined), "fail"),
+            ((422, no_floor), "fail"),
+            ((422, "unprocessable"), "retry"),
             (
                 (
                     409,

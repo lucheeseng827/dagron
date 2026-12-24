@@ -1,0 +1,62 @@
+# What each action class's ServiceAccount may do (`actions.rbac` in
+# values.yaml; templates/actions-rbac.yaml makes the objects). The verbs
+# each class's `dagron-step-kube` operations use, and nothing else:
+# crates/dagron-step-kube/src/rbac.rs holds the same table, and its tests
+# hold this file to it and the table to the calls the step makes.
+#
+# scope: Namespace is a Role and a RoleBinding in each namespace an action
+# may act in (actions.namespaces); Cluster is a ClusterRole and a
+# ClusterRoleBinding (a node and its pods are in no one namespace).
+k8s.restart:
+  serviceAccount: dagron-action-k8s-restart
+  scope: Namespace
+  rules:
+    - apiGroups: ["apps"]
+      resources: ["deployments", "statefulsets", "daemonsets"]
+      verbs: ["get", "patch"]
+    - apiGroups: ["policy"]
+      resources: ["poddisruptionbudgets"]
+      verbs: ["list"]
+k8s.scale:
+  serviceAccount: dagron-action-k8s-scale
+  scope: Namespace
+  rules:
+    - apiGroups: ["apps"]
+      resources: ["deployments", "statefulsets"]
+      verbs: ["get"]
+    # Replicas through the scale subresource alone, which cannot touch the
+    # pod template.
+    - apiGroups: ["apps"]
+      resources: ["deployments/scale", "statefulsets/scale"]
+      verbs: ["patch"]
+    - apiGroups: ["autoscaling"]
+      resources: ["horizontalpodautoscalers"]
+      verbs: ["list"]
+k8s.rollback:
+  serviceAccount: dagron-action-k8s-rollback
+  scope: Namespace
+  rules:
+    - apiGroups: ["apps"]
+      resources: ["deployments"]
+      verbs: ["get", "patch"]
+    - apiGroups: ["apps"]
+      resources: ["replicasets"]
+      verbs: ["list"]
+k8s.cordon-drain:
+  serviceAccount: dagron-action-k8s-cordon-drain
+  scope: Cluster
+  rules:
+    - apiGroups: [""]
+      resources: ["nodes"]
+      verbs: ["get", "list", "patch"]
+    - apiGroups: [""]
+      resources: ["pods"]
+      verbs: ["list"]
+    # Out by the Eviction API, which PodDisruptionBudgets hold; never
+    # `delete` on pods.
+    - apiGroups: [""]
+      resources: ["pods/eviction"]
+      verbs: ["create"]
+    - apiGroups: ["policy"]
+      resources: ["poddisruptionbudgets"]
+      verbs: ["list"]

@@ -153,17 +153,18 @@ locking it (`-lock=false`), since they write nothing.
 
    ```sh
    API=https://dagron.example.com/api      # dagron-api, signed in as an admin (cookies.txt)
-   ID=$(curl -fsS -b cookies.txt -H 'content-type: application/json' \
+   ORIGIN=https://dagron.example.com       # the same host, no path: sent as Origin with each write
+   ID=$(curl -fsS -b cookies.txt -H "Origin: $ORIGIN" -H 'content-type: application/json' \
           -d '{"name":"production","description":"Terraform deploys from main"}' \
           "$API/environments" | jq -r .id)
    # Only main may use it, and only the deploy and the unlock: no pull
    # request's run, and no other pipeline, is given its secrets.
-   curl -fsS -b cookies.txt -X PUT -H 'content-type: application/json' \
+   curl -fsS -b cookies.txt -H "Origin: $ORIGIN" -X PUT -H 'content-type: application/json' \
      -d '{"allowed_trust":["trusted"],"allowed_refs":["refs/heads/main"],"allowed_pipelines":["terraform-deploy","terraform-unlock"]}' \
      "$API/environments/$ID/policy"
    # The key the saved plan crosses between jobs under: random, long, never in the repository.
    jq -n --arg v "$(openssl rand -base64 48)" '{value: $v}' |
-     curl -fsS -b cookies.txt -X PUT -H 'content-type: application/json' -d @- \
+     curl -fsS -b cookies.txt -H "Origin: $ORIGIN" -X PUT -H 'content-type: application/json' -d @- \
        "$API/environments/$ID/secrets/tf_plan_key"
    ```
 

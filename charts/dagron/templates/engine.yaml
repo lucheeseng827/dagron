@@ -46,6 +46,21 @@ rules:
   - apiGroups: ["networking.k8s.io"]
     resources: ["networkpolicies"]
     verbs: ["get", "list"]
+  {{- if .Values.engine.taskNetworkAllowlists }}
+  # The network sentinel a task held to an allowlist is seen held by
+  # (engine.taskNetworkSentinel): its Service, read with its pods (above)
+  # as the engine starts and before each such task.
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["get"]
+  # And clears a task's pod once its gate has let it through and the
+  # sentinel is read to have stood still while the gate asked: the
+  # annotation dagron.dev/network-cleared, which its last init container
+  # waits on.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["patch"]
+  {{- end }}
   {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -129,7 +144,7 @@ spec:
       {{- end }}
       containers:
         - name: engine
-          image: {{ include "dagron.image" (dict "image" $.Values.engine.image "root" $) | quote }}
+          image: {{ include "dagron.image" (dict "image" $.Values.engine.image "tag" true "root" $) | quote }}
           imagePullPolicy: {{ .Values.engine.imagePullPolicy }}
           # No readOnlyRootFilesystem: the entrypoint seeds /workflows on the
           # image's root fs. Everything else is locked down.
@@ -226,6 +241,19 @@ spec:
             {{- with .Values.engine.taskPriorityClassName }}
             - name: DAGRON_TASK_PRIORITY_CLASS
               value: {{ . | quote }}
+            {{- end }}
+            {{- $allowedInExtra := false }}
+            {{- range .Values.engine.extraEnv }}{{- if eq .name "DAGRON_TASK_ALLOWED_SERVICE_ACCOUNTS" }}{{- $allowedInExtra = true }}{{- end }}{{- end }}
+            {{- if and .Values.actions.rbac .Values.actions.classes (not $allowedInExtra) }}
+            # The action classes' ServiceAccounts (actions.rbac): the only
+            # ones a task may name. Not rendered where engine.extraEnv sets
+            # this itself, so the name is never given twice: that list wins,
+            # and must name these accounts.
+            {{- $defs := .Files.Get "files/action-rbac.yaml" | fromYaml }}
+            {{- $sas := list }}
+            {{- range .Values.actions.classes }}{{- with index $defs . }}{{- $sas = append $sas .serviceAccount }}{{- end }}{{- end }}
+            - name: DAGRON_TASK_ALLOWED_SERVICE_ACCOUNTS
+              value: {{ join "," $sas | quote }}
             {{- end }}
             {{- if eq (include "dagron.envSecretsEnabled" .) "true" }}
             # Decrypts environment secrets at task dispatch (dagron-api holds

@@ -8,6 +8,12 @@
 - **Talks to:** its database (Postgres, or SQLite on one node), `dagron-api`, and your forge over HTTPS
 - **Website:** dagron.dev · **Source / full docs:** github.com/lucheeseng827/dagron · Apache-2.0
 
+## Where it fits
+
+This image is the way in from your Git forge: events become runs through `dagron-api`, and each job's result goes back as a commit status.
+
+![Where each dagron image runs. Browsers and scripts use dagron-api. An AI agent drives it through dagron-mcp. dagron-ci turns a Git forge's events into runs through dagron-api and reports statuses back; dagron-gitops syncs workflow files from Git into Postgres. dagron-api and dagron-engine share that Postgres. The engine runs each task as a subprocess, container or pod, and dagron-runner takes tasks for other machines by dialling dagron-api. Inside tasks, dagron-ci-exec runs a CI job's steps and the dagron-step images do one job each: sql, spark, mcp, http, fetch, csv and tf.](https://mancube.net/assets/dockerhub/dagron-images.svg)
+
 ## What it does
 
 It takes events three ways: a GitHub webhook, a poll sweep of each connected
@@ -47,8 +53,8 @@ start. The full list is in `crates/dagron-ci/README.md` in the source.
 | Tag | Meaning |
 |---|---|
 | `latest` | newest stable release |
-| `0.12.0` | pinned version (= current `latest`) |
-| `0.12` | floating minor: newest `0.12.x` |
+| `0.13.0` | pinned version (= current `latest`) |
+| `0.13` | floating minor: newest `0.13.x` |
 
 First published with 0.11.0. Run it with the engine and `dagron-api` of the
 same release, and point the engine's `DAGRON_CI_EXEC_IMAGE` at

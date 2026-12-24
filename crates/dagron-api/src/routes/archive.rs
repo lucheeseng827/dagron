@@ -53,23 +53,49 @@ pub struct ListParams {
 /// `GET /api/archive/runs?name=&limit=&offset=` — newest-finished-first page of
 /// the archive index. Pure index read; the sink is never touched.
 pub async fn list_archived_runs(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
     Query(params): Query<ListParams>,
 ) -> Result<Json<Vec<ArchivedRunSummary>>, StatusCode> {
     let limit = params.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     let offset = params.offset.unwrap_or(0).max(0);
-    let rows = sqlx::query_as::<_, ArchivedRunSummary>(
+    // An archived run the intent path made (its mark gone with its row: a
+    // compiled action run's name, or an intent's run) is listed to a reader
+    // of its intent alone (`crate::readscope`).
+    let readers = crate::readscope::readers(&auth.0);
+    // The names of every compiled action run, as `dagron_core::action`
+    // names them.
+    let reserved = [
+        dagron_core::action::PLAN_DAG,
+        dagron_core::action::APPLY_DAG,
+        dagron_core::action::RECOVER_DAG,
+    ];
+    let rows = sqlx::query_as::<_, ArchivedRunSummary>(&format!(
         "SELECT run_id, name, status, created_at, finished_at, archived_at,
                 compacted_at, parquet_path
-         FROM archived_runs
+         FROM archived_runs a
          WHERE ($1::text IS NULL OR name = $1)
+           AND (CAST($5 AS BOOLEAN)
+                OR (NOT (COALESCE(lower(a.name), '') = ANY($4))
+                 AND NOT EXISTS (SELECT 1 FROM action_intents i
+                                  WHERE i.plan_run_id = a.run_id OR i.apply_run_id = a.run_id
+                                     OR i.recover_run_id = a.run_id))
+                OR EXISTS (SELECT 1 FROM action_intents ri
+                            WHERE (ri.plan_run_id = a.run_id OR ri.apply_run_id = a.run_id
+                                   OR ri.recover_run_id = a.run_id)
+                              AND {}))
          ORDER BY finished_at DESC NULLS LAST, run_id ASC
          LIMIT $2 OFFSET $3",
-    )
+        dagron_core::db::readable_sql("ri", 5)
+    ))
     .bind(&params.name)
     .bind(limit)
     .bind(offset)
+    .bind(&reserved[..])
+    .bind(readers.admin)
+    .bind(&readers.sub)
+    .bind(&readers.email)
+    .bind(&readers.groups)
     // The archive is written once a run has finished: history.
     .fetch_all(state.reads.history())
     .await
@@ -236,6 +262,29 @@ pub async fn archive_run(
             json!({
                 "error": "a task of this run still owes a remote teardown; \
                           it can be archived once that settles",
+                "status": status,
+            }),
+        ));
+    }
+
+    // The plan or apply run of an action intent not final yet is kept (the
+    // sweeper settles the intent from it, and the database refuses its
+    // delete): refused before anything is written, as a debt is.
+    let held = dagron_core::db::run_held_by_intent(&state.write_pool, &id)
+        .await
+        .map_err(|e| {
+            tracing::error!(run_id = %id, error = %e, "intent hold check failed");
+            err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": "internal error"}),
+            )
+        })?;
+    if held {
+        return Err(err(
+            StatusCode::CONFLICT,
+            json!({
+                "error": "this run is the plan or apply run of an action intent not final yet; \
+                          it can be archived once the intent ends",
                 "status": status,
             }),
         ));

@@ -1,8 +1,17 @@
 # Streaming ingestion — events in, workflows out
 
-dagron treats streaming as **micro-batch, exactly-once-shaped orchestration**:
-an event lands on a stream, and a durable DAG run — retries, fan-out,
-dead-lettering, observability included — processes it. It is not a
+> Which pattern a stateful job wants (a window, a cursor, this page's batch
+> source, a long-running task or a conversation) is one page:
+> [STATEFUL.md](STATEFUL.md).
+
+dagron treats streaming as **micro-batch orchestration**: an event lands on a
+stream, and a durable DAG run — retries, fan-out, dead-lettering,
+observability included — processes it. **Exactly once for run creation
+where the source's position commits with the run (`SOURCE=stream`; `mqtt`
+with `MQTT_POSITION_FIELD`), at least once for a task's effects**: such an
+event becomes one run however often the engine crashes, and a task that dies after its effect and before its
+success does it again, so a task that writes outside dagron writes
+idempotently ([STATEFUL.md](STATEFUL.md#delivery-for-all-five)). It is not a
 sub-millisecond stream processor (that lane belongs to Flink/Ray, which dagron
 happily schedules *around*); it is the layer that turns streamed events into
 **reliable, inspectable work**, with the same operational surface as the batch
@@ -23,15 +32,15 @@ queue    ─┘   (source)   │ backpressure   │ retries/backoff    └─ ne
 | Capability | Where |
 |---|---|
 | `SOURCE=stream` — follow an NDJSON event file / named pipe, one workflow per line | `dagron-source` [`stream.rs`](../crates/dagron-source/src/stream.rs) |
-| **Exactly-once run creation** — a source's cursor commits **in the same datastore transaction** as the run (or dead letter) it accounts for (`source_offsets`); on restart the source is repositioned past everything already accounted for, so a full crash-replay creates zero duplicates. To replay deliberately, delete the `source_offsets` row (the authoritative cursor); the `.offset` file is only a shell-tooling mirror and clearing it alone does nothing. | `db::create_run_with_offset` + the `pending_position` / `set_committed_position` seam on `WorkflowSource` |
+| **Exactly-once run creation** — a source's cursor commits **in the same datastore transaction** as the run (or dead letter) it accounts for (`source_offsets`); on restart the source is repositioned past everything already accounted for, so a full crash-replay creates zero duplicate runs (a task's effects are still at least once: above). To replay deliberately, delete the `source_offsets` row (the authoritative cursor); the `.offset` file is only a shell-tooling mirror and clearing it alone does nothing. | `db::create_run_with_offset` + the `pending_position` / `set_committed_position` seam on `WorkflowSource` |
 | Drain mode (`STREAM_FOLLOW=false`) — process a backlog then exit: batch replay of the same stream | same |
 | **Multi-consumer sharding** — point `STREAM_PATH` at a *directory* of NDJSON shards and N engines split them via **per-partition range leases** (one consumer per shard, heartbeat-renewed, rebalanced when a consumer dies), each shard with its own exactly-once cursor. The broker-free consumer group; the same lease primitives (`claim/renew/release_source_partitions`) back partitioned broker/CDC connectors. | `ShardedStreamSource` + `dagron-core` partition-lease fns |
 | `SOURCE=mqtt` — **subscribe to a broker topic** (plant floor, gateway, robot fleet), one workflow per message. Manual acks (the PUBACK goes out only after the run is durably created), at-least-once by default, **exactly-once** when `MQTT_POSITION_FIELD` names a monotonic id in the payload (Sparkplug `seq`, CloudEvents `id`) — the id commits with the run under `mqtt/<topic>` and a redelivered duplicate is acked and skipped. `mqtts://` for TLS, `MQTT_DLQ_TOPIC` for a broker-side dead-letter mirror. Built with `--features mqtt`; a broker that is down is a retry, never an exit. | `dagron-source` [`mqtt.rs`](../crates/dagron-source/src/mqtt.rs) + [`examples/edge/mqtt/`](../examples/edge/mqtt/) |
 | Poison-event **dead-lettering** — a durable `dead_letters` row + a `.dlq` NDJSON mirror; inspect / redrive / delete via API & UI | `dagron-source` ingest + [`docs/DLQ.md`](DLQ.md) |
 | Admission backpressure — `MAX_INFLIGHT_RUNS` holds intake while the engine drains; the file buffers the burst | ingest actor |
-| Micro-batch schedules + windowed **backfill/catch-up** (`{{ scheduled_time }}`) — the batching half of streaming | [`docs/BACKFILL_USECASES.md`](BACKFILL_USECASES.md) |
-| Long-lived consumer tasks — the lease **heartbeat** lets a task run for hours (see [AI_WORKLOADS.md](AI_WORKLOADS.md); the same primitive powers both) | engine + executor |
-| Exactly-once side effects via the transactional **outbox** (`notify.*` events, SSE) | `dagron-core` outbox |
+| Micro-batch schedules + windowed **backfill/catch-up** (`{{ scheduled_time }}`) — the batching half of streaming; when to batch by window instead of by event: [STATEFUL.md](STATEFUL.md) | [`docs/BACKFILL_USECASES.md`](BACKFILL_USECASES.md) |
+| Long-lived tasks — the lease **heartbeat** lets a task run for hours (see [AI_WORKLOADS.md](AI_WORKLOADS.md)). For a consumer that never ends, a stream fed from beside the broker is the better shape: [STATEFUL.md](STATEFUL.md#long-running-task-and-services) | engine + executor |
+| The transactional **outbox** — engine events (`notify.*`, SSE, `run.completed`) written once, in the same transaction as the change they report; delivered at least once (an outbox claim not acknowledged is handed out again, [API.md](API.md), `/api/outbox/ci/claim`), so a consumer dedupes by the event's `id` | `dagron-core` outbox |
 | The `SourceFactory` seam — plug any custom source into the engine without forking it | [`source.rs`](../crates/dagron-source/src/source.rs) |
 
 ### Quick start: stream events into workflows
@@ -55,7 +64,8 @@ echo '{"name":"handle_order","parameters":{"order_id":"o-1001"},"tasks":[{"name"
 curl -s localhost:8787/runs | head
 ```
 
-Delivery semantics: **exactly-once run creation.** The line's byte offset is
+Delivery semantics: **exactly-once run creation**, and at least once for what
+the run's tasks do (above). The line's byte offset is
 committed in the *same datastore transaction* as the run it becomes, and the
 ingest actor hands the committed cursor back to the source at startup — so a
 crash at any point (before ack, mid-ack, after ack) replays the file without
@@ -78,8 +88,8 @@ psql -c "COPY (…) TO STDOUT" >> events.ndjson       # …or a query, or `tail 
 Five end-to-end examples (each with its own producer + README) live in
 [`examples/streaming/`](../examples/streaming/): clickstream micro-batches,
 change-data-capture replication, log anomaly alerting with a dead-letter
-redrive, sensor micro-batch windows with backfill, and kill-safe exactly-once
-payment processing.
+redrive, sensor micro-batch windows with backfill, and kill-safe payment
+processing (a run made exactly once, its effect kept once by a ledger).
 
 ## Source kinds this build does not have
 
