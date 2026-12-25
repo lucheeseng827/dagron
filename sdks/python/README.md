@@ -7,10 +7,11 @@ redrive dead letters, wire up GitOps — without writing REST calls by hand.
 - **Zero dependencies.** Standard library only (`json` + `urllib`).
 - **Two layers:** `Dag` (a validating spec builder) and `Client` (a typed wrapper
   over the authenticated `dagron-api` gateway).
-- **Full coverage.** `0.12.0` covers the client-facing `dagron-api` HTTP surface and the
+- **Full coverage, but for dagron actions.** `0.13.0` covers the client-facing `dagron-api` HTTP surface and the
   engine's authoring `TaskSpec` — see [`ROADMAP.md`](ROADMAP.md) for the endpoint
   matrix, what is deliberately left out, and what's next. The SDK's version tracks the API version it speaks to,
-  so `0.12.x` means "covers the 0.12 gateway".
+  so `0.13.x` means "covers the 0.13 gateway". The routes of dagron actions (`/api/actions/*`, off by
+  default) are not wrapped yet.
 
 ## Install
 

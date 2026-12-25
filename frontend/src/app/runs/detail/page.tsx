@@ -32,7 +32,7 @@ import {
 } from "@/lib/dagron-api";
 import { subscribeRun } from "@/lib/dagron-stream";
 import { runColor, runDuration, runReads, runWaits, statusColor, waitingOn } from "@/lib/adapter";
-import { hasInstances, jobRows } from "@/lib/ci-jobs";
+import { firstJob, hasInstances, jobRows } from "@/lib/ci-jobs";
 import { useLiveUpdates, type ConnStatus } from "@/lib/live";
 import {
   EMPTY_FILTER,
@@ -133,8 +133,9 @@ function RunPageInner() {
           setRun(r);
           setRunOf(id);
           setGraph(g);
-          // Auto-open the deep-linked task (?task=<name or id>) or the first
-          // task, once on initial load — don't reopen after the user closes it.
+          // Auto-open the deep-linked task (?task=<name or id>), or the one a
+          // reader came for (of a failed run, one that failed), once on initial
+          // load — don't reopen after the user closes it.
           setSelected((s) => {
             if (s != null) return s;
             if (didAutoSelect.current) return null;
@@ -144,7 +145,7 @@ function RunPageInner() {
               const hit = g.nodes.find((n) => n.id === want || n.name === want);
               if (hit) return hit.id;
             }
-            return g.nodes[0]?.id ?? null;
+            return firstJob(jobRows(g.nodes), new Map(g.nodes.map((n) => [n.id, n.status])));
           });
         })
         .catch((e) => {

@@ -10,6 +10,11 @@
 //! process), `next_fire_at` lives in the DB. Only the leader fires *and* advances
 //! it, so N schedulers never double-fire — there is no per-process bookkeeping to
 //! drift. Opt out with `DB_SCHEDULES=0`.
+//!
+//! **After an outage** the loop fires the slot that was due and goes on from the
+//! present. The slots between are the auto-backfill loop's to run, for a schedule
+//! with `catchup` on and where that loop runs: it starts from `last_fired_at`,
+//! which a fire therefore leaves as it is until they are run ([`has_gap`]).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -18,10 +23,10 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use tracing::{info, warn};
 
-use crate::dag::DagGraph;
+use crate::dag::{DagGraph, WhenFull};
 use crate::db;
 use crate::metrics::Metrics;
-use crate::schedule_time::{gate_context, next_fire_after, parse_tz_or_utc, passes_when, should_stop};
+use crate::schedule_time::{gate_context, next_fire_after, parse_tz_or_utc, passes_when, should_stop, window_start};
 
 /// How often the loop wakes to check for due schedules.
 const TICK: Duration = Duration::from_secs(1);
@@ -31,17 +36,24 @@ const FAR_FUTURE_DAYS: i64 = 36_500;
 
 /// Drive the DB-schedule loop until the process exits. Fires only while
 /// `is_leader` is set; `next_fire_at` is shared DB state, so a follower simply
-/// does nothing (no local bookkeeping to keep warm).
+/// does nothing (no local bookkeeping to keep warm). `catch_up_window_secs` is
+/// how far back the auto-backfill loop looks for a schedule that does not say, or
+/// `None` where that loop does not run.
 pub async fn run(
     pool: db::Pool,
     is_leader: Arc<AtomicBool>,
     metrics: Arc<Metrics>,
     admission: crate::pressure::AdmissionGate,
+    catch_up_window_secs: Option<i64>,
 ) {
     info!("DB schedule loop running");
+    // Up to when this loop has looked, for as long as it is the one that does:
+    // a slot due before that was missed, not one that has just come due.
+    let mut looked_to: Option<DateTime<Utc>> = None;
     loop {
         tokio::time::sleep(TICK).await;
         if !is_leader.load(Ordering::SeqCst) {
+            looked_to = None;
             continue;
         }
         let now = Utc::now();
@@ -54,6 +66,7 @@ pub async fn run(
                 continue;
             }
         };
+        let looked = looked_to.replace(now);
 
         for s in due {
             // ── stopStrategy: auto-stop before firing if the expression trips ──
@@ -114,14 +127,13 @@ pub async fn run(
             // And because the slot was never consumed, reopening the gate fired
             // the stale slot, which is the opposite of the "skipped, not
             // deferred" contract this comment used to claim.
-            let gated = if gated {
-                true
-            } else if admission.is_closed() {
+            let refused = !gated && admission.is_closed();
+            let gated = if refused {
                 metrics.inc_admission_refused_gate();
                 warn!(schedule = %s.id, scheduled_time = %s.next_fire_at, "schedule fire skipped — admission gate closed");
                 true
             } else {
-                false
+                gated
             };
 
             // Where the schedule moves to, fired or not (the next fire is
@@ -135,6 +147,14 @@ pub async fn run(
             let next_s = next
                 .map(|d| d.to_rfc3339())
                 .unwrap_or_else(|| (now + chrono::TimeDelta::days(FAR_FUTURE_DAYS)).to_rfc3339());
+            // Whether slots this schedule missed wait for the catch-up sweep.
+            let mut gap = catch_up_window_secs.is_some_and(|window| has_gap(&s, window, now));
+            // Whether that sweep runs for this schedule at all: a slot it has
+            // taken is then not run here too.
+            let ledger = s.catchup && catch_up_window_secs.is_some();
+            // Set when the sweep has run this slot: the schedule moves on, and
+            // nothing is said to have fired here.
+            let mut run_by_sweep = false;
             // Set when this slot needs no advance here: the fire's run was
             // written and moved the schedule on in its own transaction, or
             // another fire had moved it on already.
@@ -143,6 +163,17 @@ pub async fn run(
             if gated {
                 metrics.inc_schedule_gated();
                 info!(schedule = %s.id, when = s.when_expr.as_deref().unwrap_or(""), scheduled_time = %s.next_fire_at, "schedule fire gated (when: false) — skipping");
+                // The sweep reads `when:` itself. The gate may be open by the
+                // time it comes, and a slot that came due while it was closed
+                // is skipped, not queued. One missed before that, with no
+                // engine up, is still the sweep's.
+                let just_due = DateTime::parse_from_rfc3339(&s.next_fire_at)
+                    .is_ok_and(|due| looked.is_some_and(|looked| due > looked));
+                if refused && ledger && just_due {
+                    if let Err(e) = db::skip_missed_slot(&pool, &s.id, &s.next_fire_at, &now_s).await {
+                        warn!(schedule = %s.id, error = %e, "the refused slot is left to the catch-up sweep");
+                    }
+                }
             } else {
                 // Fire: submit the workflow's spec as a run (validated at save
                 // time, but re-check so a bad edit can't panic the loop). The
@@ -170,26 +201,46 @@ pub async fn run(
                 // move past this slot, in one transaction: an engine stopped
                 // between a run and its advance used to leave the slot due,
                 // and the next leader fired it again.
-                let fire = db::ScheduleFire {
+                let fire = |gap| db::ScheduleFire {
                     id: &s.id,
                     due_at: &s.next_fire_at,
                     next_fire_at: &next_s,
                     fired_at: &now_s,
+                    ledger,
+                    gap,
                 };
+                // Where a new run takes the place of the one going, a missed
+                // slot run after this one would stop it: the rest are let go.
+                if parsed.as_ref().is_ok_and(|dag| dag.spec.when_full == Some(WhenFull::Supersede)) {
+                    gap = false;
+                }
                 match parsed {
-                    Ok(dag) => match db::create_run_for_schedule(&pool, &dag, &s.spec, &trigger, &fire).await {
+                    Ok(dag) => match db::create_run_for_schedule(&pool, &dag, &s.spec, &trigger, &fire(gap)).await {
                         Ok(Some(run_id)) => {
                             metrics.inc_runs_created();
                             slot_consumed = true;
                             info!(schedule = %s.id, %run_id, name = %dag.spec.name, scheduled_time = %s.next_fire_at, "schedule fired run");
                         }
+                        // Moved since the sweep read it, or run by the catch-up
+                        // sweep: moved on below, if it is still at this slot.
+                        Ok(None) if ledger => run_by_sweep = true,
                         Ok(None) => {
                             // Fired already, or moved since the sweep read it:
                             // whoever moved it owns it, so it is not moved again.
                             slot_consumed = true;
                             info!(schedule = %s.id, scheduled_time = %s.next_fire_at, "schedule slot already fired or moved — skipping");
                         }
-                        Err(e) => warn!(schedule = %s.id, error = %e, "schedule create_run failed"),
+                        Err(e) => {
+                            warn!(schedule = %s.id, error = %e, "schedule create_run failed");
+                            // Refused for the workflow's cap, which skips a slot:
+                            // it does not join those that wait for the sweep, or
+                            // a workflow slower than its schedule never catches up.
+                            if gap && e.is::<crate::models::MaxActiveRunsReached>() {
+                                if let Err(e) = db::skip_missed_slot(&pool, &s.id, &s.next_fire_at, &now_s).await {
+                                    warn!(schedule = %s.id, error = %e, "the skipped slot is left to the catch-up sweep");
+                                }
+                            }
+                        }
                     },
                     Err(e) => warn!(schedule = %s.id, error = %e, "scheduled workflow no longer parses"),
                 }
@@ -203,8 +254,10 @@ pub async fn run(
             // (last_fired_at unchanged, since nothing ran).
             // Only while the schedule is still at this slot: one another fire
             // moved on since (after this one's run was refused) is not moved
-            // back to a slot already fired.
-            let advanced = if gated {
+            // back to a slot already fired. With a gap, `last_fired_at` stays
+            // too, and a slot whose run could not be made is caught up with the
+            // rest.
+            let advanced = if gated || gap || run_by_sweep {
                 db::advance_schedule_gated(&pool, &s.id, &s.next_fire_at, &next_s, &now_s).await
             } else {
                 db::advance_schedule(&pool, &s.id, &s.next_fire_at, &next_s, &now_s).await
@@ -216,4 +269,18 @@ pub async fn run(
             }
         }
     }
+}
+
+/// Whether `s`, whose slot at `next_fire_at` is due, missed others that the
+/// catch-up sweep is still to run: between its last fire, or the start of its
+/// window if that is later, and this slot, or between this slot and `now`.
+fn has_gap(s: &crate::models::DueSchedule, default_window_secs: i64, now: DateTime<Utc>) -> bool {
+    let read = |t: &str| DateTime::parse_from_rfc3339(t).ok().map(|t| t.with_timezone(&Utc));
+    let Some(due) = read(&s.next_fire_at).filter(|_| s.catchup) else {
+        return false;
+    };
+    let start = window_start(now, s.catchup_window_secs.unwrap_or(default_window_secs));
+    let next = |after| next_fire_after(&s.cron_expr, &s.timezone, after).ok().flatten();
+    let before = s.last_fired_at.as_deref().and_then(read).and_then(|last| next(last.max(start)));
+    before.is_some_and(|slot| slot < due) || next(due.max(start)).is_some_and(|slot| slot <= now)
 }

@@ -665,7 +665,7 @@ impl Dispatcher {
             }
             // And the workflow files the repository says run here, where
             // this dagron-ci reads any.
-            let settings = match self.workflows(ev, &mut files).await {
+            let mut settings = match self.workflows(ev, &mut files).await {
                 Ok(settings) => github::Settings {
                     actions: self.actions.clone(),
                     oidc: self.oidc,
@@ -682,6 +682,7 @@ impl Dispatcher {
             // build's are added: one with none still runs its bound workflow,
             // and a patch bundle is laid over its own alone.
             let own = !files.is_empty();
+            within_memory(&mut files, &mut settings.gitlab.included);
             // And the pipelines the build requires of the repository, which
             // are not the repository's to change.
             if let Some(governance) = &self.governance {
@@ -2528,6 +2529,20 @@ fn finish(ran: &[(&str, Ran)]) -> Finish {
         Finish::Done(summary)
     } else {
         Finish::Skipped(summary)
+    }
+}
+
+/// A commit's `files`, and those its GitLab pipeline `included`, held to what
+/// they may weigh together: the ones there is no room left for are files that
+/// were not read, and take nothing from the ones after them.
+fn within_memory(files: &mut [PipelineFile], included: &mut BTreeMap<String, Result<String, String>>) {
+    let mut left = pipeline::bounded::MAX_TOGETHER;
+    for text in files.iter_mut().map(|f| &mut f.text).chain(included.values_mut()) {
+        match text.as_ref().map(|text| pipeline::bounded::weigh(text, left)) {
+            Ok(Ok(weight)) => left -= weight,
+            Ok(Err(why)) => *text = Err(why),
+            Err(_) => {}
+        }
     }
 }
 
@@ -5559,6 +5574,22 @@ pub(crate) mod tests {
             )
         );
         assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    /// A file there is no room left for beside the commit's others is refused,
+    /// and the ones after it are read, those a GitLab pipeline includes too.
+    #[test]
+    fn a_commit_s_files_are_held_to_what_they_may_weigh_together() {
+        let heavy = || Ok(format!("a: [{}]\n", "x,".repeat(100_000)));
+        let file = |path: &str, text| PipelineFile { path: path.into(), text };
+        let mut files: Vec<_> = (0..7).map(|n| file(&format!("{n}.yaml"), heavy())).collect();
+        files.push(file("ci.yaml", Ok(CI.into())));
+        let mut included = BTreeMap::from([("x.yml".to_string(), heavy()), ("y.yml".to_string(), Ok("a: 1".into()))]);
+        within_memory(&mut files, &mut included);
+        let read: Vec<bool> = files.iter().map(|f| f.text.is_ok()).collect();
+        assert_eq!(read, [true, true, true, true, true, true, false, true]);
+        assert!(files[6].text.as_ref().unwrap_err().contains("the commit's other pipeline files"));
+        assert!(included["x.yml"].is_err() && included["y.yml"].is_ok());
     }
 
     /// A build's rules, for a test: a pipeline it requires of every

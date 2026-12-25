@@ -540,7 +540,25 @@ pub async fn create_run_for_schedule(
     trigger: &crate::models::RunTrigger,
     fire: &super::ScheduleFire<'_>,
 ) -> Result<Option<String>> {
-    match create_run_inner(pool, dag, yaml_spec, None, None, None, Some(trigger), None, Some(fire)).await {
+    match create_run_inner(pool, dag, yaml_spec, None, None, None, Some(trigger), None, Some(super::ScheduleSlot::Fire(fire))).await {
+        Ok(run_id) => Ok(Some(run_id)),
+        Err(e) if e.is::<super::ScheduleSlotGone>() => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// [`create_run_triggered`] for a slot a schedule missed: the run and the slot's
+/// place in the ledger commit together. `Ok(None)`, with nothing created, when
+/// the slot is taken or the schedule has fired since the sweep read it.
+#[cfg(feature = "ops")]
+pub async fn create_missed_run(
+    pool: &Pool,
+    dag: &DagGraph,
+    yaml_spec: &str,
+    trigger: &crate::models::RunTrigger,
+    slot: &super::MissedSlot<'_>,
+) -> Result<Option<String>> {
+    match create_run_inner(pool, dag, yaml_spec, None, None, None, Some(trigger), None, Some(super::ScheduleSlot::Missed(slot))).await {
         Ok(run_id) => Ok(Some(run_id)),
         Err(e) if e.is::<super::ScheduleSlotGone>() => Ok(None),
         Err(e) => Err(e),
@@ -564,7 +582,7 @@ async fn create_run_inner(
     triggered_by: Option<&str>,
     trigger: Option<&crate::models::RunTrigger>,
     claim: Option<&super::IdempotencyClaim<'_>>,
-    schedule: Option<&super::ScheduleFire<'_>>,
+    schedule: Option<super::ScheduleSlot<'_>>,
 ) -> Result<String> {
     create_run_written(
         pool,
@@ -710,7 +728,7 @@ async fn create_run_written<'c>(
     triggered_by: Option<&str>,
     trigger: Option<&crate::models::RunTrigger>,
     claim: Option<&super::IdempotencyClaim<'_>>,
-    schedule: Option<&super::ScheduleFire<'_>>,
+    schedule: Option<super::ScheduleSlot<'_>>,
     intent: Option<ForIntent<'_>>,
 ) -> Result<String> {
     // A name only a compiled action run may bear (its key is the drain
@@ -829,19 +847,68 @@ async fn create_run_written<'c>(
     // still the one the sweep read. The row stays locked to commit, so a second
     // fire of it waits here and then finds the slot moved; a refusal below
     // rolls the move back with the run.
-    if let Some(fire) = schedule {
+    if let Some(super::ScheduleSlot::Fire(fire)) = schedule {
         let moved = sqlx::query(
-            "UPDATE schedules SET next_fire_at = $3, last_fired_at = $4, updated_at = $4
+            "UPDATE schedules SET next_fire_at = $3, last_fired_at = COALESCE($5, last_fired_at), updated_at = $4
               WHERE id = $1 AND next_fire_at = $2",
         )
         .bind(fire.id)
         .bind(fire.due_at)
         .bind(fire.next_fire_at)
         .bind(fire.fired_at)
+        .bind((!fire.gap).then_some(fire.fired_at))
         .execute(&mut *tx)
         .await?
         .rows_affected();
         if moved == 0 {
+            return Err(anyhow::Error::new(super::ScheduleSlotGone));
+        }
+        if fire.gap {
+            let taken = sqlx::query(
+                "INSERT INTO schedule_backfills (schedule_id, logical_date, run_id, created_at)
+                 VALUES ($1, $2, $3, $4) ON CONFLICT (schedule_id, logical_date) DO NOTHING",
+            )
+            .bind(fire.id)
+            .bind(fire.due_at)
+            .bind(&run_id)
+            .bind(fire.fired_at)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if taken == 0 {
+                return Err(anyhow::Error::new(super::ScheduleSlotGone));
+            }
+        } else if fire.ledger {
+            let taken: Option<i32> =
+                sqlx::query_scalar("SELECT 1 FROM schedule_backfills WHERE schedule_id = $1 AND logical_date = $2")
+                    .bind(fire.id)
+                    .bind(fire.due_at)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if taken.is_some() {
+                return Err(anyhow::Error::new(super::ScheduleSlotGone));
+            }
+        }
+    }
+
+    // A slot the schedule missed (`create_missed_run`): taken in the ledger with
+    // the run that is for it, unless it is taken already or the schedule has
+    // fired since the sweep read it.
+    if let Some(super::ScheduleSlot::Missed(slot)) = schedule {
+        let taken = sqlx::query(
+            "INSERT INTO schedule_backfills (schedule_id, logical_date, run_id, created_at)
+             SELECT id, $1, $2, $3 FROM schedules WHERE id = $4 AND last_fired_at IS NOT DISTINCT FROM $5 FOR SHARE
+             ON CONFLICT (schedule_id, logical_date) DO NOTHING",
+        )
+        .bind(slot.logical_date)
+        .bind(&run_id)
+        .bind(slot.now)
+        .bind(slot.id)
+        .bind(slot.last_fired_at)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if taken == 0 {
             return Err(anyhow::Error::new(super::ScheduleSlotGone));
         }
     }
@@ -1000,7 +1067,7 @@ async fn create_run_written<'c>(
     .await?;
 
     // The schedule it was fired by, counted by its `stopStrategy`.
-    if let Some(fire) = schedule {
+    if let Some(super::ScheduleSlot::Fire(fire)) = schedule {
         sqlx::query("UPDATE workflow_runs SET schedule_id = $1 WHERE id = $2")
             .bind(fire.id)
             .bind(&run_id)
@@ -7078,7 +7145,9 @@ pub async fn claim_due_schedules(pool: &Pool, now: &str) -> Result<Vec<crate::mo
     let rows = sqlx::query_as::<_, DueSchedule>(
         "SELECT s.id AS id, s.cron_expr AS cron_expr, w.spec AS spec,
                 s.next_fire_at AS next_fire_at, s.timezone AS timezone,
-                s.when_expr AS when_expr, s.stop_expr AS stop_expr
+                s.when_expr AS when_expr, s.stop_expr AS stop_expr,
+                s.catchup = 1 AS catchup, s.catchup_window_secs AS catchup_window_secs,
+                s.last_fired_at AS last_fired_at
          FROM schedules s
          JOIN workflows w ON w.id = s.workflow_id
          -- A paused or retired workflow does not fire, and this is the only
@@ -7211,7 +7280,7 @@ pub async fn list_catchup_schedules(pool: &Pool) -> Result<Vec<crate::models::Ca
         "SELECT s.id AS id, s.cron_expr AS cron_expr, w.spec AS spec,
                 s.timezone AS timezone, s.last_fired_at AS last_fired_at,
                 s.catchup_window_secs AS catchup_window_secs,
-                s.catchup_max_runs AS catchup_max_runs
+                s.catchup_max_runs AS catchup_max_runs, s.when_expr AS when_expr
          FROM schedules s JOIN workflows w ON w.id = s.workflow_id
          -- Same gate as claim_due_schedules: a paused workflow must not catch
          -- up either, or pausing would merely defer the backlog rather than
@@ -7221,6 +7290,28 @@ pub async fn list_catchup_schedules(pool: &Pool) -> Result<Vec<crate::models::Ca
     .fetch_all(pool)
     .await?;
     Ok(rows)
+}
+
+/// Every slot a schedule missed since `from`, the `last_fired_at` a catch-up
+/// sweep started from, is run or passed over: the next one starts from
+/// `caught_up_to`. Not where the schedule has fired since.
+#[cfg(feature = "enterprise")]
+pub async fn schedule_caught_up(
+    pool: &Pool,
+    id: &str,
+    from: Option<&str>,
+    caught_up_to: &str,
+) -> Result<bool> {
+    let moved = sqlx::query(
+        "UPDATE schedules SET last_fired_at = $1 WHERE id = $2 AND last_fired_at IS NOT DISTINCT FROM $3",
+    )
+    .bind(caught_up_to)
+    .bind(id)
+    .bind(from)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(moved > 0)
 }
 
 /// Claim one backfill slot in the dedup ledger (true iff newly inserted).
@@ -7233,7 +7324,9 @@ pub async fn claim_backfill_slot(
 ) -> Result<bool> {
     let n = sqlx::query(
         "INSERT INTO schedule_backfills (schedule_id, logical_date, created_at)
-         VALUES ($1, $2, $3) ON CONFLICT (schedule_id, logical_date) DO NOTHING",
+         VALUES ($1, $2, $3) ON CONFLICT (schedule_id, logical_date) DO UPDATE
+            SET run_id = 'retried', created_at = excluded.created_at
+          WHERE schedule_backfills.run_id = 'skipped'",
     )
     .bind(schedule_id)
     .bind(logical_date)
@@ -7242,6 +7335,40 @@ pub async fn claim_backfill_slot(
     .await?
     .rows_affected();
     Ok(n > 0)
+}
+
+/// What the ledger has of a slot: the run that is for it, if any, and when it
+/// was taken. No run is one still being submitted, by a backfill somebody asked
+/// for, or by a process that stopped at it.
+#[cfg(feature = "ops")]
+pub async fn backfill_slot(
+    pool: &Pool,
+    schedule_id: &str,
+    logical_date: &str,
+) -> Result<Option<(Option<String>, String)>> {
+    Ok(sqlx::query_as(
+        "SELECT run_id, created_at FROM schedule_backfills WHERE schedule_id = $1 AND logical_date = $2",
+    )
+    .bind(schedule_id)
+    .bind(logical_date)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// Mark a slot as one the workflow's cap or the admission gate refused, which
+/// the catch-up sweep leaves out. Nothing ran for it, so a backfill somebody asks for may claim it.
+#[cfg(feature = "ops")]
+pub async fn skip_missed_slot(pool: &Pool, schedule_id: &str, logical_date: &str, now: &str) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO schedule_backfills (schedule_id, logical_date, run_id, created_at)
+         VALUES ($1, $2, 'skipped', $3) ON CONFLICT (schedule_id, logical_date) DO NOTHING",
+    )
+    .bind(schedule_id)
+    .bind(logical_date)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Record which run filled a claimed slot (best-effort).
@@ -7266,11 +7393,14 @@ pub async fn record_backfill_run(
 /// Release a claimed slot whose `create_run` failed so a later sweep can retry it.
 #[cfg(feature = "ops")]
 pub async fn release_backfill_slot(pool: &Pool, schedule_id: &str, logical_date: &str) -> Result<()> {
-    sqlx::query("DELETE FROM schedule_backfills WHERE schedule_id = $1 AND logical_date = $2")
-        .bind(schedule_id)
-        .bind(logical_date)
-        .execute(pool)
-        .await?;
+    // One that was skipped when it was claimed is skipped again.
+    for sql in [
+        "UPDATE schedule_backfills SET run_id = 'skipped'
+          WHERE schedule_id = $1 AND logical_date = $2 AND run_id = 'retried'",
+        "DELETE FROM schedule_backfills WHERE schedule_id = $1 AND logical_date = $2 AND run_id IS NULL",
+    ] {
+        sqlx::query(sql).bind(schedule_id).bind(logical_date).execute(pool).await?;
+    }
     Ok(())
 }
 
@@ -14679,7 +14809,7 @@ mod schedule_fire_tests {
                     format!("schedule:{sch}"),
                 )
                 .of_event(due);
-                let fire = super::super::ScheduleFire { id: &sch, due_at: due, next_fire_at: next, fired_at: &now };
+                let fire = super::super::ScheduleFire { id: &sch, due_at: due, next_fire_at: next, fired_at: &now, ledger: false, gap: false };
                 create_run_for_schedule(&pool, &dag, &yaml, &trigger, &fire).await
             });
         }
@@ -14702,6 +14832,108 @@ mod schedule_fire_tests {
             .await
             .unwrap();
         assert_eq!(moved.as_deref(), Some(next));
+    }
+
+    /// While slots a schedule missed wait for the catch-up sweep, a fire takes
+    /// its own in the sweep's ledger and leaves `last_fired_at`; a slot the
+    /// sweep has taken makes no second run; and the sweep moves the stamp only
+    /// from where it started.
+    #[cfg(feature = "enterprise")]
+    #[tokio::test]
+    async fn a_fire_beside_a_gap_leaves_it_to_the_sweep() {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+            eprintln!("TEST_DATABASE_URL unset - skipping a live-datastore test");
+            return;
+        };
+        let pool = init_pool(&url).await.unwrap();
+        let (wf, sch) = (format!("wf-{}", Uuid::new_v4().simple()), format!("sch-{}", Uuid::new_v4().simple()));
+        let slots = ["2026-11-21T06:00:00+00:00", "2026-11-21T07:00:00+00:00", "2026-11-21T08:00:00+00:00"];
+        let (last, now) = ("2026-11-21T05:00:00+00:00", "2026-11-21T07:30:00+00:00");
+        let yaml = format!("name: {wf}\ntasks:\n  - name: a\n    command: [\"true\"]\n");
+        sqlx::query("INSERT INTO workflows (id, name, spec, created_at, updated_at) VALUES ($1, $1, $2, $3, $3)")
+            .bind(&wf)
+            .bind(&yaml)
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO schedules (id, workflow_id, cron_expr, enabled, catchup, when_expr, next_fire_at,
+                                    last_fired_at, created_at, updated_at)
+             VALUES ($1, $2, '0 0 * * * *', 1, 1, 'true', $3, $4, $4, $4)",
+        )
+        .bind(&sch)
+        .bind(&wf)
+        .bind(slots[0])
+        .bind(last)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let due = claim_due_schedules(&pool, now).await.unwrap().into_iter().find(|s| s.id == sch).unwrap();
+        assert!(due.catchup && due.catchup_window_secs.is_none());
+        assert_eq!(due.last_fired_at.as_deref(), Some(last));
+
+        let dag = DagGraph::from_yaml(&yaml).unwrap();
+        let trigger = crate::models::RunTrigger::engine(crate::models::trigger_kind::SCHEDULE, format!("schedule:{sch}"));
+        let fire = |n: usize| super::super::ScheduleFire {
+            id: &sch,
+            due_at: slots[n],
+            next_fire_at: slots[n + 1],
+            fired_at: now,
+            ledger: true,
+            gap: true,
+        };
+        let stamps = || async {
+            sqlx::query_as::<_, (String, String)>("SELECT next_fire_at, last_fired_at FROM schedules WHERE id = $1")
+                .bind(&sch)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+        assert!(create_run_for_schedule(&pool, &dag, &yaml, &trigger, &fire(0)).await.unwrap().is_some());
+        assert_eq!(stamps().await, (slots[1].to_string(), last.to_string()));
+        assert!(!claim_backfill_slot(&pool, &sch, slots[0], now).await.unwrap(), "the loop has it");
+
+        let missed = |n: usize, from| super::super::MissedSlot { id: &sch, logical_date: slots[n], last_fired_at: from, now };
+        for from in [Some(now), None] {
+            let made = create_missed_run(&pool, &dag, &yaml, &trigger, &missed(1, from)).await.unwrap();
+            assert!(made.is_none(), "fired since it was read");
+        }
+        // Refused for the workflow's cap: the slot is not taken either.
+        let capped = DagGraph::from_yaml(&yaml.replace("tasks:", "max_active_runs: 1\ntasks:")).unwrap();
+        assert!(create_missed_run(&pool, &capped, &yaml, &trigger, &missed(1, Some(last))).await.is_err());
+        assert!(backfill_slot(&pool, &sch, slots[1]).await.unwrap().is_none());
+        let run = create_missed_run(&pool, &dag, &yaml, &trigger, &missed(1, Some(last))).await.unwrap().unwrap();
+        assert_eq!(backfill_slot(&pool, &sch, slots[1]).await.unwrap(), Some((Some(run), now.to_string())));
+        assert!(create_missed_run(&pool, &dag, &yaml, &trigger, &missed(1, Some(last))).await.unwrap().is_none(), "taken");
+        let made: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM run_triggers WHERE source = $1")
+            .bind(format!("schedule:{sch}"))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(made, 2, "the loop's and the sweep's");
+        for gap in [true, false] {
+            let fire = super::super::ScheduleFire { gap, ..fire(1) };
+            assert!(create_run_for_schedule(&pool, &dag, &yaml, &trigger, &fire).await.unwrap().is_none());
+        }
+        // One the cap skipped is no more the sweep's, and still a backfill's, once.
+        skip_missed_slot(&pool, &sch, slots[2], now).await.unwrap();
+        assert!(create_missed_run(&pool, &dag, &yaml, &trigger, &missed(2, Some(last))).await.unwrap().is_none());
+        for _ in 0..2 {
+            assert!(claim_backfill_slot(&pool, &sch, slots[2], now).await.unwrap());
+            assert!(!claim_backfill_slot(&pool, &sch, slots[2], now).await.unwrap());
+            // One whose submission failed leaves it skipped.
+            release_backfill_slot(&pool, &sch, slots[2]).await.unwrap();
+            assert_eq!(backfill_slot(&pool, &sch, slots[2]).await.unwrap().unwrap().0.as_deref(), Some("skipped"));
+        }
+        assert_eq!(stamps().await, (slots[1].to_string(), last.to_string()));
+
+        let listed = list_catchup_schedules(&pool).await.unwrap().into_iter().find(|s| s.id == sch).unwrap();
+        assert_eq!(listed.when_expr.as_deref(), Some("true"));
+        assert!(!schedule_caught_up(&pool, &sch, Some(now), slots[1]).await.unwrap());
+        assert!(!schedule_caught_up(&pool, &sch, None, slots[1]).await.unwrap());
+        assert!(schedule_caught_up(&pool, &sch, Some(last), slots[1]).await.unwrap());
+        assert_eq!(stamps().await.1, slots[1]);
     }
 
     /// A fire whose run is refused (its workflow's cap) keeps nothing: no run,
@@ -14751,10 +14983,10 @@ mod schedule_fire_tests {
                 .unwrap()
         };
 
-        let first = super::super::ScheduleFire { id: &sch, due_at: due, next_fire_at: next, fired_at: &now };
+        let first = super::super::ScheduleFire { id: &sch, due_at: due, next_fire_at: next, fired_at: &now, ledger: false, gap: false };
         let held = create_run_for_schedule(&pool, &dag, &yaml, &trigger_of(due), &first).await.unwrap();
         assert!(held.is_some());
-        let second = super::super::ScheduleFire { id: &sch, due_at: next, next_fire_at: later, fired_at: &now };
+        let second = super::super::ScheduleFire { id: &sch, due_at: next, next_fire_at: later, fired_at: &now, ledger: false, gap: false };
         let err = create_run_for_schedule(&pool, &dag, &yaml, &trigger_of(next), &second).await.unwrap_err();
         assert!(err.is::<crate::models::MaxActiveRunsReached>(), "{err:#}");
         // The refusal names the run that holds the cap.

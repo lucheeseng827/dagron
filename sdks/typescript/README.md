@@ -8,15 +8,19 @@ hand.
 - **Zero dependencies.** ESM, global `fetch`, Node 18+, hand-written `.d.ts`.
 - **Two layers:** `Dag` (a validating spec builder) and `Client` (a typed wrapper
   over the authenticated `dagron-api` gateway).
-- **Full coverage.** `0.12.0` covers the client-facing `dagron-api` HTTP surface
+- **Full coverage, but for dagron actions.** `0.13.0` covers the client-facing `dagron-api` HTTP surface
   and the engine's authoring `TaskSpec`, method for method with the Python SDK
   (the Python SDK's `ROADMAP.md` lists what is deliberately left out). The version
-  tracks the API version it speaks to, so `0.12.x` means "covers the 0.12 gateway".
+  tracks the API version it speaks to, so `0.13.x` means "covers the 0.13 gateway".
+  The routes of dagron actions (`/api/actions/*`, off by default) are not wrapped yet.
 
 ## Install
 
+It is not on npm yet. Install it from a checkout of the repository:
+
 ```bash
-npm install @dagron/sdk
+git clone --depth 1 https://github.com/lucheeseng827/dagron
+npm install ./dagron/sdks/typescript
 ```
 
 ## Author a DAG

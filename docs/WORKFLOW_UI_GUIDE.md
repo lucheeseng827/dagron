@@ -488,12 +488,11 @@ is refused too: dagron before action workflows ignored the key and ran the
 tasks. Saving one needs dagron-api's Postgres build: its apply run's gate is
 bound to the plan (`binds`), which a one-node (SQLite) install cannot check.
 
-> **Not executed yet.** This release validates action workflows and compiles
-> them; it does not run them. The `dagron-step-kube` binary and image that the
-> compiled tasks name, and the intent flow that proposes an action and starts
-> its plan and apply runs, are not shipped yet. What follows under **What it
-> compiles to** describes the runs the compiler emits, not something you can
-> start today.
+> **Off by default.** An action runs only as an intent: someone proposes it, and
+> its plan is decided before its apply run is made ([API.md](API.md), *Action
+> intents*). `DAGRON_ACTIONS_PROPOSE=on` with `DAGRON_ACTIONS_PROPOSERS` turns
+> proposing on; until then an action workflow is validated and compiled, and
+> nothing of it runs.
 
 ```yaml
 name: k8s-scale                 # required
@@ -558,7 +557,7 @@ value a run may be given renders one key for one object:
 
 `blast_radius.reversible: true` needs a rollback.
 
-**What it compiles to** (what the compiler emits; nothing runs it yet). Every
+**What it compiles to** (the runs an intent makes). Every
 task but the gate is a `step: kube-action`
 task, which runs the `dagron-step-kube` image (`DAGRON_STEP_KUBE_IMAGE`
 overrides it) as the class's ServiceAccount, with `artifact_api: true` and
@@ -575,8 +574,7 @@ the list must not take in (the step's README, "Network").
 - The **apply** run, `action-apply`: `plan → approve → drift_check → apply →
   verify`, then `rollback` if apply or verify failed, and `record` once every
   other task has ended. `plan` brings in the plan run's `plan/plan.json` and
-  refuses it unless its sha256 is the digest the intent recorded (that
-  cross-run read needs A4's route, and is not served yet). `approve`
+  refuses it unless its sha256 is the digest the intent recorded. `approve`
   is a `type: approval` gate that `binds: [plan/plan.json]`, with
   `not_triggerer: true`, the block's approvers and timeout, and
   `approval_on_timeout: reject`; it is left out when the policy allows the plan
@@ -587,7 +585,7 @@ the list must not take in (the step's README, "Network").
   which is no failure. A failed or cancelled apply, or a failed verify, starts
   it. A whole run cancelled, or past its deadline, stops `rollback` and
   `record` too; what then becomes of a change already written is the intent's
-  to recover (not built yet). The run has `max_active_runs: 1`,
+  to recover, by a run of its own (`action-recover`). The run has `max_active_runs: 1`,
   `concurrency_key: <target>` and `when_full: refuse`, under one name for
   every class, so a target has one apply at a time whatever class asks. The
   engine counts `max_active_runs` by workflow name and key, and that name

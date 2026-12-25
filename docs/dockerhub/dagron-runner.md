@@ -72,6 +72,11 @@ A runner scaled away is sent SIGTERM and **drains**: it takes nothing more and
 lets its tasks finish. Give it a `terminationGracePeriodSeconds` as long as
 your longest task.
 
+A runner **cut off from dagron-api** stops its tasks before its session lapses
+(from 0.13.0), so another runner does not repeat them while they run on. A stop it
+cannot confirm in time is recorded as unseen, so keep tasks safe to run twice.
+`DAGRON_RUNNER_SELF_FENCE=off` turns this off.
+
 On a Mac, a Windows host or bare metal, run the binary instead of this image
 (`DAGRON_RUNNER_EXECUTOR=local` or `docker`). The GitHub release carries it for
 Linux x86_64 and arm64 (static), macOS arm64 and Windows x86_64.

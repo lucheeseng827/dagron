@@ -15,7 +15,7 @@ binary, zero infrastructure to get started.
 [![Engine image size](https://img.shields.io/docker/image-size/mancube/dagron-engine?sort=semver&label=engine%20image)](https://hub.docker.com/r/mancube/dagron-engine)
 [![Platforms](https://img.shields.io/badge/platform-linux%2Famd64%20%7C%20arm64-informational)](https://hub.docker.com/r/mancube/dagron-engine)
 
-**Status: released.** The current release is **0.13.0**. Each tagged release
+**Status: released.** The current release is **0.13.1**. Each tagged release
 publishes:
 - multi-arch images (`linux/amd64`, `linux/arm64`): `mancube/dagron-engine`,
   `-engine-localdev`, `-api`, `-gitops` and `-mcp`; the CI service `-ci`, with
@@ -33,6 +33,8 @@ control plane and no cluster to operate. Since 0.11 the same engine runs your
 repository's CI ([below](#ci-on-the-same-engine)).
 
 > **Upgrading?** Read [`docs/UPGRADING.md`](docs/UPGRADING.md) first.
+> - **From 0.13.0 to 0.13.1:** nothing to migrate. Fixes to dagron-ci, the remote
+>   runner and the console.
 > - **From 0.12.x to 0.13.0:** upgrade the engines first, then dagron-api.
 >   The migrations (SQLite 093–098, Postgres 122–133) add tables, columns,
 >   indexes and functions, and two rewrite existing rows; on Postgres one
@@ -151,7 +153,7 @@ podman compose   -f compose.quickstart.yaml up -d   # podman ≥ 4.7, provider i
 podman-compose   -f compose.quickstart.yaml up -d   # standalone provider, older podman too
 ```
 
-The images are pinned (`DAGRON_VERSION`, default **0.13.0** — the current
+The images are pinned (`DAGRON_VERSION`, default **0.13.1** — the current
 release). Floating `:latest` is deliberately not the default: a quickstart that
 silently changes under you is worse than one you have to bump.
 

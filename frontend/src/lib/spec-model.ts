@@ -495,6 +495,14 @@ export function formatCommand(argv: string[]): string {
     .join(" ");
 }
 
+/// What the command's field shows: the text as it was `typed`, for as long as it
+/// reads as the workflow's `command`. Drawn from the command alone, the space
+/// just typed after a word is gone, as the command has no place for it.
+export function shownCommand(command: string[], typed: string | undefined): string {
+  if (typed !== undefined && JSON.stringify(parseCommand(typed)) === JSON.stringify(command)) return typed;
+  return formatCommand(command);
+}
+
 /// True if adding `from -> to` (to depends_on from) would create a cycle, or if
 /// the edge is a self-loop. Used to reject illegal dependency edges.
 export function wouldCycle(tasks: Task[], from: string, to: string): boolean {

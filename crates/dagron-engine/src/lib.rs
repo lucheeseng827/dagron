@@ -2754,7 +2754,11 @@ pub async fn run(seams: Seams) -> Result<()> {
             if db_schedules_on {
                 let (p, l, m) = (pool.clone(), Arc::clone(&is_leader), Arc::clone(&metrics));
                 let g = admission_gate.clone();
-                tokio::spawn(async move { schedule::run(p, l, m, g).await });
+                #[cfg(feature = "enterprise")]
+                let catch_up = auto_backfill_cfg.as_ref().map(|c| c.default_window_secs);
+                #[cfg(not(feature = "enterprise"))]
+                let catch_up = None;
+                tokio::spawn(async move { schedule::run(p, l, m, g, catch_up).await });
             }
 
             // First-class paced backfill jobs (#18) — leadership-gated, always on in
@@ -2770,7 +2774,8 @@ pub async fn run(seams: Seams) -> Result<()> {
             #[cfg(feature = "enterprise")]
             if let Some(cfg) = auto_backfill_cfg {
                 let (p, l, m) = (pool.clone(), Arc::clone(&is_leader), Arc::clone(&metrics));
-                tokio::spawn(async move { backfill::run(p, cfg, l, m).await });
+                let g = admission_gate.clone();
+                tokio::spawn(async move { backfill::run(p, cfg, l, m, g).await });
             }
 
             if let Some(path) = cron_config {

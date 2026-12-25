@@ -128,7 +128,7 @@ pending while it waits or runs, then its outcome (below).
 macOS arm64 and Windows x86_64, beside `dagron`, which `dagron-ci run` needs.
 0.11.0 shipped it in the `mancube/dagron-ci` image alone; with that release, a command
 that needs no server is
-`docker run --rm -v "$PWD:/repo" -w /repo docker.io/mancube/dagron-ci:0.13.0 validate`.
+`docker run --rm -v "$PWD:/repo" -w /repo docker.io/mancube/dagron-ci:0.13.1 validate`.
 
 ### Trust classes
 
@@ -1155,8 +1155,11 @@ runner may start on, before one does.
 runner of the fleet's whose run did not succeed failed because its runner
 died (its pod was evicted, its node lost, its process killed), and not
 because of what it ran: GitHub's runner ends well after its one job,
-however the job ended. It is run again through GitHub's API, as a new
-attempt of its workflow run. GitHub runs a job again once its workflow run
+however the job ended. So did a GitHub runner whose run's task was started
+twice, though that run reads as succeeded: the engine hands a task out
+again when it loses its worker (a spot machine taken back), and the second
+start finds the runner's configuration used and exits. The job is run again
+through GitHub's API, as a new attempt of its workflow run. GitHub runs a job again once its workflow run
 is over, so the job is asked for each minute, for an hour. Not for a runner
 that had its label's whole time, which the next would have too; not for one
 dagron-ci stopped itself; and never twice for a job of one name of a

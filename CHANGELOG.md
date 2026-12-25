@@ -6,6 +6,37 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-25
+
+Fixes to dagron-ci, the remote runner and the console. Nothing to migrate and no
+setting to change. The SDKs, whose 0.13 methods were merged and not yet released,
+are 0.13.0.
+
+### Changed
+
+- **The SDKs are 0.13.0 (Python `dagron-sdk`, TypeScript `@dagron/sdk`):** the
+  first with the remote runners' methods. They do not wrap the routes of dagron
+  actions (`/api/actions/*`, off by default); their pages say so.
+
+### Fixed
+
+- **A fleet job whose machine is lost is run again.** The engine hands the
+  runner's task out again when its worker is lost, and that second start, its
+  registration used, exits well: the run read as succeeded, and dagron-ci took
+  the job for one that had failed of itself. A GitHub runner's task started twice is
+  now a runner that died, so its job is run again, once (`retry`).
+- **A task that succeeded while the runner was cut off is not run again.** A
+  remote runner that gets the same task back after its session lapsed says the
+  success it already has.
+- **A small pipeline file cannot take all of dagron-ci's memory.** What a file's
+  YAML aliases, and a GitLab pipeline's `extends` and `!reference`, come to is
+  bounded: 16 MiB for a file, 64 MiB for a commit's together. One past that is
+  refused with the reason, and the commit's others run.
+- **The console opens a failed run on the task that failed**, and the visual
+  editor's command field keeps the spaces typed into it.
+- **The TypeScript SDK's README no longer says `npm install @dagron/sdk`.** The
+  package is not on npm; it installs from a checkout.
+
 ## [0.13.0] - 2026-12-24
 
 ### Highlights

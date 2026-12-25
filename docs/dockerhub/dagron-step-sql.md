@@ -76,6 +76,8 @@ report, `parity.json`, is kept with the run's artifacts when the task has
 queries that the verdict and the keys come from, and what each side answered, which
 `dagron-step-sql receipt` checks with no database, and which `PARITY_RECEIPT_PRIVATE_KEY` signs.
 
+From 0.13.0 it is also a step dagron knows, `step: sql-parity`. With `key`, a difference is narrowed to its rows: missing, extra or changed.
+
 For the statement APIs, `SQL_DSN` is the API's host with the session as query parameters (`https://<account>.snowflakecomputing.com/?warehouse=…&database=…`, `https://bigquery.googleapis.com/?project=…&dataset=…`, `https://<workspace>.cloud.databricks.com/?warehouse_id=…`), and `SQL_PASSWORD` is the bearer token. BigQuery with no `SQL_PASSWORD` takes its token from the GCE metadata server. Values arrive as the APIs' text. The crate README has the details.
 
 ## Configure it

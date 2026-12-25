@@ -24,6 +24,10 @@
 //!   lapsed, so that a task never runs here and elsewhere at once. A result
 //!   whose work ended before the fence is still said, also one that was
 //!   still waiting for the uplink when the fence came.
+//! - **A task that succeeded while dagron-api was out of reach**, and that was
+//!   taken back before that could be said, may come to this runner again. It is
+//!   not run a second time: how it came out is said of the new attempt
+//!   ([`Shared::succeeded_unheard`]).
 //! - **Drain**: on a signal, or when dagron-api says so, the runner takes
 //!   nothing more, lets what it runs finish, closes its session and exits. A
 //!   second signal stops the tasks now.
@@ -65,6 +69,18 @@ const OUTPUT_MAX: usize = 4 * 1024 * 1024;
 /// uplink, the end of its log held for its answer first: by then the session
 /// has lapsed, and the task been taken back.
 const RESULT_GIVE_UP: Duration = Duration::from_secs(15 * 60);
+
+/// How long a success that was not taken is kept for when its task comes back:
+/// longer than a line is cut for a night, or a weekend's start.
+const UNHEARD_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The most of them kept, the newest: each holds the end of a task's output.
+const UNHEARD_MOST: usize = 64;
+
+/// The first line of the log of an attempt that ran nothing, since the one
+/// before it had succeeded: what follows is what that one printed.
+const SAID_AGAIN: &str = "dagron-runner: not run again. The attempt before this one succeeded while dagron \
+    could not be reached; this is what it printed:";
 
 /// Whether, and how, the runner is asked to stop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -133,6 +149,20 @@ pub(crate) struct State {
     /// Each `(task, fence)` given up on its session's fence, with the budget
     /// its work is to be gone within: stopped, and nothing more said of it.
     fenced: HashMap<(String, i64), Duration>,
+    /// Each task that succeeded here and whose success dagron-api has not
+    /// taken: it has not been heard, or it came too late.
+    unheard: HashMap<String, Unheard>,
+}
+
+/// A success dagron-api has not taken, and the attempt it was of.
+#[derive(Debug, Clone)]
+struct Unheard {
+    fence: i64,
+    attempt: i64,
+    /// Its `DAGRON_IDEMPOTENCY_KEY`.
+    key: Option<String>,
+    output: String,
+    at: Instant,
 }
 
 struct SessionLease {
@@ -144,6 +174,9 @@ struct SessionLease {
 #[derive(Debug, Clone)]
 struct Holding {
     fence: i64,
+    /// The attempt's `DAGRON_IDEMPOTENCY_KEY`: the next claim's too where this
+    /// one's session is lost, and another where the task is run again.
+    key: Option<String>,
     session_id: String,
     /// Its result reached the uplink and is being said: a fence after that
     /// does not take it back. It ended before the fence, and dagron-api
@@ -354,6 +387,50 @@ impl Shared {
             self.self_fenced.fetch_sub(1, Ordering::Relaxed);
         }
         Some(holding)
+    }
+
+    /// Keep that `task_id` succeeded, until dagron-api has taken it.
+    fn keep_unheard(&self, task_id: &str, said: Unheard) {
+        let mut state = self.lock();
+        state.unheard.retain(|_, u| u.at.elapsed() < UNHEARD_FOR);
+        // An attempt that ended after a later one of its task says nothing new.
+        if state.unheard.get(task_id).is_some_and(|u| u.fence > said.fence) {
+            return;
+        }
+        if state.unheard.len() >= UNHEARD_MOST {
+            let oldest = state.unheard.iter().min_by_key(|(_, u)| u.at).map(|(id, _)| id.clone());
+            oldest.and_then(|id| state.unheard.remove(&id));
+        }
+        state.unheard.insert(task_id.to_string(), said);
+    }
+
+    /// dagron-api has it.
+    fn heard(&self, task_id: &str, fence: i64) {
+        let mut state = self.lock();
+        if state.unheard.get(task_id).is_some_and(|u| u.fence == fence) {
+            state.unheard.remove(task_id);
+        }
+    }
+
+    /// What `task_id` printed, where the attempt just before this one succeeded
+    /// here and dagron-api never heard: the session lapsed with the line down,
+    /// and the task was handed on, to this runner as it happens.
+    ///
+    /// Only the very next claim is answered so. The fence goes up by one with a
+    /// claim and with nothing else, so nobody ran the task in between; and a task
+    /// that somebody cleared, to have it run again, counts its attempts from the
+    /// start. Its idempotency key is the lost attempt's, too: a success that
+    /// dagron-api did record, with only the answer lost, may be followed by the
+    /// task's next iteration (`repeat:`), which is another. A failure is not
+    /// kept: another try is what a failure may be given.
+    fn succeeded_unheard(&self, task_id: &str, fence: i64, attempt: i64, key: Option<&str>) -> Option<String> {
+        let unheard = self.lock().unheard.remove(task_id)?;
+        (unheard.fence + 1 == fence
+            && unheard.attempt + 1 == attempt
+            && key.is_some()
+            && unheard.key.as_deref() == key
+            && unheard.at.elapsed() < UNHEARD_FOR)
+            .then_some(unheard.output)
     }
 
     /// The session's run loop is over: its clock goes once it holds nothing.
@@ -735,11 +812,50 @@ impl Runner {
         }
     }
 
+    /// Say of this attempt how the one before it came out, which dagron-api did
+    /// not hear: its log says so, with what the task had printed.
+    fn say_again(&self, task_id: String, session_id: &str, fence: i64, attempt: i64, output: String) {
+        let result = TaskResult {
+            task_id: task_id.clone(),
+            worker_id: session_id.to_string(),
+            success: true,
+            timed_out: false,
+            backpressure: false,
+            output: Some(output.clone()),
+            attempt,
+            max_attempts: 1,
+            retry_delay_secs: 0,
+            retry_max_delay_secs: None,
+            retry_on_timeout: true,
+            retryable: true,
+            end_unconfirmed: false,
+            fence,
+            finished: Instant::now(),
+            spec: None,
+            stopped: Stopped::No,
+            teardown: false,
+            fenced: false,
+            confined: false,
+            fault: None,
+        };
+        // Through the uplink like any other: its log first, then its result.
+        let _ = self.logs_tx.send(LogChunk {
+            task_id,
+            fence,
+            first: true,
+            chunk: format!("{SAID_AGAIN}\n{output}"),
+        });
+        let _ = self.results_tx.send(result);
+    }
+
     /// Run `job` on the pool, or say why it does not run here.
     fn dispatch(&self, job: Job, session_id: &str) {
         let task_id = job.task_id.clone();
         let fence = job.fence;
         let attempt = job.attempt;
+        // The last of the name, as the task gets it: dagron-api adds its own
+        // after what the task sets.
+        let key = job.env.iter().rfind(|v| v.name == dagron_core::models::IDEMPOTENCY_KEY_ENV).map(|v| v.value.clone());
         // A claim answered after the session's fence: the lease may lapse
         // before the work could be stopped, so it does not start. Nothing is
         // said of it; dagron-api's sweep hands it on with the session's other
@@ -752,10 +868,19 @@ impl Runner {
             task_id.clone(),
             Holding {
                 fence,
+                key: key.clone(),
                 session_id: session_id.to_string(),
                 saying: false,
             },
         );
+        if let Some(output) = self.shared.succeeded_unheard(&task_id, fence, attempt, key.as_deref()) {
+            tracing::info!(
+                %task_id, fence, attempt = attempt + 1,
+                "not run again: it succeeded here while dagron-api could not be reached, and that is said now"
+            );
+            self.say_again(task_id, session_id, fence, attempt, output);
+            return;
+        }
         let refuse = |why: String| {
             tracing::warn!(%task_id, reason = %why, "the task does not run here");
             let _ = self.refused_tx.send(Refused {
@@ -962,6 +1087,19 @@ async fn uplink(
                 // of their own: a log's end comes at once, and a large one
                 // would hold up every other task's log and result here.
                 let buf = bufs.remove(&result.task_id);
+                if result.success && result.stopped == Stopped::No {
+                    let output = result.output.clone().unwrap_or_default();
+                    shared.keep_unheard(
+                        &result.task_id,
+                        Unheard {
+                            fence: result.fence,
+                            attempt: result.attempt,
+                            key: holding.key.clone(),
+                            output: dagron_executor::executor::cap_output(output, OUTPUT_MAX),
+                            at: Instant::now(),
+                        },
+                    );
+                }
                 let (task_id, report) = report_of(&holding.session_id, result);
                 let (client, shared, revoked) = (client.clone(), Arc::clone(&shared), Arc::clone(&revoked));
                 // One give-up for the two: the log's end is held for as long
@@ -1262,6 +1400,7 @@ async fn say(
         match client.result(&task_id, &report).await {
             Ok(()) => {
                 tracing::info!(%task_id, outcome = report.outcome.as_str(), "result said");
+                shared.heard(&task_id, report.fence);
                 break;
             }
             Err(CallError::Conflict(_)) | Err(CallError::Gone) => {

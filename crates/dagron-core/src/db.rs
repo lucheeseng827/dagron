@@ -741,6 +741,40 @@ pub struct ScheduleFire<'a> {
     pub next_fire_at: &'a str,
     /// `last_fired_at` (and `updated_at`).
     pub fired_at: &'a str,
+    /// The catch-up sweep runs for this schedule: a slot it has taken in its
+    /// ledger (`schedule_backfills`) is `Ok(None)`, with nothing moved. The
+    /// other way round, the sweep takes none once `last_fired_at` has moved.
+    pub ledger: bool,
+    /// Slots the schedule missed wait for that sweep, which starts from
+    /// `last_fired_at`: the fire leaves that as it is, and takes its own slot in
+    /// the ledger. Only then: a slot in the ledger is one no backfill runs again.
+    pub gap: bool,
+}
+
+/// One slot a schedule missed, which the catch-up sweep runs
+/// (`create_missed_run`, on either backend). Its place in the ledger
+/// (`schedule_backfills`) and its run commit together or not at all, so an
+/// engine stopped between the two leaves the slot to the next sweep.
+#[derive(Debug, Clone, Copy)]
+pub struct MissedSlot<'a> {
+    /// The schedule's id.
+    pub id: &'a str,
+    /// The slot, as the ledger has it.
+    pub logical_date: &'a str,
+    /// The schedule's `last_fired_at` as the sweep read it. Once the schedule
+    /// loop has fired since, the slot may be the one it ran, and is not taken.
+    pub last_fired_at: Option<&'a str>,
+    /// When it is taken.
+    pub now: &'a str,
+}
+
+/// The slot of a schedule that a run is for.
+#[derive(Debug, Clone, Copy)]
+pub enum ScheduleSlot<'a> {
+    /// The schedule's own fire of it.
+    Fire(&'a ScheduleFire<'a>),
+    /// The catch-up sweep's.
+    Missed(&'a MissedSlot<'a>),
 }
 
 /// The slot a fire came to consume had moved on: the schedule's

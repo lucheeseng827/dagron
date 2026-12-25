@@ -136,4 +136,20 @@ setGalleryAutoOpen(false);
 assert.equal(shouldAutoOpenGallery(0), false, "opting out keeps it closed");
 checks += 4;
 
+// The command's field keeps what is typed while it says what the workflow has:
+// letter by letter, a space between two words is not lost.
+{
+  const { parseCommand, shownCommand } = await import("@/lib/spec-model");
+  for (const line of ["echo hello world", 'sh -c "echo a  b"', "echo 'it is' ", "a\\ b "]) {
+    let typed = "";
+    for (const key of line) {
+      typed = shownCommand(parseCommand(typed), typed) + key;
+      assert.equal(shownCommand(parseCommand(typed), typed), typed);
+    }
+    assert.equal(typed, line);
+  }
+  // Changed from elsewhere (the YAML tab), it shows the workflow's.
+  assert.equal(shownCommand(["ls", "-l"], "echo "), "ls -l");
+}
+
 console.log(`check:kinds — ${checks} checks passed (${STARTERS.length} starters)`);

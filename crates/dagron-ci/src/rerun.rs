@@ -58,8 +58,9 @@ pub(crate) const SWEEP_EVERY: Duration = Duration::from_secs(30);
 pub(crate) enum Sight {
     /// It is running.
     Running,
-    /// It is there, and not running: how it reads.
-    Over(String),
+    /// It is there, and not running: how it reads, and whether a task of it
+    /// was started more than once.
+    Over { status: String, restarted: bool },
     /// dagron-api has no such run.
     Gone,
 }
@@ -104,6 +105,15 @@ pub struct Reruns {
 #[derive(Deserialize)]
 struct RunStatus {
     status: String,
+    #[serde(default)]
+    tasks: Vec<TaskStarts>,
+}
+
+#[derive(Deserialize)]
+struct TaskStarts {
+    /// How many times a worker took it to run.
+    #[serde(default)]
+    attempt: i64,
 }
 
 #[derive(Deserialize)]
@@ -186,7 +196,10 @@ impl Reruns {
                     .map_err(|e| format!("reading {url}: not a run: {e}"))?;
                 Ok(match run.status.as_str() {
                     "running" => Sight::Running,
-                    _ => Sight::Over(run.status),
+                    _ => Sight::Over {
+                        restarted: run.tasks.iter().any(|task| task.attempt > 1),
+                        status: run.status,
+                    },
                 })
             }
             404 => Ok(Sight::Gone),

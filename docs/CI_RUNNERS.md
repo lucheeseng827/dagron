@@ -832,10 +832,7 @@ it.
   (`actions/cache` as an action, which `dagron-import` rewrites as a
   `workspace.cache`).
 - **Credentials for an image** on Docker.
-- **A metric, a command or a route for the fleet's runners**; runners
-  registered for an organization; a runner kept warm; a fleet job run
-  again because its runner died; Docker inside a fleet job; a size for a
-  runner by label.
+- **A size for a runner by label**, for the fleet's runners.
 - **A following log in the console**, which polls a job's log as it grows.
   dagron-api's stream and `dagron-ci logs --follow` follow it as it is
   written.

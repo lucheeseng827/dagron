@@ -166,8 +166,12 @@ impl Ran {
 
 /// `dagron-ci run ARGS` in `repo`, with `env` on top of this environment.
 fn run(repo: &Repo, args: &[&str], env: &[(&str, &str)]) -> Ran {
+    run_from(Path::new(BIN), repo, args, env)
+}
+
+fn run_from(bin: &Path, repo: &Repo, args: &[&str], env: &[(&str, &str)]) -> Ran {
     let mut child = Started(
-        Command::new(BIN)
+        Command::new(bin)
             .arg("run")
             .args(args)
             .current_dir(repo.dir.path())
@@ -591,11 +595,33 @@ fn docker_answers() -> bool {
     up
 }
 
+/// dagron-ci with what it looks for beside itself, in a temporary directory.
+/// Its dagron-ci-exec is mounted into every container, and a job whose Docker
+/// daemon is another container's shares its temporary files with it, but not
+/// the build's.
+fn where_docker_sees_it(engine: &Path) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("dagron-ci");
+    let exec = Path::new(BIN).with_file_name("dagron-ci-exec");
+    // By `cp`: a copy this process writes is, for a moment, open for writing in
+    // a child another test starts, and cannot be run ("text file busy").
+    let copied = Command::new("cp")
+        .arg(BIN)
+        .args(exec.is_file().then_some(exec))
+        .arg(dir.path())
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    std::os::unix::fs::symlink(engine, dir.path().join("dagron")).unwrap();
+    (dir, bin)
+}
+
 #[test]
 fn on_docker_the_working_tree_is_mounted_where_it_is() {
-    if engine().is_none() || !docker_answers() {
+    let Some(engine) = engine().filter(|_| docker_answers()) else {
         return;
-    }
+    };
+    let (_dir, bin) = where_docker_sees_it(&engine);
     let repo = Repo::new(&[(
         "ci.yaml",
         "name: ci
@@ -612,7 +638,7 @@ tasks:
 ",
     )]);
     let sha = repo.git(&["rev-parse", "HEAD"]);
-    let ran = run(&repo, &[], &[]);
+    let ran = run_from(&bin, &repo, &[], &[]);
     assert_eq!(ran.code, Some(0), "{}", ran.stderr);
     assert!(ran.says(", on docker, with "));
     assert!(
@@ -692,9 +718,10 @@ fn a_request_it_cannot_run_is_a_usage_error() {
 
 #[test]
 fn ctrl_c_on_docker_removes_the_run_s_containers() {
-    if engine().is_none() || !docker_answers() {
+    let Some(engine) = engine().filter(|_| docker_answers()) else {
         return;
-    }
+    };
+    let (_dir, bin) = where_docker_sees_it(&engine);
     let repo = Repo::new(&[(
         "ci.yaml",
         "name: ci
@@ -706,7 +733,7 @@ tasks:
 ",
     )]);
     let mut child = Started(
-        Command::new(BIN)
+        Command::new(&bin)
             .arg("run")
             .current_dir(repo.dir.path())
             .stdin(Stdio::null())

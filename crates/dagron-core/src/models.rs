@@ -1574,6 +1574,13 @@ pub struct DueSchedule {
     /// schedule's run outcome counts before firing; a true result stops the
     /// schedule instead of firing. `None` = never auto-stop.
     pub stop_expr: Option<String>,
+    /// Whether the schedule is opted into automatic catch-up, how far back that
+    /// looks (`None`: the engine's default), and when it last fired. While
+    /// slots it missed wait to be caught up, a fire leaves `last_fired_at`,
+    /// where the catch-up starts from, as it is.
+    pub catchup: bool,
+    pub catchup_window_secs: Option<i64>,
+    pub last_fired_at: Option<String>,
 }
 
 /// A schedule opted into automatic catch-up (QW3 auto-catchup). Read by the engine's
@@ -1599,6 +1606,8 @@ pub struct CatchupSchedule {
     pub catchup_window_secs: Option<i64>,
     /// Per-sweep run cap, overriding the engine default.
     pub catchup_max_runs: Option<i64>,
+    /// The schedule's `when:` gate, which a missed slot is held to as well.
+    pub when_expr: Option<String>,
 }
 
 /// A first-class backfill job (fast-win #18). A durable,

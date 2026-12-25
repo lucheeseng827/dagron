@@ -20,6 +20,16 @@ use cron::Schedule;
 // In dagron-core, so that dagron-api's backfill binds the same names.
 pub use dagron_core::logical_date::insert_logical_date;
 
+/// The furthest back a catch-up window reaches, whatever it says: ten years.
+/// The API takes any number, and one past what a date holds would stop the loop
+/// that subtracts it.
+const LONGEST_WINDOW_SECS: i64 = 10 * 365 * 86_400;
+
+/// Where a catch-up window of `window_secs` starts.
+pub fn window_start(now: DateTime<Utc>, window_secs: i64) -> DateTime<Utc> {
+    now - chrono::TimeDelta::seconds(window_secs.clamp(0, LONGEST_WINDOW_SECS))
+}
+
 /// Strictly parse an IANA timezone name. Empty / whitespace → UTC. Returns an
 /// error on an unknown name — used at the write path (dagron-api) to reject a
 /// bad timezone with a 400 rather than silently storing it.

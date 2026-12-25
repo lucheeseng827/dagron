@@ -173,7 +173,12 @@ another runner:
   whose result reached the uplink before the fence is not fenced: the end
   of its log and its result are still said, past the lapse of the
   session's lease, until the sweep takes the task back (dagron-api then
-  answers 409, and both are dropped). A task claimed into a fenced session
+  answers 409, and both are dropped). A task that succeeded so, and that comes
+  to this runner again as the next claim of it, is not run a second time: the
+  runner says of the new attempt how the last one came out, and its log says
+  that too. It remembers for a day, and until it is restarted. A failure is
+  not remembered, and another runner knows nothing of it: there the task runs
+  again. A task claimed into a fenced session
   is not run. A task that is still being
   stopped keeps its place in `DAGRON_RUNNER_CAPACITY`, so the runner does not
   take more work than it can run.

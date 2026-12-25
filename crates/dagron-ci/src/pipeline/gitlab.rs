@@ -42,6 +42,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{json, Map, Value};
 use serde_yaml::Value as Yaml;
 
+use super::bounded::weigh_value;
 use super::compile::{Changes, Event};
 use super::glob::Patterns;
 use super::{Pipeline, Problem, Reports, Step, Task, TaskHooks, Triggers};
@@ -174,7 +175,7 @@ pub struct Settings {
 
 /// `.dagron/ci.yaml` read for its `gitlab:` alone, whatever else it holds.
 pub fn settings_in(text: &str) -> Result<Settings, Vec<Problem>> {
-    let value: Value = serde_yaml::from_str(text).map_err(|e| {
+    let value: Value = super::bounded::from_str(text).map_err(|e| {
         vec![Problem {
             path: String::new(),
             message: format!("not YAML settings can be read from: {e}"),
@@ -526,7 +527,7 @@ fn variables_and(
 /// local`, or a bare path), in the order given. Anything else it includes
 /// is refused when the pipeline is read ([`parse`]); here it is passed over.
 pub fn local_includes(text: &str) -> Result<Vec<String>, String> {
-    let yaml: Yaml = serde_yaml::from_str(text).map_err(|e| format!("is not YAML: {e}"))?;
+    let yaml: Yaml = super::bounded::from_str(text).map_err(|e| format!("is not YAML: {e}"))?;
     let Some(include) = yaml.as_mapping().and_then(|m| m.get("include")) else {
         return Ok(Vec::new());
     };
@@ -677,25 +678,21 @@ fn deep_merge(base: &mut Yaml, over: &Yaml) {
     }
 }
 
-/// The most YAML nodes a pipeline's references and templates may make, all
-/// together: what a small file of references to references, or of
-/// templates named many times over, cannot grow past.
-const MAX_NODES: usize = 1_000_000;
+/// The most a pipeline's templates may weigh once merged into its jobs, and
+/// what its references name once put in ([`super::bounded`]): what a small file
+/// of references to references, or of one long script that thousands of jobs
+/// extend, cannot grow past.
+const MAX_MADE: usize = super::bounded::MAX_WEIGHT;
 
-/// How many nodes `value` is.
-fn nodes(value: &Yaml) -> usize {
-    match value {
-        Yaml::Mapping(map) => 1 + map.iter().map(|(_, v)| nodes(v)).sum::<usize>(),
-        Yaml::Sequence(items) => 1 + items.iter().map(nodes).sum::<usize>(),
-        Yaml::Tagged(tagged) => 1 + nodes(&tagged.value),
-        _ => 1,
-    }
+/// The problem of a pipeline whose `what` make more than that.
+fn too_much(what: &str) -> String {
+    format!("its {what} make more than {} MiB of it", MAX_MADE >> 20)
 }
 
-/// What `!reference` has resolved, by the names it gave, and how many
-/// nodes they may still make.
+/// What `!reference` has resolved, by the names it gave, and what they may
+/// still weigh.
 struct Referenced {
-    /// Each, and how many nodes it is.
+    /// Each, and what it weighs.
     done: BTreeMap<Vec<String>, (Yaml, usize)>,
     budget: usize,
     /// The budget is spent: every reference after is nothing, said once.
@@ -745,7 +742,7 @@ fn references(
                 if *size > seen.budget {
                     check.problem(
                         "",
-                        format!("its references make more than {MAX_NODES} nodes"),
+                        too_much("references"),
                     );
                     seen.spent = true;
                     *value = Yaml::Null;
@@ -778,16 +775,12 @@ fn references(
                 *value = Yaml::Null;
                 return;
             }
-            let size = nodes(&resolved);
-            if size > seen.budget {
-                check.problem(
-                    "",
-                    format!("its references make more than {MAX_NODES} nodes"),
-                );
+            let Some(size) = weigh_value(&resolved, seen.budget) else {
+                check.problem("", too_much("references"));
                 seen.spent = true;
                 *value = Yaml::Null;
                 return;
-            }
+            };
             seen.budget -= size;
             seen.done.insert(names, (resolved.clone(), size));
             *value = resolved;
@@ -815,7 +808,7 @@ fn references(
 
 /// A file of the pipeline, read as YAML with its merge keys applied.
 fn load(path: &str, text: &str) -> Result<Yaml, String> {
-    let mut value: Yaml = serde_yaml::from_str(text).map_err(|e| {
+    let mut value: Yaml = super::bounded::from_str(text).map_err(|e| {
         if path.is_empty() {
             format!("is not YAML: {e}")
         } else {
@@ -909,10 +902,10 @@ fn merged(
 /// The document with each job and template's `extends` merged under it, its
 /// templates' own templates first, each template made once. GitLab does
 /// this before it resolves `!reference`, which then reads jobs as their
-/// templates made them.
-fn extended(doc: &Yaml, check: &mut Check) -> Yaml {
+/// templates made them. `None` where they make more than [`MAX_MADE`].
+fn extended(doc: &Yaml, check: &mut Check) -> Option<Yaml> {
     let Some(map) = doc.as_mapping() else {
-        return doc.clone();
+        return Some(doc.clone());
     };
     fn resolve(
         doc: &serde_yaml::Mapping,
@@ -920,13 +913,14 @@ fn extended(doc: &Yaml, check: &mut Check) -> Yaml {
         value: &Yaml,
         depth: usize,
         made: &mut BTreeMap<String, Yaml>,
+        left: &mut usize,
         check: &mut Check,
-    ) -> Yaml {
+    ) -> Option<Yaml> {
         if let Some(done) = made.get(name) {
-            return done.clone();
+            return Some(done.clone());
         }
         let parents: Vec<String> = match value.as_mapping().and_then(|m| m.get("extends")) {
-            None => return value.clone(),
+            None => return Some(value.clone()),
             Some(Yaml::String(one)) => vec![one.clone()],
             Some(Yaml::Sequence(many)) => many
                 .iter()
@@ -937,7 +931,7 @@ fn extended(doc: &Yaml, check: &mut Check) -> Yaml {
                     &format!("{name}.extends"),
                     "is a job's name, or a list of them",
                 );
-                return value.clone();
+                return Some(value.clone());
             }
         };
         if depth >= MAX_EXTENDS {
@@ -945,7 +939,7 @@ fn extended(doc: &Yaml, check: &mut Check) -> Yaml {
                 &format!("{name}.extends"),
                 format!("nests more than {MAX_EXTENDS} deep, or in a circle"),
             );
-            return value.clone();
+            return Some(value.clone());
         }
         let mut out = Yaml::Mapping(Default::default());
         let mut named = BTreeSet::new();
@@ -957,7 +951,7 @@ fn extended(doc: &Yaml, check: &mut Check) -> Yaml {
             }
             match doc.get(parent.as_str()) {
                 Some(found) if found.is_mapping() => {
-                    let base = resolve(doc, parent, found, depth + 1, made, check);
+                    let base = resolve(doc, parent, found, depth + 1, made, left, check)?;
                     deep_merge(&mut out, &base);
                 }
                 _ => check.problem(
@@ -970,10 +964,12 @@ fn extended(doc: &Yaml, check: &mut Check) -> Yaml {
         if let Yaml::Mapping(m) = &mut out {
             m.remove("extends");
         }
+        *left -= weigh_value(&out, *left)?;
         made.insert(name.to_string(), out.clone());
-        out
+        Some(out)
     }
     let mut made = BTreeMap::new();
+    let mut left = MAX_MADE;
     let mut out = serde_yaml::Mapping::new();
     for (key, value) in map {
         let Some(name) = key.as_str() else {
@@ -983,11 +979,11 @@ fn extended(doc: &Yaml, check: &mut Check) -> Yaml {
         let value = if GLOBAL_KEYS.contains(&name) {
             value.clone()
         } else {
-            resolve(map, name, value, 0, &mut made, check)
+            resolve(map, name, value, 0, &mut made, &mut left, check)?
         };
         out.insert(key.clone(), value);
     }
-    Yaml::Mapping(out)
+    Some(Yaml::Mapping(out))
 }
 
 /// The jobs of a document: every key that is no template (`.name`) and no
@@ -1025,18 +1021,14 @@ pub fn parse(
     if !check.problems.is_empty() {
         return Err(check.problems);
     }
-    let mut doc = extended(&doc, &mut check);
-    if nodes(&doc) > MAX_NODES {
-        check.problem(
-            "",
-            format!("its templates make more than {MAX_NODES} nodes"),
-        );
+    let Some(mut doc) = extended(&doc, &mut check) else {
+        check.problem("", too_much("templates"));
         return Err(check.problems);
-    }
+    };
     let snapshot = doc.clone();
     let mut seen = Referenced {
         done: BTreeMap::new(),
-        budget: MAX_NODES,
+        budget: MAX_MADE,
         spent: false,
     };
     references(&snapshot, &mut doc, 0, &mut seen, &mut check);

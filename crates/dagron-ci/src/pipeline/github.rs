@@ -461,7 +461,7 @@ impl Settings {
 
 /// Read `.dagron/ci.yaml`. A file with no `github:` key is no settings.
 pub fn settings(text: &str) -> Result<Settings, Vec<Problem>> {
-    let value: Value = serde_yaml::from_str(text).map_err(|e| {
+    let value: Value = super::bounded::from_str(text).map_err(|e| {
         vec![Problem {
             path: String::new(),
             message: format!("not YAML settings can be read from: {e}"),
@@ -1145,7 +1145,7 @@ const MAX_NEEDED: usize = 128;
 /// Read a workflow file. Every problem found is returned, not just the
 /// first.
 pub fn parse(text: &str, provided: &BTreeSet<String>) -> Result<Workflow, Vec<Problem>> {
-    let value: Value = serde_yaml::from_str(text).map_err(|e| {
+    let value: Value = super::bounded::from_str(text).map_err(|e| {
         vec![Problem {
             path: String::new(),
             message: format!("not YAML a workflow can be read from: {e}"),

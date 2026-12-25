@@ -76,9 +76,11 @@
 //! runner of the fleet's whose run did not succeed failed because its
 //! runner died (its pod was evicted, its node lost, its process killed),
 //! and not because of what it ran: GitHub's runner ends well after its one
-//! job, however the job ended. It is run again through GitHub's API
-//! (`POST …/actions/jobs/{id}/rerun`, `actions: write`), as a new attempt
-//! of its workflow run, once its workflow run is over, which is when GitHub
+//! job, however the job ended. A GitHub run whose task was started twice is one
+//! whose runner died too, however it ended: the engine hands a task whose
+//! worker is lost out again, and the second start has no job. It is run
+//! again through GitHub's API (`POST …/actions/jobs/{id}/rerun`,
+//! `actions: write`), as a new attempt of its workflow run, once its workflow run is over, which is when GitHub
 //! runs a job again: asked each minute for an hour. Not for a runner that
 //! had its label's whole time, which the next would have too; not for one
 //! the look stopped itself; and never twice for a job of one name of a
@@ -918,8 +920,8 @@ impl Lookout {
         match self.reruns.sight(&runner.cell, run_id).await {
             Ok(Sight::Running) => None,
             // Not running yet is not over: a run waits for the engine.
-            Ok(Sight::Over(status)) if !ended(&status) => None,
-            Ok(Sight::Over(status)) => Some(run_ended(&status)),
+            Ok(Sight::Over { status, .. }) if !ended(&status) => None,
+            Ok(Sight::Over { status, .. }) => Some(run_ended(&status)),
             Ok(Sight::Gone) => Some("its cell has no such run".to_string()),
             Err(why) => {
                 tracing::debug!(runner = %runner.name, %why, "fleet: a runner's run could not be looked at");
@@ -1085,6 +1087,7 @@ impl Lookout {
     async fn sweep(&self, repo: &Repo, runner: &Runner) -> sqlx::Result<bool> {
         // Whether its run still runs, as far as can be seen: looked at first,
         // because a runner that is still exiting is left whole.
+        let mut unread = false;
         let running = match &runner.run_id {
             None => None,
             // How it ended is kept, whatever the runner's row says ended it
@@ -1094,12 +1097,29 @@ impl Lookout {
                     self.db.fleet_run_end(&runner.name, "gone").await?;
                     None
                 }
-                Ok(Sight::Over(status)) if ended(&status) => {
-                    self.db.fleet_run_end(&runner.name, &status).await?;
+                Ok(Sight::Over { status, restarted }) if ended(&status) => {
+                    // A GitHub configuration is good for one start, and
+                    // `max_attempts: 1` does not hold the engine to one: it
+                    // hands a task out again when it loses its worker. The
+                    // second start finds its configuration used and exits
+                    // well, and the runner that had the job died all the same.
+                    // GitLab's token starts a runner again, which may take a
+                    // job of its own; and one stopped here did not die.
+                    let died =
+                        restarted && !is_gitlab(repo) && runner.reason.as_deref() != Some(FORK_JOB);
+                    let end = match status.as_str() {
+                        "succeeded" if died => "failed",
+                        status => status,
+                    };
+                    self.db.fleet_run_end(&runner.name, end).await?;
                     None
                 }
-                // Running, waiting, or not known.
-                _ => Some(run_id),
+                // Running, or waiting.
+                Ok(_) => Some(run_id),
+                Err(_) => {
+                    unread = self.cells.contains_key(&runner.cell);
+                    Some(run_id)
+                }
             },
         };
         // Its job has just ended: it is given time to exit by itself, with
@@ -1149,6 +1169,11 @@ impl Lookout {
                     return Ok(false);
                 }
             }
+        }
+        // How its run ended is yet to be read, and a swept runner is looked
+        // at no more.
+        if unread {
+            return Ok(false);
         }
         self.db.fleet_swept(&runner.name).await?;
         Ok(true)
@@ -1524,6 +1549,10 @@ mod tests {
         runs: Vec<(String, String, String)>,
         /// How each run reads.
         status: BTreeMap<String, String>,
+        /// The runs whose task was started a second time.
+        restarted: Vec<String>,
+        /// A status every read of a run is answered instead.
+        refuse_read: Option<u16>,
         /// The runs asked to stop, in order.
         cancelled: Vec<String>,
         /// A status every submit is answered instead.
@@ -1595,15 +1624,28 @@ mod tests {
             (StatusCode::CREATED, Json(json!({ "run_id": id }))).into_response()
         }
         async fn run(State(cell): State<StubCell>, Path(id): Path<String>) -> Response {
-            match cell.lock().unwrap().status.get(&id) {
-                Some(status) => Json(json!({ "id": id, "status": status })).into_response(),
+            let cell = cell.lock().unwrap();
+            if let Some(code) = cell.refuse_read {
+                return StatusCode::from_u16(code).unwrap().into_response();
+            }
+            let attempt = 1 + i64::from(cell.restarted.contains(&id));
+            match cell.status.get(&id) {
+                Some(status) => Json(json!({
+                    "id": id,
+                    "status": status,
+                    "tasks": [{ "name": "runner", "attempt": attempt }],
+                }))
+                .into_response(),
                 None => StatusCode::NOT_FOUND.into_response(),
             }
         }
         async fn cancel(State(cell): State<StubCell>, Path(id): Path<String>) -> Response {
             let mut cell = cell.lock().unwrap();
             cell.cancelled.push(id.clone());
-            cell.status.insert(id, "cancelled".into());
+            // A run that is over stays as it ended.
+            if !cell.status.get(&id).is_some_and(|status| ended(status)) {
+                cell.status.insert(id, "cancelled".into());
+            }
             Json(json!({})).into_response()
         }
         async fn me(State(cell): State<StubCell>) -> Response {
@@ -2468,6 +2510,70 @@ mod tests {
         assert_eq!(retry("3").await.0, None);
     }
 
+    /// The engine hands a runner whose worker was lost out again, and its
+    /// second start, with no job to be had, exits well: the run succeeded,
+    /// and the job's runner died all the same.
+    #[tokio::test]
+    async fn a_job_whose_runner_was_started_again_is_run_again() {
+        let Some(rig) = fleet_rig().await else {
+            return;
+        };
+        rig.job(1, JobAction::Queued, None, None).await;
+        assert!(rig.look().await);
+        let name = rig.runners().await.last().unwrap().0.clone();
+        rig.job(1, JobAction::InProgress, Some(&name), None).await;
+        {
+            let mut cell = rig.cell.lock().unwrap();
+            let run = cell.runs.last().unwrap().0.clone();
+            cell.status.insert(run.clone(), "succeeded".into());
+            cell.restarted.push(run);
+        }
+        // Its cell cannot say how the run ended, for longer than a runner is
+        // given to exit: it is asked again, and not let go.
+        rig.cell.lock().unwrap().refuse_read = Some(503);
+        rig.job(1, JobAction::Completed, Some(&name), Some("failure"))
+            .await;
+        exec(
+            &rig.db,
+            "UPDATE ci_fleet_runners SET launched_at = '2000-01-01T00:00:00Z', \
+             ended_at = '2000-01-01T00:01:00Z'",
+        )
+        .await;
+        assert!(rig.look().await);
+        assert_eq!(rig.runners().await.len(), 1, "not swept");
+        assert!(rig.gh.lock().unwrap().reruns.is_empty());
+        rig.cell.lock().unwrap().refuse_read = None;
+        assert!(rig.look().await);
+        assert!(rig.runners().await.is_empty(), "swept");
+        assert_eq!(rig.gh.lock().unwrap().reruns, [1]);
+    }
+
+    /// A runner the look stopped for a fork's job did not die, however many
+    /// times its task was started.
+    #[tokio::test]
+    async fn a_job_whose_restarted_runner_was_stopped_is_not_run_again() {
+        let Some(rig) = fleet_rig().await else {
+            return;
+        };
+        rig.job(1, JobAction::Queued, None, None).await;
+        assert!(rig.look().await);
+        let name = rig.runners().await.last().unwrap().0.clone();
+        rig.job(1, JobAction::InProgress, Some(&name), None).await;
+        {
+            let mut cell = rig.cell.lock().unwrap();
+            let run = cell.runs.last().unwrap().0.clone();
+            cell.status.insert(run.clone(), "succeeded".into());
+            cell.restarted.push(run);
+        }
+        rig.db.fleet_ended(&name, FORK_JOB).await.unwrap();
+        rig.job(1, JobAction::Completed, Some(&name), Some("failure"))
+            .await;
+        assert!(rig.look().await);
+        rig.look().await;
+        assert!(rig.runners().await.is_empty(), "swept");
+        assert!(rig.gh.lock().unwrap().reruns.is_empty());
+    }
+
     /// GitHub runs a job again once its workflow run is over: until then the
     /// job is asked for each minute. A label may say not to, and a runner
     /// that had its label's whole time is not taken for one that died.
@@ -3093,6 +3199,32 @@ mod tests {
             .filter(|s| s.0 == "POST" && s.1.ends_with("/jobs/501/retry"))
             .count();
         assert_eq!(asked, 1);
+    }
+
+    /// GitLab's token starts a runner again, and the job that failed may be
+    /// the second start's own: a run that succeeded says nothing died.
+    #[tokio::test]
+    async fn a_gitlab_job_whose_runner_was_started_again_is_not_run_again() {
+        let rig = gitlab_rig(GITLAB_FLEET).await;
+        rig.pending(&[(501, "main", &["linux"])]);
+        rig.hook(501, JobAction::Queued, None, None).await;
+        assert!(rig.look().await);
+        let name = rig.runners().await[0].0.clone();
+        rig.hook(501, JobAction::InProgress, Some(&name), None)
+            .await;
+        {
+            let mut cell = rig.cell.lock().unwrap();
+            cell.status.insert("run-1".into(), "succeeded".into());
+            cell.restarted.push("run-1".into());
+        }
+        rig.pending(&[]);
+        assert!(rig.look().await);
+        rig.hook(501, JobAction::Completed, Some(&name), Some("failure"))
+            .await;
+        rig.look().await;
+        rig.look().await;
+        let seen = rig.gl.lock().unwrap().seen.clone();
+        assert!(!seen.iter().any(|s| s.1.ends_with("/retry")));
     }
 
     /// What a runner's run asks for, by what it is submitted as.

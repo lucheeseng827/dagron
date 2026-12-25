@@ -43,9 +43,9 @@ import {
 } from "@/lib/palette";
 import { describeKinds } from "@/lib/task-kinds";
 import {
-  formatCommand,
   nextTaskName,
   parseCommand,
+  shownCommand,
   spliceTask,
   wouldCycle,
   ENV_FROM_READS,
@@ -621,11 +621,10 @@ function TaskPanel({
       ) : (
         <>
           <Label>Command</Label>
-          <input
-            style={inputStyle}
-            value={formatCommand(task.command ?? [])}
-            onChange={(e) => patch({ command: parseCommand(e.target.value) })}
-            placeholder='echo "hello world"'
+          <CommandInput
+            key={`command:${task.name}`}
+            command={task.command ?? []}
+            onChange={(command) => patch({ command })}
           />
           <Label>Docker image</Label>
           <input
@@ -1407,6 +1406,23 @@ const fieldCol: React.CSSProperties = {
   flexDirection: "column",
 };
 const fieldInput: React.CSSProperties = { ...inputStyle, marginTop: "auto" };
+/// The command, as it is typed: see `shownCommand`.
+function CommandInput({ command, onChange }: { command: string[]; onChange: (command: string[]) => void }) {
+  const [typed, setTyped] = useState<string>();
+  return (
+    <input
+      style={inputStyle}
+      aria-label="Command"
+      value={shownCommand(command, typed)}
+      onChange={(e) => {
+        setTyped(e.target.value);
+        onChange(parseCommand(e.target.value));
+      }}
+      placeholder='echo "hello world"'
+    />
+  );
+}
+
 /// Set or clear one `_extra` key (the approval gate's settings ride there, as
 /// the palette's approval block writes them).
 function withExtra(task: Task, key: string, value: unknown): Partial<Task> {

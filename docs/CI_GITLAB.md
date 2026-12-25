@@ -217,3 +217,7 @@ $ dagron-ci validate .gitlab-ci.yml
 It reads the files the pipeline includes from the directory it is run in,
 and the project's `.dagron/ci.yaml` for its tags, and makes the pipeline
 for a push to `main`, so that a job with no image is said.
+
+It checks one file at a time. What dagron-ci reads of a commit has a bound as
+well, 64 MiB for all its pipeline files together as they are in memory, and a
+commit past that is refused when it is pushed.

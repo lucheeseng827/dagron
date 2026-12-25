@@ -5,6 +5,7 @@ before you do. The general procedure is short; the per-release sections are the
 part to read every time.
 
 - [The procedure](#the-procedure) — back up, one engine first, then the rest
+- [Upgrading to 0.13.1](#upgrading-to-0131) — from 0.13.0
 - [Upgrading to 0.13.0](#upgrading-to-0130) — from 0.12.x
 - [Upgrading to 0.12.0](#upgrading-to-0120) — from 0.11.2
 - [Upgrading to 0.11.2](#upgrading-to-0112) — from 0.11.1
@@ -117,6 +118,22 @@ any you need.
 
 Stop the engine, replace the binary, start it. Same order as above when you run
 more than one.
+
+## Upgrading to 0.13.1
+
+From 0.13.0 (from 0.12.x, read 0.13.0's section first and go straight to
+0.13.1). There is nothing to migrate and no setting to change. What differs:
+
+- dagron-ci runs a fleet job again when the machine it ran on is lost, and
+  refuses a pipeline file that comes to more than 16 MiB in memory (64 MiB for a
+  commit's files together). A file has to repeat itself many times over, by
+  aliases or references, to get there.
+- A remote runner does not run a task again whose success it could not report.
+  Update the runners for it, not only the servers.
+- The console opens a failed run on the task that failed.
+
+If you set `DAGRON_LOST_WORKER_LIMIT=1` to get around that in 0.13.0, you can
+take it off once dagron-ci is on 0.13.1.
 
 ## Upgrading to 0.13.0
 

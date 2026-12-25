@@ -1,7 +1,7 @@
 # dagron Python SDK — coverage & roadmap
 
 > Status of this document: **living plan.** It tracks what the SDK covers today
-> (`0.12.0`) and the planned path beyond it. Update the coverage matrix in the same
+> (`0.13.0`) and the planned path beyond it. Update the coverage matrix in the same
 > PR as any endpoint change so the SDK never silently drifts from `dagron-api`.
 
 ## Goal
@@ -16,7 +16,7 @@ and the dagron control plane.
 
 The SDK's version tracks **the `dagron-api` version it covers**, not its own
 feature history — the convention set when the SDKs were versioned to the `0.3.0`
-API. `0.12.x` means "speaks to the 0.12 gateway". Within that, changes follow SemVer
+API. `0.13.x` means "speaks to the 0.13 gateway". Within that, changes follow SemVer
 against the SDK's own public surface.
 
 ## Design principles
@@ -211,6 +211,7 @@ an API token.
 ### Not wrapped
 | Endpoint | Why |
 |---|---|
+| `/api/actions/*` (propose, plan, execute, roll back, withdraw, quarantine) | 🔜 New in 0.13 and off by default. |
 | `GET /api/audit`, `GET /api/fleet`, `GET/POST /api/link*`, `POST /api/artifacts/rotate` | ➖ Build-gated: absent, or answering a signpost, in this build. The SDK wraps what this gateway actually serves. |
 | `GET /api/runs/specs`, `/sources`, `/refs`; `/api/ci/*`, `/api/outbox/ci/*` | ➖ The console's and dagron-ci's own reads, not a client's. |
 
@@ -303,7 +304,7 @@ reference, and a conformance test that runs the SDK against a live `dagron-api`
 3. **One client for both backends, or two?** Current lean: two (`Client`,
    `EngineClient`) since auth and the submit body differ; revisit if the surfaces
    converge.
-4. **Keeping the TypeScript SDK in step.** `@dagron/sdk` 0.12.0 mirrors this
+4. **Keeping the TypeScript SDK in step.** `@dagron/sdk` 0.13.0 mirrors this
    surface method for method (camelCased), so the matrix above is the coverage
    matrix for both. They have always been released together; the open question is
    whether to keep hand-mirroring or generate one from the other once the gateway

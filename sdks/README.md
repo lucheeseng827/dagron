@@ -9,8 +9,9 @@ Both cover the same ground, method for method: a builder over the engine's autho
 `Client` over the client-facing `dagron-api` surface (runs, workflows and their
 lifecycle, schedules and backfills, environments and secrets, datasets,
 artifacts, archive, triage, access tokens, dead-letters, GitOps, remote runners'
-join tokens, drain and revoke, settings, metrics). Their versions track the API version they speak to, so `0.12.x` in both
-means "covers the 0.12 gateway".
+join tokens, drain and revoke, settings, metrics). Their versions track the API version they speak to, so `0.13.x` in both
+means "covers the 0.13 gateway", but for the routes of dagron actions
+(`/api/actions/*`, off by default), which neither wraps yet.
 
 - [`python/`](python) — `dagron-sdk` (standard-library only). See
   [`python/README.md`](python/README.md) and the endpoint-by-endpoint

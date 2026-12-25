@@ -29,6 +29,7 @@
 //!
 //! The published JSON Schema is [`SCHEMA`] (`dagron-ci schema`).
 
+pub(crate) mod bounded;
 pub mod compile;
 pub mod github;
 pub mod gitlab;
@@ -459,7 +460,7 @@ impl std::fmt::Display for Problem {
 
 /// Read a pipeline file. Every problem found is returned, not just the first.
 pub fn parse(text: &str) -> Result<Pipeline, Vec<Problem>> {
-    let value: Value = match serde_yaml::from_str(text) {
+    let value: Value = match bounded::from_str(text) {
         Ok(value) => value,
         Err(e) => {
             return Err(vec![Problem {

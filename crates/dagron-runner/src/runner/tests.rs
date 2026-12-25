@@ -53,6 +53,8 @@ struct Stub {
     cut: u8,
     /// Results answered 503, and only counted.
     refuse_results: bool,
+    /// Results of this fence answered 409, and only counted: the task was taken back.
+    taken_back: Option<i64>,
     result_tries: usize,
     /// Each task a claim handed out, and when.
     handed_out: Vec<(std::time::Instant, String)>,
@@ -198,6 +200,10 @@ async fn result(
     if s.refuse_results {
         s.result_tries += 1;
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    if s.taken_back == Some(report.fence) {
+        s.result_tries += 1;
+        return StatusCode::CONFLICT.into_response();
     }
     s.events
         .push((std::time::Instant::now(), format!("result {task}")));
@@ -1260,6 +1266,105 @@ async fn a_result_reached_before_the_fence_is_still_said() {
         .unwrap();
 }
 
+/// A line cut for longer than the lease, through a task's end: dagron-api took the
+/// task back and hands it to this runner again. It is not run a second time.
+#[tokio::test]
+async fn a_task_that_succeeded_unheard_is_not_run_again() {
+    let keyed = |attempt: i64, fence: i64| {
+        // The task's own of the name comes first, and is not the one it gets.
+        serde_json::from_value(json!([
+            { "name": "DAGRON_IDEMPOTENCY_KEY", "value": format!("its own, {}", attempt + fence) },
+            { "name": "DAGRON_IDEMPOTENCY_KEY", "value": format!("run-1:t-cut:{attempt}") },
+        ]))
+        .unwrap()
+    };
+    let _one = ONE_RUNNER.lock().await;
+    let dir = scratch("unheard");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ran = dir.join("ran");
+    let script = format!("echo ran >> {}; echo 1204", ran.display());
+    let stub: Shared = Default::default();
+    {
+        let mut s = stub.lock().unwrap();
+        s.lease_secs = 3;
+        s.refuse_results = true;
+        s.jobs.push(job("t-cut", &script, keyed(1, 5)));
+    }
+    let (run, stop) = start(&stub, Secrets::Server).await;
+    until(&stub, "the result tried", |s| s.result_tries >= 1).await;
+    stub.lock().unwrap().cut = 1;
+    until(&stub, "the fence, and another session", |s| s.sessions.len() >= 2).await;
+    {
+        let mut s = stub.lock().unwrap();
+        s.logs.clear();
+        s.refuse_results = false;
+        s.taken_back = Some(5);
+        let mut again = job("t-cut", &script, keyed(1, 6));
+        (again.fence, again.attempt) = (6, 1);
+        s.jobs.push(again);
+        s.cut = 0;
+    }
+    until(&stub, "the result", |s| !s.results.is_empty()).await;
+    {
+        let s = stub.lock().unwrap();
+        let (task, report) = &s.results[0];
+        assert_eq!((task.as_str(), report.outcome, report.fence), ("t-cut", Outcome::Succeeded, 6));
+        assert_eq!(report.output.trim(), "1204", "the task after it reads what this one printed");
+        assert_ne!(report.session_id, "s1", "said in the session that holds it now");
+        let log: String = s.logs.iter().map(|(_, _, text)| text.as_str()).collect();
+        assert!(log.contains(SAID_AGAIN) && log.trim_end().ends_with("1204"), "{log}");
+    }
+    assert_eq!(std::fs::read_to_string(&ran).unwrap(), "ran\n");
+    // Said and taken: the same task cleared, and claimed again, runs.
+    {
+        let mut s = stub.lock().unwrap();
+        let mut cleared = job("t-cut", &script, keyed(2, 7));
+        cleared.fence = 7;
+        s.jobs.push(cleared);
+    }
+    until(&stub, "the cleared task's result", |s| s.results.len() >= 2).await;
+    assert_eq!(std::fs::read_to_string(&ran).unwrap(), "ran\nran\n");
+    stop.send(Shutdown::Drain).unwrap();
+    tokio::time::timeout(Duration::from_secs(20), run).await.unwrap().unwrap().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Only the claim that follows the lost attempt is answered with its success.
+#[test]
+fn a_success_unheard_answers_the_next_claim_and_no_other() {
+    let said = |fence, key: Option<&str>, at| Unheard { fence, attempt: 0, key: key.map(Into::into), output: "x".into(), at };
+    let kept = |fence, attempt, at| {
+        let shared = super::Shared::default();
+        shared.keep_unheard("t", said(5, Some("k1"), at));
+        shared.succeeded_unheard("t", fence, attempt, Some("k1"))
+    };
+    let now = Instant::now();
+    assert_eq!(kept(6, 1, now).as_deref(), Some("x"));
+    for (fence, attempt, why) in [(7, 1, "somebody ran it in between"), (6, 0, "it was cleared"), (5, 0, "the attempt itself")] {
+        assert_eq!(kept(fence, attempt, now), None, "{why}");
+    }
+    for (kept, claimed, why) in [
+        (Some("k1"), Some("k2"), "dagron-api had it, and this is the task's next iteration"),
+        (None, None, "an engine that gives no key does not say which it is"),
+    ] {
+        let shared = super::Shared::default();
+        shared.keep_unheard("t", said(5, kept, now));
+        assert_eq!(shared.succeeded_unheard("t", 6, 1, claimed), None, "{why}");
+    }
+    let shared = super::Shared::default();
+    shared.keep_unheard("t", said(6, Some("k1"), now));
+    shared.keep_unheard("t", said(5, Some("k1"), now));
+    assert!(shared.succeeded_unheard("t", 7, 1, Some("k1")).is_some(), "an earlier attempt that ends later does not take its place");
+    let shared = super::Shared::default();
+    for n in 0..=UNHEARD_MOST {
+        shared.keep_unheard(&format!("t{n}"), said(1, Some("k1"), Instant::now()));
+    }
+    assert_eq!(shared.lock().unheard.len(), UNHEARD_MOST);
+    assert!(shared.succeeded_unheard("t0", 2, 1, Some("k1")).is_none(), "the oldest went");
+    shared.heard("t1", 1);
+    assert!(shared.succeeded_unheard("t1", 2, 1, Some("k1")).is_none(), "dagron-api has it");
+}
+
 /// An executor whose work runs until it is told to stop, and then takes two
 /// seconds to go: when each went is kept, by its script.
 #[derive(Default)]
@@ -1409,6 +1514,7 @@ async fn a_fence_takes_each_task_once_and_spares_a_result_on_its_way() {
         shared.lock().held.insert(
             task.into(),
             Holding {
+                key: None,
                 fence,
                 session_id: "s1".into(),
                 saying: false,
@@ -1456,6 +1562,7 @@ async fn a_result_that_waited_through_the_fence_is_still_said() {
         shared.lock().held.insert(
             task.into(),
             Holding {
+                key: None,
                 fence,
                 session_id: "s1".into(),
                 saying: false,
@@ -1495,6 +1602,7 @@ async fn a_result_that_waited_through_the_fence_keeps_its_log() {
     shared.lock().held.insert(
         "t-done".into(),
         Holding {
+            key: None,
             fence: 1,
             session_id: "s1".into(),
             saying: false,
@@ -1576,6 +1684,7 @@ async fn a_stale_attempts_result_does_not_spare_the_attempt_held() {
         shared.lock().held.insert(
             "t-1".into(),
             Holding {
+                key: None,
                 fence: 2,
                 session_id: "s2".into(),
                 saying: false,

@@ -1,6 +1,6 @@
 // Type declarations for the dagron SDK (hand-written so TS consumers get types
 // without a build step). The version tracks the dagron-api version this SDK
-// covers — `0.12.x` means "speaks to the 0.12 gateway".
+// covers — `0.13.x` means "speaks to the 0.13 gateway".
 
 /** A literal env var, or one resolved from a secret at dispatch. */
 export type EnvEntry =

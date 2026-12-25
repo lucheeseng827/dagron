@@ -86,8 +86,9 @@ __all__ = [
 ]
 #: Lined up with the dagron-api version this SDK covers (the convention set when
 #: the SDKs were versioned to the 0.3.0 API), not with the SDK's own history —
-#: so the number answers "which gateway does this speak to".
-__version__ = "0.12.0"
+#: so the number answers "which gateway does this speak to". The routes of dagron
+#: actions (`/api/actions/*`, off by default) are not wrapped yet.
+__version__ = "0.13.0"
 
 #: Seconds of transport headroom added on top of a server-side wait budget, so
 #: the client's own socket timeout can never abort a long poll a moment before

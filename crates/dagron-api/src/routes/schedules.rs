@@ -508,15 +508,21 @@ pub async fn backfill(
     // version it read, as one that finished first would have.
     refuse_action_schedule(&spec_yaml)?;
     crate::routes::control::parse_and_validate(&spec_yaml)?;
-    let now = Utc::now().to_rfc3339();
     let mut run_ids = Vec::new();
     let mut skipped = 0usize;
     for fire in &fires {
         let logical_date = fire.to_rfc3339();
-        // Claim the slot; ON CONFLICT means a prior backfill already ran it.
+        // The time of this claim: many dates take a while, and catch-up takes a
+        // claim that is old for one left behind.
+        let now = Utc::now().to_rfc3339();
+        // Claim the slot; ON CONFLICT means a prior backfill already ran it, or
+        // the engine's catch-up did. One that catch-up only marked as skipped
+        // (`db::skip_missed_slot`) never ran, and is taken.
         let claimed = sqlx::query(
             "INSERT INTO schedule_backfills (schedule_id, logical_date, created_at)
-             VALUES ($1, $2, $3) ON CONFLICT (schedule_id, logical_date) DO NOTHING",
+             VALUES ($1, $2, $3) ON CONFLICT (schedule_id, logical_date) DO UPDATE
+                SET run_id = 'retried', created_at = excluded.created_at
+              WHERE schedule_backfills.run_id = 'skipped'",
         )
         .bind(&id)
         .bind(&logical_date)
@@ -531,7 +537,7 @@ pub async fn backfill(
         }
 
         // create_run is its own transaction, so the claim and the run can't share
-        // one. If it fails, release the claim (DELETE) so the slot stays reclaimable
+        // one. If it fails, release the claim so the slot stays reclaimable
         // instead of being permanently counted as `skipped` on a later retry.
         let trigger = dagron_core::models::RunTrigger {
             kind: dagron_core::models::trigger_kind::BACKFILL.to_string(),
@@ -555,13 +561,14 @@ pub async fn backfill(
         let run_id = match submitted {
             Ok(run_id) => run_id,
             Err(e) => {
-                let _ = sqlx::query(
-                    "DELETE FROM schedule_backfills WHERE schedule_id = $1 AND logical_date = $2",
-                )
-                .bind(&id)
-                .bind(&logical_date)
-                .execute(&state.write_pool)
-                .await;
+                // One that was skipped when it was claimed is skipped again.
+                for sql in [
+                    "UPDATE schedule_backfills SET run_id = 'skipped'
+                      WHERE schedule_id = $1 AND logical_date = $2 AND run_id = 'retried'",
+                    "DELETE FROM schedule_backfills WHERE schedule_id = $1 AND logical_date = $2 AND run_id IS NULL",
+                ] {
+                    let _ = sqlx::query(sql).bind(&id).bind(&logical_date).execute(&state.write_pool).await;
+                }
                 // Propagate the submit error verbatim — it already carries the
                 // right status (400 for a bad spec, 429 at max_active_runs).
                 return Err(e);
